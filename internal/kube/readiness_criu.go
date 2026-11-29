@@ -383,7 +383,7 @@ func NodeFactsOf(node corev1.Node) NodeCRIUFacts {
 			facts.Pool = value
 			facts.PoolKind = candidate.kind
 			facts.ZoorikOwnedPool = candidate.label == karpenterNodePoolLabel &&
-				strings.HasPrefix(value, ZoorikPoolPrefix)
+				(value == CoralNodePool || value == CoralSystemNodePool)
 			break
 		}
 	}

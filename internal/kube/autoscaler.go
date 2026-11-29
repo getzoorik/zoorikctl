@@ -29,8 +29,8 @@ const (
 
 	ManagedByLabelKey = "app.kubernetes.io/managed-by"
 
-	autoscalerPolicyMessage = "Zoorik switched this cluster to Karpenter. The cluster autoscaler can't run beside " +
-		"it. Remove it from your Terraform or Helm, or run zoorikctl cluster disconnect first."
+	autoscalerPolicyMessage = "Zoorik runs this cluster's machines. The cluster autoscaler can't run beside it. " +
+		"Remove it from your Terraform or Helm, or run zoorikctl cluster disconnect first."
 
 	autoscalerPolicyWait = 30 * time.Second
 

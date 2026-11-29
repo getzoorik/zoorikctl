@@ -18,15 +18,13 @@ const (
 
 	ProvisionerAutoMode = "EKS Auto Mode"
 
-	ProvisionerClusterAutoscaler = "A cluster autoscaler"
-
 	crdWait = 5 * time.Minute
 
 	crdPoll = 5 * time.Second
 
 	stepSettleWait = time.Minute
 
-	NodeDeletionTitle = "node deletion"
+	PermissionTitle = "the cloud permission"
 
 	ViaAzureWorkloadIdentity = "Azure workload identity"
 
@@ -44,9 +42,7 @@ const (
 
 	createdByZoorikctl = "zoorikctl"
 
-	nodeRemovalRole = "Zoorik Node Removal v2"
-
-	legacyNodeRemovalRole = "Zoorik Node Removal v1"
+	nodeManagerRole = "Zoorik Node Manager v1"
 
 	spotCapacityRole = "Zoorik Spot Capacity Reader v1"
 
@@ -78,7 +74,6 @@ type Step struct {
 	NotInPlace      string
 	Done            bool
 	RestoresMinimum bool
-	Upgrade         bool
 	Check           func(ctx context.Context) (bool, error)
 	Apply           func(ctx context.Context, note func(string)) error
 	Kept            func() string
@@ -91,26 +86,27 @@ type Blocker struct {
 }
 
 type Plan struct {
-	Cloud           string
-	Provisioner     string
-	Present         bool
-	Cluster         string
-	Matched         bool
-	Credential      string
-	Found           []string
-	Blockers        []Blocker
-	Notes           []string
-	Steps           []Step
-	AutoscaledPools []string
-	Poolless        bool
-	Switch          bool
+	Cloud       string
+	Provisioner string
+	Cluster     string
+	Matched     bool
+	Credential  string
+	Found       []string
+	Blockers    []Blocker
+	Notes       []string
+	Steps       []Step
+	Summary     string
+	CannotRun   *Blocker
+	RecordKey   string
+	RecordPools string
+	BuiltIn     []string
+	SwitchOff   func(pinned []string) []Step
 }
 
 type Binding struct {
 	Identity string
 	Via      string
 	Annotate bool
-	Earlier  bool
 }
 
 func (b Binding) InjectedEnv() (string, string) {
@@ -125,21 +121,7 @@ func (b Binding) InjectedEnv() (string, string) {
 
 type NodeDeletion struct {
 	Plan
-	Earlier string
-	Bind    func(ctx context.Context) (Binding, error)
-}
-
-func (d NodeDeletion) KeepsEarlier() bool {
-	if d.Earlier == "" {
-		return false
-	}
-	pending := d.Pending()
-	for _, step := range pending {
-		if !step.Upgrade {
-			return false
-		}
-	}
-	return len(pending) > 0
+	Bind func(ctx context.Context) (Binding, error)
 }
 
 type VMDisks struct {
@@ -170,29 +152,24 @@ type purpose struct {
 }
 
 var (
-	aksProvisioner = purpose{aim: "Node Auto Provisioning cannot be turned on", allowed: "update the cluster"}
+	aksProvisioner = purpose{aim: "Zoorik cannot run the machines", allowed: "update the cluster and its node pools"}
 
-	aksDefaultPools = purpose{aim: "Node Auto Provisioning's default NodePools cannot be turned on",
-		allowed: "update the cluster"}
-
-	aksNodeDeletion = purpose{aim: "node deletion cannot be granted", allowed: "create managed identities, " +
+	aksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create managed identities, " +
 		"custom roles and role assignments in the cluster's subscription (Owner, or Contributor with User Access " +
 		"Administrator)"}
 
-	aksRemoval = purpose{aim: "the cloud changes zoorikctl made for node deletion cannot be looked for",
+	aksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update the cluster's agent pools and delete managed identities and role assignments in the " +
 			"cluster's subscription", removal: true}
 
-	eksProvisioner = purpose{aim: "Karpenter cannot be installed", allowed: "create IAM roles, SQS queues and " +
-		"EventBridge rules and update the cluster"}
+	eksProvisioner = purpose{aim: "Zoorik cannot run the machines", allowed: "create IAM roles, OIDC providers, " +
+		"SQS queues, EventBridge rules and Fargate profiles, and update the cluster, its node groups and Auto " +
+		"Scaling groups"}
 
-	eksBuiltInPools = purpose{aim: "EKS Auto Mode's built-in NodePools cannot be turned on",
-		allowed: "update the cluster and pass its node role to EKS"}
-
-	eksNodeDeletion = purpose{aim: "node deletion cannot be granted", allowed: "create IAM roles and EKS pod " +
+	eksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create IAM roles and EKS pod " +
 		"identity associations in the cluster's account"}
 
-	eksRemoval = purpose{aim: "the cloud changes zoorikctl made for node deletion cannot be looked for",
+	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update node groups and Auto Scaling groups and delete IAM roles and EKS pod identity " +
 			"associations in the cluster's account", removal: true}
 )
@@ -206,10 +183,6 @@ func (s Step) NotInPlaceMessage() string {
 		return s.NotInPlace
 	}
 	return "\"" + s.Title + "\" was applied but is not in place"
-}
-
-func kubeCredential(target *kube.Target) string {
-	return "your kubeconfig credentials (context " + target.ContextName + ")"
 }
 
 func AgentSubject() string {
@@ -265,6 +238,8 @@ func (p Plan) Settled() []Step {
 	}
 	return settled
 }
+
+var legacyNodeRemovalRoles = []string{"Zoorik Node Removal v1", "Zoorik Node Removal v2"}
 
 func boundedName(prefix, cluster string, limit int) string {
 	name := prefix + cluster

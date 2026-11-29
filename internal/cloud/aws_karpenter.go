@@ -2,7 +2,6 @@ package cloud
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -22,23 +21,30 @@ const (
 
 	karpenterChart = "oci://public.ecr.aws/karpenter/karpenter"
 
-	karpenterCRDChart = "oci://public.ecr.aws/karpenter/karpenter-crd"
-
-	karpenterCRDRelease = "karpenter-crd"
-
 	karpenterRelease = "karpenter"
 
-	staticCapacityValue = "settings.featureGates.staticCapacity=true"
-
 	helmTimeout = 10 * time.Minute
-
-	installedVersionPlaceholder = "<the installed version>"
 
 	discoveryTag = "karpenter.sh/discovery"
 
 	nodeRolePrefix = "KarpenterNodeRole-"
 
 	controllerRolePrefix = "KarpenterControllerRole-"
+
+	fargateRolePrefix = "KarpenterFargateRole-"
+
+	fargateProfile = "karpenter"
+
+	fargatePodPolicy = "AmazonEKSFargatePodExecutionRolePolicy"
+
+	// roleNotSettled is EKS's refusal of a pod execution role IAM has only just created.
+	roleNotSettled = "Misconfigured PodExecutionRole"
+
+	autoNodePolicy = "AmazonEKSAutoNodePolicy"
+
+	karpenterSelector = "app.kubernetes.io/name=karpenter"
+
+	roleARNValue = `serviceAccount.annotations.eks\.amazonaws\.com/role-arn=`
 
 	controllerPolicyName = "KarpenterControllerPolicy"
 
@@ -60,20 +66,9 @@ const (
 
 	accessModeAPIAndConfigMap = "API_AND_CONFIG_MAP"
 
-	StaticCapacityNotInPlace = "Karpenter does not serve static capacity yet (its StaticCapacity feature gate on, " +
-		"and NodePools that hold spec.replicas), so Coral's rebalancing cannot create its new nodes"
-
-	staticCapacityMinimum = "1.8"
-
-	staticCapacityMinimumMajor = 1
-
-	staticCapacityMinimumMinor = 8
-
 	helmLibrary = "zoorikctl does this with Helm's library, so no helm binary is needed; the command is the helm " +
 		"equivalent."
 )
-
-var autoModeBuiltInPools = []string{"general-purpose", "system"}
 
 var nodeRolePolicies = []string{
 	"AmazonEKSWorkerNodePolicy",
@@ -109,6 +104,7 @@ func (c EKSCluster) ARN() string {
 type eksNames struct {
 	nodeRole       string
 	controllerRole string
+	fargateRole    string
 	queue          string
 	rulePrefix     string
 }
@@ -117,35 +113,39 @@ func namesFor(cluster EKSCluster) eksNames {
 	return eksNames{
 		nodeRole:       boundedName(nodeRolePrefix, cluster.Name, iamNameLimit),
 		controllerRole: boundedName(controllerRolePrefix, cluster.Name, iamNameLimit),
+		fargateRole:    boundedName(fargateRolePrefix, cluster.Name, iamNameLimit),
 		queue:          boundedName(queuePrefix, cluster.Name, queueNameLimit),
 		rulePrefix:     boundedName(queuePrefix, cluster.Name, ruleNameLimit-len("-InstanceStateChange")),
 	}
 }
 
 type eksDescription struct {
-	Cluster struct {
-		Arn                string `json:"arn"`
-		Version            string `json:"version"`
-		Endpoint           string `json:"endpoint"`
-		Status             string `json:"status"`
-		ResourcesVpcConfig struct {
-			SubnetIDs              []string `json:"subnetIds"`
-			ClusterSecurityGroupID string   `json:"clusterSecurityGroupId"`
-		} `json:"resourcesVpcConfig"`
-		AccessConfig struct {
-			AuthenticationMode string `json:"authenticationMode"`
-		} `json:"accessConfig"`
-		ComputeConfig *struct {
-			Enabled     bool     `json:"enabled"`
-			NodePools   []string `json:"nodePools"`
-			NodeRoleArn string   `json:"nodeRoleArn"`
-		} `json:"computeConfig"`
-		Identity struct {
-			OIDC struct {
-				Issuer string `json:"issuer"`
-			} `json:"oidc"`
-		} `json:"identity"`
-	} `json:"cluster"`
+	Cluster eksClusterInfo `json:"cluster"`
+}
+
+type eksClusterInfo struct {
+	Arn                string `json:"arn"`
+	Version            string `json:"version"`
+	Endpoint           string `json:"endpoint"`
+	Status             string `json:"status"`
+	ResourcesVpcConfig struct {
+		VpcID                  string   `json:"vpcId"`
+		SubnetIDs              []string `json:"subnetIds"`
+		ClusterSecurityGroupID string   `json:"clusterSecurityGroupId"`
+	} `json:"resourcesVpcConfig"`
+	AccessConfig struct {
+		AuthenticationMode string `json:"authenticationMode"`
+	} `json:"accessConfig"`
+	ComputeConfig *struct {
+		Enabled     bool     `json:"enabled"`
+		NodePools   []string `json:"nodePools"`
+		NodeRoleArn string   `json:"nodeRoleArn"`
+	} `json:"computeConfig"`
+	Identity struct {
+		OIDC struct {
+			Issuer string `json:"issuer"`
+		} `json:"oidc"`
+	} `json:"identity"`
 }
 
 func (d eksDescription) autoModeOn() bool {
@@ -157,18 +157,6 @@ func (d eksDescription) autoModeRole() string {
 		return ""
 	}
 	return d.Cluster.ComputeConfig.NodeRoleArn
-}
-
-func (d eksDescription) builtInPoolsOn() bool {
-	if !d.autoModeOn() {
-		return false
-	}
-	for _, pool := range autoModeBuiltInPools {
-		if !slices.Contains(d.Cluster.ComputeConfig.NodePools, pool) {
-			return false
-		}
-	}
-	return true
 }
 
 func (d eksDescription) autoModeReport() string {
@@ -183,79 +171,28 @@ func (d eksDescription) autoModeReport() string {
 func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 	plan := Plan{Cloud: kube.CloudAWS, Provisioner: ProvisionerKarpenter, Credential: "your AWS CLI credentials (aws)"}
 	found := input.Found
-	var switched []kube.AutoscalerDeployment
-	switch {
-	case found.AutoModeServed:
-		plan.Present = true
-		plan.Provisioner = ProvisionerAutoMode
+	if found.NodePoolsServed {
 		plan.Found = describeFound(found)
-		if found.HasCustomerNodePool() {
-			plan.note("EKS Auto Mode runs Karpenter for you, so it is left as it is.")
-			return plan
-		}
-		planAutoModeBuiltInPools(ctx, runner, &plan, input)
+	}
+	if found.NodePoolsServed && !found.EC2ClassesServed && !found.AutoModeServed {
+		plan.block("This cluster serves karpenter.sh NodePools without EC2NodeClass, so a provisioner other than "+
+			"Karpenter runs its machines.", "On EKS, Zoorik runs machines only through Karpenter or EKS Auto Mode. "+
+			"Nothing has been changed.")
 		return plan
-	case found.NodePoolsServed && found.EC2ClassesServed:
-		plan.Present = true
-		plan.Credential = kubeCredential(input.Target)
-		plan.Found = describeFound(found)
-		if !found.KarpenterRunning() {
-			plan.note("Karpenter's resources are served, but no Karpenter controller pod is ready (zoorikctl finds " +
-				"the controller by the label app.kubernetes.io/name=karpenter, or by an image whose repository " +
-				"contains " + kube.KarpenterControllerImageMark + "). It is left as it is; check the controller, as " +
-				"it is what adds nodes for Pending pods.")
-			return plan
-		}
-		poolClass, ok := eksDefaultPoolClass(&plan, found)
-		if !ok {
-			return plan
-		}
-		planStaticCapacity(ctx, &plan, runner, input.Target, found)
-		if poolClass != "" {
-			plan.Steps = append(plan.Steps, defaultNodePoolStep(input.Target, poolClass, "The cluster has no "+
-				"NodePool of its own (Zoorik's zoorik-* pools do not count), so nothing adds nodes for Pending pods. "+
-				"It gets the NodePool zoorikctl adds when it installs Karpenter, on the cluster's own "+
-				kube.KindEC2NodeClass+" "+poolClass+", which is not touched. "))
-		}
-		planEKSBaseNodeClass(ctx, &plan, input.Target, found, poolClass)
-		if found.ClusterAutoscaler && zoorikctlKarpenter(found) {
-			groups, err := kube.AutoscaledNodeGroups(ctx, input.Target)
-			if err != nil || len(groups) > 0 {
-				autoscalers, reason, err := switchableAutoscalers(ctx, input.Target, autoscalerStatus(found))
-				if err == nil && reason == "" {
-					plan.Steps = append(plan.Steps, autoscalerSwitchSteps(input.Target, autoscalers,
-						found.ClusterAutoscalerNamespace)...)
-				}
-			}
-		}
-		return plan
-	case found.NodePoolsServed:
-		plan.Present = true
-		plan.Found = describeFound(found)
-		plan.note("This cluster serves karpenter.sh NodePools without EC2NodeClass, so another provisioner owns " +
-			"its nodes. It is left as it is.")
-		return plan
-	case found.ClusterAutoscaler:
-		groups, unread := kube.AutoscaledNodeGroups(ctx, input.Target)
-		if unread == nil && len(groups) == 0 {
-			plan.note("A cluster autoscaler reports its status in " + autoscalerStatus(found) + " but manages no " +
-				"node group, so Karpenter can be installed beside it. The autoscaler is left as it is.")
-			break
-		}
-		autoscalers, reason, err := switchableAutoscalers(ctx, input.Target, autoscalerStatus(found))
+	}
+	var autoscalers []kube.AutoscalerDeployment
+	if found.ClusterAutoscaler {
+		groups, _ := kube.AutoscaledNodeGroups(ctx, input.Target)
+		switchable, reason, err := switchableAutoscalers(ctx, input.Target, autoscalerStatus(found))
 		if err != nil {
 			blockRefused(&plan, err)
 			return plan
 		}
 		if reason != "" {
-			plan.Present = true
-			plan.Provisioner = ProvisionerClusterAutoscaler
-			plan.AutoscaledPools = groups
-			noteKeptAutoscaler(&plan, groups, unread, autoscalerStatus(found), reason)
+			plan.block(reason, "Nothing has been changed.")
 			return plan
 		}
-		switched = autoscalers
-		plan.Switch = true
+		autoscalers = switchable
 		plan.Found = append(plan.Found, autoscalerFound(autoscalers, groups)...)
 	}
 
@@ -266,13 +203,112 @@ func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 	info := described.Cluster
 	plan.Found = append(plan.Found, "EKS "+text.OrText(info.Version, "version unknown")+", status "+
 		text.OrText(info.Status, "unknown")+", authentication mode "+
-		text.OrText(info.AccessConfig.AuthenticationMode, "CONFIG_MAP"))
-	if described.autoModeOn() {
-		plan.Present = true
-		plan.Provisioner = ProvisionerAutoMode
-		plan.note("AWS reports EKS Auto Mode on, so it is left as it is.")
+		text.OrText(info.AccessConfig.AuthenticationMode, "CONFIG_MAP"), described.autoModeReport())
+	groups, autoscaling, err := readNodeGroups(ctx, runner, cluster)
+	if err != nil {
+		plan.block("AWS would not read the node groups of "+cluster.ARN()+": "+err.Error(), "Check that your "+
+			"credentials may list and describe its node groups and Auto Scaling groups, and run this again. "+
+			"Nothing has been changed.")
 		return plan
 	}
+	install, err := installsKarpenter(ctx, runner, cluster, described, found)
+	switch {
+	case err != nil:
+		plan.block("AWS would not describe the Fargate profile "+fargateProfile+": "+err.Error(), "Check that your "+
+			"credentials may describe it, and run this again. Nothing has been changed.")
+		return plan
+	case !install && !described.autoModeOn() && !found.KarpenterRunning():
+		plan.block("Karpenter's resources are served, but no Karpenter controller pod is ready.", "zoorikctl finds "+
+			"the controller by the label app.kubernetes.io/name=karpenter, or by an image whose repository contains "+
+			kube.KarpenterControllerImageMark+". Check the controller, then run "+connectCommand+" again. Nothing "+
+			"has been changed.")
+		return plan
+	}
+	var held []string
+	if found.KarpenterRunning() {
+		if held, err = karpenterGroups(ctx, runner, input.Target, cluster); err != nil {
+			plan.block("The node group that runs Karpenter could not be read: "+err.Error(), "Check that your "+
+				"credentials may read the cluster's pods and nodes and describe Auto Scaling instances, and run "+
+				"this again. Nothing has been changed.")
+			return plan
+		}
+	}
+	plan.RecordKey, plan.RecordPools = eksRecord(described, groups, autoscaling)
+	switch {
+	case described.autoModeOn():
+		plan.Provisioner = ProvisionerAutoMode
+		if builtIn := described.Cluster.ComputeConfig.NodePools; len(builtIn) > 0 {
+			plan.BuiltIn = builtIn
+			plan.SwitchOff = func(pinned []string) []Step {
+				var kept []string
+				for _, pool := range builtIn {
+					if slices.Contains(pinned, pool) {
+						kept = append(kept, pool)
+					}
+				}
+				if len(kept) == len(builtIn) {
+					return nil
+				}
+				return []Step{autoModeBuiltInPoolsOffStep(runner, cluster, described.autoModeRole(), kept)}
+			}
+		}
+	case install:
+		if !planKarpenterInstall(ctx, runner, &plan, input.Target, cluster, info) {
+			return plan
+		}
+	}
+	if len(autoscalers) > 0 {
+		plan.Steps = append(plan.Steps, autoscalerSwitchSteps(input.Target, autoscalers,
+			found.ClusterAutoscalerNamespace)...)
+	}
+	for _, group := range groups {
+		if config := group.ScalingConfig; !slices.Contains(held, group.Name) && config.MinSize != nil &&
+			*config.MinSize > 0 && config.MaxSize != nil && config.DesiredSize != nil {
+			plan.Steps = append(plan.Steps, nodegroupMinimumStep(runner, cluster, group))
+		}
+	}
+	for _, group := range autoscaling {
+		if !slices.Contains(held, group.Name) && group.MinSize > 0 {
+			plan.Steps = append(plan.Steps, autoScalingGroupMinimumStep(runner, cluster, group))
+		}
+	}
+	plan.Summary = eksSummary(plan.Provisioner, len(held) > 0)
+	return plan
+}
+
+// installsKarpenter is also true for an install of Karpenter that zoorikctl began and that stopped half-way: its
+// Fargate profile runs with zoorikctl's own role.
+func installsKarpenter(ctx context.Context, runner *Runner, cluster EKSCluster, described eksDescription,
+	found kube.Autoprovisioner) (bool, error) {
+	switch {
+	case described.autoModeOn():
+		return false, nil
+	case !found.NodePoolsServed || !found.EC2ClassesServed:
+		return true, nil
+	case found.KarpenterRunning() && found.Has(kube.KindEC2NodeClass, kube.DefaultProvisionerName):
+		return false, nil
+	}
+	profile, err := karpenterProfile(ctx, runner, cluster)
+	return profile.RoleARN == fargateRoleARN(cluster, namesFor(cluster)), err
+}
+
+func eksSummary(provisioner string, held bool) string {
+	builtIn := " Zoorik switches off EKS Auto Mode's built-in pools and empties every other pool and node group " +
+		"onto zoorik"
+	if provisioner == ProvisionerKarpenter {
+		builtIn = " Zoorik empties every other pool and node group onto zoorik"
+	}
+	summary := "Zoorik sets up its own node pool, zoorik, and decides its machine types, spot and when idle machines " +
+		"go. " + provisioner + " starts, replaces and removes its machines." + builtIn + ", one machine at a time, " +
+		"each app's new copy first."
+	if held {
+		summary += " The node group that runs Karpenter keeps the machines Karpenter needs."
+	}
+	return summary + " No pool or node group is deleted, and zoorikctl disconnect puts every one back."
+}
+
+func planKarpenterInstall(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,
+	info eksClusterInfo) bool {
 	if info.ResourcesVpcConfig.ClusterSecurityGroupID == "" {
 		plan.block("The cluster has no cluster security group, so Karpenter's nodes have no security group to "+
 			"discover.", "Tag the node security group with "+discoveryTag+"="+cluster.Name+" by hand, or report "+
@@ -285,8 +321,20 @@ func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 				"removed from "+helmRegistryConfig()+" (or `docker logout public.ecr.aws`, where Docker holds the "+
 				"login). Nothing has been changed.")
 	}
+	private, err := privateSubnets(ctx, runner, cluster, info.ResourcesVpcConfig.VpcID,
+		info.ResourcesVpcConfig.SubnetIDs)
+	switch {
+	case err != nil:
+		plan.block("AWS would not describe the route tables of "+info.ResourcesVpcConfig.VpcID+": "+err.Error(),
+			"Check that your credentials may run ec2 describe-route-tables, and run this again. Nothing has been "+
+				"changed.")
+	case len(private) == 0:
+		plan.block("None of the cluster's subnets is private, and Fargate runs Karpenter's controller only in "+
+			"private subnets.", "Give the cluster a private subnet (one whose route table has no internet gateway "+
+			"route), then run "+connectCommand+" again. Nothing has been changed.")
+	}
 	if len(plan.Blockers) > 0 {
-		return plan
+		return false
 	}
 	plan.Found = append(plan.Found, "Karpenter chart "+DefaultKarpenterVersion+" resolves at "+karpenterChart)
 
@@ -294,9 +342,9 @@ func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 	plan.note("Discovery tags go on the " + subnetSource + " and the cluster security group " +
 		info.ResourcesVpcConfig.ClusterSecurityGroupID + ". Karpenter launches nodes only into subnets and " +
 		"security groups tagged " + discoveryTag + "=" + cluster.Name + ".")
-	plan.note("Karpenter's controller runs on your existing nodes, which Karpenter does not manage.")
 
 	names := namesFor(cluster)
+	hostPath := strings.TrimPrefix(info.Identity.OIDC.Issuer, "https://")
 	nodeClass := map[string]any{
 		"role":             names.nodeRole,
 		"amiSelectorTerms": []any{map[string]any{"alias": eksAMIAlias}},
@@ -307,7 +355,8 @@ func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 	}
 	plan.Steps = append(plan.Steps,
 		nodeRoleStep(runner, cluster, names),
-		controllerRoleStep(runner, cluster, names),
+		oidcProviderStep(runner, cluster, info.Identity.OIDC.Issuer),
+		controllerRoleStep(runner, cluster, names, hostPath),
 		queueStep(runner, cluster, names),
 		rulesStep(runner, cluster, names),
 		tagsStep(runner, cluster, append(subnets, info.ResourcesVpcConfig.ClusterSecurityGroupID)))
@@ -316,421 +365,434 @@ func PlanEKS(ctx context.Context, runner *Runner, input Input) Plan {
 	}
 	plan.Steps = append(plan.Steps,
 		accessEntryStep(runner, cluster, names),
-		podIdentityAddonStep(runner, cluster, "It hands Karpenter's controller its role. It is an AWS-managed "+
-			"DaemonSet in kube-system."),
-		podIdentityAssociationStep(runner, cluster, names),
-		helmStep(runner, input.Target, cluster, names),
-		eksBaseNodeClassStep(input.Target, nodeClass, "the node role and the discovery tags above"),
-		karpenterObjectStep(input.Target, kube.EC2NodeClassGroup, kube.KindEC2NodeClass, kube.DefaultProvisionerName,
-			nodeClass, "The default NodePool below launches its nodes with this class: Amazon Linux 2023, the node "+
-				"role and the discovery tags above. It is the cluster's own, not Zoorik's."),
-		defaultNodePoolStep(input.Target, kube.DefaultProvisionerName, ""),
+		fargateRoleStep(runner, cluster, names),
+		fargateProfileStep(runner, cluster, names, private),
+		helmStep(runner, target, cluster, names),
+		karpenterObjectStep(target, kube.EC2NodeClassGroup, kube.KindEC2NodeClass, kube.DefaultProvisionerName,
+			nodeClass, "Zoorik copies this class for its own node class zoorik: Amazon Linux 2023, the node role "+
+				"and the discovery tags above. It is not a pool and starts no machine."),
 	)
-	if len(switched) > 0 {
-		plan.Steps = append(plan.Steps, autoscalerSwitchSteps(input.Target, switched,
-			found.ClusterAutoscalerNamespace)...)
-	}
-	return plan
+	return true
 }
 
-func planStaticCapacity(ctx context.Context, plan *Plan, runner *Runner, target *kube.Target,
-	found kube.Autoprovisioner) {
-	controller, gateOff := gateOffController(found)
-	version := found.KarpenterVersion()
-	if gateOff {
-		version = kube.Autoprovisioner{Controllers: []kube.ControllerState{controller}}.KarpenterVersion()
+type eksRecordGroup struct {
+	Name        string `json:"name"`
+	MinSize     *int   `json:"minSize,omitempty"`
+	MaxSize     *int   `json:"maxSize,omitempty"`
+	DesiredSize *int   `json:"desiredSize,omitempty"`
+}
+
+type eksRecordAutoScalingGroup struct {
+	Name            string `json:"name"`
+	MinSize         int    `json:"minSize"`
+	MaxSize         int    `json:"maxSize"`
+	DesiredCapacity int    `json:"desiredCapacity"`
+}
+
+type eksRecordAutoMode struct {
+	NodePools   []string `json:"nodePools"`
+	NodeRoleArn string   `json:"nodeRoleArn"`
+}
+
+func eksRecord(described eksDescription, groups []managedNodegroup, autoscaling []autoScalingGroup) (string,
+	string) {
+	record := struct {
+		AutoMode          *eksRecordAutoMode          `json:"autoMode,omitempty"`
+		NodeGroups        []eksRecordGroup            `json:"nodeGroups"`
+		AutoscalingGroups []eksRecordAutoScalingGroup `json:"autoscalingGroups"`
+	}{NodeGroups: []eksRecordGroup{}, AutoscalingGroups: []eksRecordAutoScalingGroup{}}
+	if described.autoModeOn() {
+		record.AutoMode = &eksRecordAutoMode{NodePools: append([]string{}, described.Cluster.ComputeConfig.NodePools...),
+			NodeRoleArn: described.autoModeRole()}
 	}
-	if gateOff && version != "" && !servesStaticCapacity(version) {
-		plan.note("Karpenter " + version + " is installed and running, so it is left as it is. Static capacity, " +
-			"which Coral's rebalancing creates its new nodes with, needs Karpenter " + staticCapacityMinimum +
-			" or later, so rebalancing cannot create its new nodes on this cluster yet. " +
-			karpenterUpgradeRemedy(target, controller, version) + " Node optimization and workload optimization " +
-			"work as before.")
-		return
+	for _, group := range groups {
+		config := group.ScalingConfig
+		record.NodeGroups = append(record.NodeGroups, eksRecordGroup{Name: group.Name, MinSize: config.MinSize,
+			MaxSize: config.MaxSize, DesiredSize: config.DesiredSize})
 	}
-	served, err := kube.NodePoolServesReplicas(ctx, target)
-	if err != nil {
-		plan.note("Karpenter is installed and running, so it is left as it is. Whether its NodePool resource " +
-			"serves spec.replicas, which Coral's rebalancing creates its new nodes with, could not be read (" +
-			text.OneLine(innerCause(err).Error()) + "). Check that the context's credential may run `" +
-			target.Kubectl("get --raw "+kube.KarpenterOpenAPIPath) + "`, then run " + prepareCommand + " again.")
-		return
+	for _, group := range autoscaling {
+		record.AutoscalingGroups = append(record.AutoscalingGroups, eksRecordAutoScalingGroup{Name: group.Name,
+			MinSize: group.MinSize, MaxSize: group.MaxSize, DesiredCapacity: group.DesiredCapacity})
 	}
-	if !served {
-		then := ""
-		if gateOff {
-			then = " Then turn its static capacity on: " + staticCapacityRemedy(target, controller, version) + "."
+	return "eks.json", compactJSON(record)
+}
+
+func readNodeGroups(ctx context.Context, runner *Runner, cluster EKSCluster) ([]managedNodegroup, []autoScalingGroup,
+	error) {
+	var listed struct {
+		Nodegroups []string `json:"nodegroups"`
+	}
+	if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "eks", "list-nodegroups", "--cluster-name",
+		cluster.Name)...), &listed); err != nil {
+		return nil, nil, err
+	}
+	var groups []managedNodegroup
+	for _, name := range listed.Nodegroups {
+		group, exists, err := describeNodegroup(ctx, runner, cluster, name)
+		if err != nil {
+			return nil, nil, err
 		}
-		plan.note("Karpenter is installed and running, so it is left as it is. Its NodePool resource definition " +
-			"does not serve spec.replicas, so Coral's rebalancing cannot create its new nodes on this cluster yet: " +
-			"helm never upgrades a chart's own resource definitions, so they can be older than the controller. " +
-			replicasSchemaRemedy(target, version) + then + " Node optimization and workload optimization work " +
-			"as before.")
-		return
-	}
-	if !gateOff || found.KarpenterStaticCapacity() {
-		plan.note("Karpenter is installed and running with static capacity on, so it is left as it is.")
-		return
-	}
-	own := installedByZoorikctl(controller)
-	upgradable := own && version != ""
-	if upgradable {
-		plan.note("Karpenter " + version + " is installed and running without static capacity, so Coral's " +
-			"rebalancing cannot create its new nodes on this cluster yet. Its Helm release " +
-			controller.ReleaseName + " in " + controller.ReleaseNamespace + " has the name, namespace and " +
-			"interruption queue (" + controller.InterruptionQueue + ") zoorikctl installs Karpenter with, so the " +
-			"step below turns static capacity on and leaves the rest of it as it is.")
-		plan.Steps = append(plan.Steps, staticCapacityStep(runner, target, controller, version))
-		return
-	}
-	left := "It is the cluster's own, and zoorikctl never changes it."
-	if own {
-		left = "Its version cannot be read from its image (" + text.OrText(controller.Image, "none") + "), so " +
-			"zoorikctl does not upgrade it."
-	}
-	plan.note("Karpenter is installed and running, so it is left as it is. " + left + " Its static capacity is " +
-		"off, so Coral's rebalancing cannot create its new nodes on this cluster. " +
-		staticCapacityNeed(target, controller, version) + " Node optimization and workload optimization work as " +
-		"before.")
-}
-
-func StaticCapacityRemedy(target *kube.Target, found kube.Autoprovisioner,
-	state kube.KarpenterStaticCapacity) (string, bool) {
-	if state.Ready() {
-		return "", false
-	}
-	if state.GateOn {
-		return "Its NodePool resource definition does not serve spec.replicas: helm never upgrades a chart's " +
-			"own resource definitions, so they can be older than the controller. " +
-			replicasSchemaRemedy(target, found.KarpenterVersion()), true
-	}
-	controller, gateOff := gateOffController(found)
-	if !gateOff {
-		return "", false
-	}
-	version := kube.Autoprovisioner{Controllers: []kube.ControllerState{controller}}.KarpenterVersion()
-	return staticCapacityNeed(target, controller, version), true
-}
-
-func staticCapacityNeed(target *kube.Target, controller kube.ControllerState, version string) string {
-	if version != "" && !servesStaticCapacity(version) {
-		return "It needs Karpenter " + staticCapacityMinimum + " or later with static capacity on, and it runs " +
-			version + ". " + karpenterUpgradeRemedy(target, controller, version)
-	}
-	return "It needs Karpenter " + staticCapacityMinimum + " or later with static capacity on: " +
-		staticCapacityRemedy(target, controller, version) + "."
-}
-
-func servesStaticCapacity(version string) bool {
-	return kube.VersionAtLeast(version, staticCapacityMinimumMajor, staticCapacityMinimumMinor)
-}
-
-func karpenterUpgradeRemedy(target *kube.Target, controller kube.ControllerState, version string) string {
-	controllerStep := "then the controller " + controller.Namespace + "/" + controller.Name + " to " +
-		DefaultKarpenterVersion + ", with " + kube.KarpenterStaticCapacityGate + "=true added to its " +
-		kube.KarpenterFeatureGatesEnv + " environment variable"
-	if controller.ReleaseName != "" {
-		controllerStep = "then its release (`" + staticCapacityUpgrade(target, controller.ReleaseName,
-			controller.ReleaseNamespace, DefaultKarpenterVersion).String() + "`)"
-	}
-	return "Upgrade it from " + version + " to " + DefaultKarpenterVersion + " by Karpenter's upgrade guide: its " +
-		"resource definitions first (`" + crdUpgrade(target, DefaultKarpenterVersion).String() + "`), " +
-		controllerStep + ", then run " + prepareCommand + " again. zoorikctl never moves a running Karpenter to " +
-		"another minor version itself."
-}
-
-func replicasSchemaRemedy(target *kube.Target, version string) string {
-	return "Upgrade its resource definitions to the version it runs (`" +
-		crdUpgrade(target, text.OrText(version, installedVersionPlaceholder)).String() + "`), then run " +
-		prepareCommand + " again."
-}
-
-func crdUpgrade(target *kube.Target, version string) Command {
-	args := []string{"upgrade", "--install", karpenterCRDRelease, karpenterCRDChart, "--version", version,
-		"--namespace", kube.KarpenterNamespace}
-	return Cmd(helmCLI, append(args, target.HelmArgs()...)...)
-}
-
-func gateOffController(found kube.Autoprovisioner) (kube.ControllerState, bool) {
-	for _, controller := range found.Controllers {
-		if controller.Ready > 0 && !controller.StaticCapacity {
-			return controller, true
+		if exists {
+			groups = append(groups, group)
 		}
 	}
-	return kube.ControllerState{}, false
-}
-
-func installedByZoorikctl(controller kube.ControllerState) bool {
-	return controller.ReleaseName == karpenterRelease && controller.ReleaseNamespace == kube.KarpenterNamespace &&
-		strings.HasPrefix(controller.InterruptionQueue, queuePrefix)
-}
-
-func staticCapacityRemedy(target *kube.Target, controller kube.ControllerState, version string) string {
-	if controller.ReleaseName == "" {
-		return "add " + kube.KarpenterStaticCapacityGate + "=true to the " + kube.KarpenterFeatureGatesEnv +
-			" environment variable of the controller " + controller.Namespace + "/" + controller.Name
+	var autoscaling []autoScalingGroup
+	for _, filter := range []string{"Name=tag-key,Values=kubernetes.io/cluster/" + cluster.Name,
+		"Name=tag:eks:cluster-name,Values=" + cluster.Name} {
+		var described struct {
+			AutoScalingGroups []autoScalingGroup `json:"AutoScalingGroups"`
+		}
+		if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "autoscaling", "describe-auto-scaling-groups",
+			"--filters", filter)...), &described); err != nil {
+			return nil, nil, err
+		}
+		for _, group := range described.AutoScalingGroups {
+			if group.ofCluster(cluster.Name) && !slices.ContainsFunc(autoscaling, func(listed autoScalingGroup) bool {
+				return listed.Name == group.Name
+			}) {
+				autoscaling = append(autoscaling, group)
+			}
+		}
 	}
-	return "`" + staticCapacityUpgrade(target, controller.ReleaseName, controller.ReleaseNamespace,
-		text.OrText(version, installedVersionPlaceholder)).String() + "`"
+	sort.Slice(autoscaling, func(i, j int) bool { return autoscaling[i].Name < autoscaling[j].Name })
+	return groups, autoscaling, nil
 }
 
-func staticCapacityUpgrade(target *kube.Target, release, namespace, version string) Command {
-	args := []string{"upgrade", release, karpenterChart, "--namespace", namespace, "--version", version}
-	args = append(args, target.HelmArgs()...)
-	return Cmd(helmCLI, append(args, "--reuse-values", "--set", staticCapacityValue, "--wait", "--timeout",
-		helmTimeout.String())...)
+// karpenterGroups names the node groups whose machines run a Karpenter controller pod. Karpenter's chart keeps it
+// off machines a NodePool made, so these groups keep the machines it runs on.
+func karpenterGroups(ctx context.Context, runner *Runner, target *kube.Target, cluster EKSCluster) ([]string,
+	error) {
+	groups, instances, err := kube.KarpenterNodeGroups(ctx, target)
+	if err != nil || len(instances) == 0 {
+		return groups, err
+	}
+	var described struct {
+		AutoScalingInstances []struct {
+			AutoScalingGroupName string `json:"AutoScalingGroupName"`
+		} `json:"AutoScalingInstances"`
+	}
+	if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, append([]string{"autoscaling",
+		"describe-auto-scaling-instances", "--instance-ids"}, instances...)...)...), &described); err != nil {
+		return nil, err
+	}
+	for _, instance := range described.AutoScalingInstances {
+		if !slices.Contains(groups, instance.AutoScalingGroupName) {
+			groups = append(groups, instance.AutoScalingGroupName)
+		}
+	}
+	return groups, nil
 }
 
-func staticCapacityStep(runner *Runner, target *kube.Target, controller kube.ControllerState, version string) Step {
-	upgrade := staticCapacityUpgrade(target, controller.ReleaseName, controller.ReleaseNamespace, version)
-	release := helmRelease{target: target, chart: karpenterChart, version: version, release: controller.ReleaseName,
-		namespace: controller.ReleaseNamespace, values: []string{staticCapacityValue}, reuse: true, wait: true,
-		timeout: helmTimeout}
+func nodegroupMinimumStep(runner *Runner, cluster EKSCluster, group managedNodegroup) Step {
+	update := func(now managedNodegroup) Command {
+		return Cmd(awsCLI, awsArgs(cluster, "eks", "update-nodegroup-config", "--cluster-name", cluster.Name,
+			"--nodegroup-name", group.Name, "--scaling-config", fmt.Sprintf("minSize=0,maxSize=%d,desiredSize=%d",
+				*now.ScalingConfig.MaxSize, *now.ScalingConfig.DesiredSize))...)
+	}
+	lowered := func(ctx context.Context) (bool, error) {
+		now, exists, err := describeNodegroup(ctx, runner, cluster, group.Name)
+		return !exists || (now.ScalingConfig.MinSize != nil && *now.ScalingConfig.MinSize == 0), err
+	}
 	return Step{
-		Title: "Turn on Karpenter's static capacity",
-		Why: "Coral's rebalancing creates its new nodes as NodePools with a fixed count, which Karpenter serves only " +
-			"with its " + kube.KarpenterStaticCapacityGate + " feature gate on. helm upgrades the release " +
-			controller.ReleaseName + " with the version it runs (" + version + "), keeps every value it has and " +
-			"adds only " + staticCapacityValue + ". The controller restarts with the gate on; its NodePools, node " +
-			"classes and nodes are not touched. " + helmLibrary,
-		Commands:   []string{upgrade.String()},
-		NotInPlace: StaticCapacityNotInPlace,
-		Check: func(ctx context.Context) (bool, error) {
-			return kube.KarpenterReadyWithStaticCapacity(ctx, target)
-		},
+		Title: "Set the minimum of node group " + group.Name + " to 0",
+		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Coral can empty it one machine at a time. Its maximum "+
+			"and its machines stay, and the connect record keeps %d for zoorikctl disconnect.",
+			*group.ScalingConfig.MinSize, *group.ScalingConfig.MinSize),
+		Commands: []string{update(group).String()},
+		Check:    lowered,
 		Apply: func(ctx context.Context, note func(string)) error {
-			note("helm is upgrading Karpenter and waiting for it to be ready")
-			return runner.Helm(ctx, upgrade, release)
-		},
-	}
-}
-
-func eksDefaultPoolClass(plan *Plan, found kube.Autoprovisioner) (string, bool) {
-	if found.HasCustomerNodePool() {
-		return "", true
-	}
-	plan.Poolless = true
-	if class, ok := found.CustomerClass(kube.KindEC2NodeClass); ok {
-		return class, true
-	}
-	plan.block("Karpenter runs, and the cluster has no NodePool of its own (Zoorik's zoorik-* pools do not count), "+
-		"so nothing adds nodes for Pending pods. zoorikctl gives it Karpenter's default NodePool on one of the "+
-		"cluster's own "+kube.KindEC2NodeClass+" objects, and the cluster has none.", "An "+kube.KindEC2NodeClass+
-		" names the node role and the subnet and security group selectors of the nodes Karpenter launches, and "+
-		"zoorikctl copies those from the cluster rather than invent them. Create "+kube.KindEC2NodeClass+" "+
-		kube.DefaultProvisionerName+" (Amazon Linux 2023, amiSelectorTerms alias "+eksAMIAlias+", with your node "+
-		"role and your subnet and security group selectors), then run "+prepareCommand+" again: it adds NodePool "+
-		kube.DefaultProvisionerName+" on it. Nothing has been changed.")
-	return "", false
-}
-
-func planAutoModeBuiltInPools(ctx context.Context, runner *Runner, plan *Plan, input Input) {
-	plan.Poolless = true
-	plan.note("The cluster has no NodePool of its own (Zoorik's zoorik-* pools do not count), so nothing adds " +
-		"nodes for Pending pods until it has one. Apart from its built-in NodePools, EKS Auto Mode's settings and " +
-		"the cluster's node classes stay as they are.")
-	cluster, described, ok := signInEKS(ctx, runner, plan, input, eksBuiltInPools)
-	if !ok {
-		return
-	}
-	plan.Found = append(plan.Found, described.autoModeReport())
-	switch {
-	case !described.autoModeOn():
-		plan.block("AWS reports EKS Auto Mode's compute off, so it has no built-in NodePools to turn on, though "+
-			"this cluster serves its NodeClass resource and has no NodePool of its own.", "EKS takes Auto Mode's "+
-			"compute, load balancing and block storage together, so turning its NodePools "+
-			strings.Join(autoModeBuiltInPools, " and ")+" on turns EKS Auto Mode on. "+autoModeRoleRemedy(cluster))
-	case described.autoModeRole() == "":
-		plan.block("EKS Auto Mode has no node role, so its built-in NodePools cannot be turned on: they launch "+
-			"their nodes with it, and zoorikctl does not create one.", autoModeRoleRemedy(cluster))
-	default:
-		plan.Steps = append(plan.Steps, autoModeBuiltInPoolsStep(runner, cluster, described.autoModeRole()))
-	}
-}
-
-func autoModeRoleRemedy(cluster EKSCluster) string {
-	return "Run `" + autoModeBuiltInPoolsCommand(cluster, "<node role ARN>").String() + "` with the ARN of an IAM " +
-		"role for EKS Auto Mode nodes (trusted by ec2.amazonaws.com, with AmazonEKSWorkerNodeMinimalPolicy and " +
-		"AmazonEC2ContainerRegistryPullOnly attached), then run " + prepareCommand + " again. Nothing has been " +
-		"changed."
-}
-
-func autoModeBuiltInPoolsCommand(cluster EKSCluster, role string) Command {
-	enabled := map[string]any{"enabled": true}
-	return Cmd(awsCLI, awsArgs(cluster, "eks", "update-cluster-config", "--name", cluster.Name,
-		"--compute-config", compactJSON(map[string]any{"enabled": true, "nodePools": autoModeBuiltInPools,
-			"nodeRoleArn": role}),
-		"--kubernetes-network-config", compactJSON(map[string]any{"elasticLoadBalancing": enabled}),
-		"--storage-config", compactJSON(map[string]any{"blockStorage": enabled}))...)
-}
-
-func autoModeBuiltInPoolsStep(runner *Runner, cluster EKSCluster, role string) Step {
-	update := autoModeBuiltInPoolsCommand(cluster, role)
-	describe := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-cluster", "--name", cluster.Name)...)
-	on := func(ctx context.Context) (bool, error) {
-		var described eksDescription
-		if err := runner.JSON(ctx, describe, &described); err != nil {
-			return false, err
-		}
-		return described.builtInPoolsOn(), nil
-	}
-	pools := strings.Join(autoModeBuiltInPools, " and ")
-	return Step{
-		Title: "Turn on EKS Auto Mode's built-in NodePools for " + cluster.Name,
-		Why: "The cluster has no NodePool of its own (Zoorik's zoorik-* pools do not count), so nothing adds nodes " +
-			"for Pending pods. EKS Auto Mode's built-in NodePools " + pools + " add them, as on a cluster created " +
-			"with EKS Auto Mode, and launch their nodes with its node role " + role + ": they are the cluster's own " +
-			"provisioner, and Zoorik still creates no machine. EKS takes Auto Mode's compute, load balancing and " +
-			"block storage together, so the last two are stated on, as they are. EKS Auto Mode's other settings, " +
-			"its node classes, the existing node groups, their nodes and their pods are not touched.",
-		Commands: []string{update.String()},
-		Check:    on,
-		Apply: func(ctx context.Context, note func(string)) error {
-			if err := runner.Run(ctx, update); err != nil {
+			now, exists, err := describeNodegroup(ctx, runner, cluster, group.Name)
+			if err != nil || !exists || now.ScalingConfig.MaxSize == nil || now.ScalingConfig.DesiredSize == nil {
 				return err
 			}
-			note("EKS is updating the cluster; it usually takes a few minutes")
-			done, err := waitFor(ctx, func() (bool, error) { return on(ctx) })
+			if err := runner.Run(ctx, update(now)); err != nil {
+				return err
+			}
+			note("EKS is updating the node group; it usually takes a minute")
+			done, err := waitFor(ctx, func() (bool, error) { return lowered(ctx) })
 			if err != nil {
 				return err
 			}
 			if !done {
-				return fmt.Errorf("EKS did not report the built-in NodePools %s on %s within %s; run prepare again",
-					pools, cluster.Name, crdWait)
+				return fmt.Errorf("EKS did not report minimum 0 on node group %s within %s; run %s again",
+					group.Name, crdWait, connectCommand)
 			}
 			return nil
 		},
 	}
 }
 
-func defaultNodePoolStep(target *kube.Target, nodeClass, lead string) Step {
-	return karpenterObjectStep(target, kube.KarpenterGroup, kube.KindNodePool, kube.DefaultProvisionerName,
-		defaultNodePool(nodeClass), lead+"Karpenter's getting-started NodePool: on-demand amd64 Linux instances of "+
-			"the c, m and r categories, generation 3 or later, at most 1000 CPUs in all, each replaced after 720 "+
-			"hours and consolidated a minute after it is empty or underused. It adds nodes for Pending pods: it is "+
-			"the cluster's own provisioner, and Zoorik still creates no machine.")
+func autoScalingGroupMinimumStep(runner *Runner, cluster EKSCluster, group autoScalingGroup) Step {
+	update := Cmd(awsCLI, awsArgs(cluster, "autoscaling", "update-auto-scaling-group", "--auto-scaling-group-name",
+		group.Name, "--min-size", "0")...)
+	describe := Cmd(awsCLI, awsArgs(cluster, "autoscaling", "describe-auto-scaling-groups",
+		"--auto-scaling-group-names", group.Name)...)
+	return Step{
+		Title: "Set the minimum of Auto Scaling group " + group.Name + " to 0",
+		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Coral can empty it one machine at a time. Its maximum "+
+			"and its machines stay, and the connect record keeps %d for zoorikctl disconnect.", group.MinSize,
+			group.MinSize),
+		Commands: []string{update.String()},
+		Check: func(ctx context.Context) (bool, error) {
+			var described struct {
+				AutoScalingGroups []autoScalingGroup `json:"AutoScalingGroups"`
+			}
+			if err := runner.JSON(ctx, describe, &described); err != nil {
+				return false, err
+			}
+			for _, now := range described.AutoScalingGroups {
+				if now.Name == group.Name {
+					return now.MinSize == 0, nil
+				}
+			}
+			return true, nil
+		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			return runner.Run(ctx, update)
+		},
+	}
 }
 
-func planEKSBaseNodeClass(ctx context.Context, plan *Plan, target *kube.Target, found kube.Autoprovisioner,
-	poolClass string) {
-	if found.Has(kube.KindEC2NodeClass, kube.BaseNodeClassName) {
-		return
+func autoModeBuiltInPoolsOffStep(runner *Runner, cluster EKSCluster, role string, kept []string) Step {
+	update := autoModeBuiltInPoolsCommand(cluster, "", []string{})
+	title := "Switch off EKS Auto Mode's built-in pools"
+	if len(kept) > 0 {
+		update = autoModeBuiltInPoolsCommand(cluster, role, kept)
+		title += ", keeping " + strings.Join(kept, " and ") + " for its pinned apps"
 	}
-	source, err := kube.BaseNodeClassSource(ctx, target)
-	if err == nil && source == nil && poolClass != "" {
-		source, err = kube.NodeClassSourceFor(ctx, target, kube.DefaultProvisionerName, poolClass)
+	describe := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-cluster", "--name", cluster.Name)...)
+	switched := func(ctx context.Context) (bool, error) {
+		var described eksDescription
+		if err := runner.JSON(ctx, describe, &described); err != nil {
+			return false, err
+		}
+		return described.autoModeOn() && described.Cluster.Status == "ACTIVE" &&
+			sameSet(described.Cluster.ComputeConfig.NodePools, kept), nil
 	}
-	if err == nil && copyable(source) {
-		plan.Steps = append(plan.Steps, eksBaseNodeClassStep(target, copiedNodeClass(source), "the "+
-			nodeIdentityOf(source)+", subnet selectors and security group selectors of the cluster's own "+
-			kube.KindEC2NodeClass+" "+source.NodeClass+" (used by NodePool "+source.NodePool+")"))
-		return
+	entry := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-access-entry", "--cluster-name", cluster.Name,
+		"--principal-arn", role)...)
+	create := Cmd(awsCLI, awsArgs(cluster, "eks", "create-access-entry", "--cluster-name", cluster.Name,
+		"--principal-arn", role, "--type", "EC2")...)
+	associate := Cmd(awsCLI, awsArgs(cluster, "eks", "associate-access-policy", "--cluster-name", cluster.Name,
+		"--principal-arn", role, "--policy-arn", "arn:"+cluster.Partition+":eks::aws:cluster-access-policy/"+
+			autoNodePolicy, "--access-scope", "type=cluster")...)
+	entryExists := func(ctx context.Context) (bool, error) {
+		err := runner.Run(ctx, entry)
+		if NotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
 	}
-	lead := "Zoorik's own zoorik-* pools clone Zoorik's base node class " + kube.BaseNodeClassName + ", and " +
-		"rebalancing creates its new nodes with it when the cluster has no NodePool of its own to copy. zoorikctl " +
-		"copies its node role and selectors from the cluster's own " + kube.KindEC2NodeClass + ", and "
-	if err != nil {
-		plan.note(lead + "the cluster's NodePools and " + kube.KindEC2NodeClass + " objects could not be read (" +
-			text.OneLine(innerCause(err).Error()) + "). Check that the context's credential may run `" +
-			target.Kubectl("get "+found.NodePools.GroupResource().String()+","+
-				found.EC2NodeClasses.GroupResource().String()) + "`, then run " + prepareCommand + " again.")
-		return
+	return Step{
+		Title: title,
+		Why: "EKS deletes the built-in NodePools and their node class default, and drains their machines onto " +
+			"zoorik; the gate holds each eviction until the app's new copy is Ready. EKS takes compute, load " +
+			"balancing and block storage together, so the last two are stated on, as they are. zoorik's node " +
+			"class uses the node role " + role + ", so zoorikctl checks its EC2 access entry before and after, and " +
+			"creates it again with " + autoNodePolicy + " if the switch-off removed it. zoorikctl disconnect " +
+			"switches the pools back on.",
+		Commands: []string{update.String(), entry.String(), create.String(), associate.String()},
+		Check:    switched,
+		Apply: func(ctx context.Context, note func(string)) error {
+			before, err := entryExists(ctx)
+			if err != nil {
+				return err
+			}
+			if err := runner.Run(ctx, update); err != nil {
+				return err
+			}
+			// Once the pools are off, the node role leaves the compute config, so a later connect cannot check
+			// the access entry: every failure from here names the check and the fix.
+			unchecked := func(err error) error {
+				if err == nil || !before {
+					return err
+				}
+				return fmt.Errorf("%w. Check the access entry of %s, which zoorik's machines join with: `%s`; if "+
+					"it is gone, run `%s` and `%s`", err, role, entry, create, associate)
+			}
+			note("EKS is updating the cluster; it usually takes a few minutes")
+			done, err := waitFor(ctx, func() (bool, error) { return switched(ctx) })
+			if err != nil {
+				return unchecked(err)
+			}
+			if !done {
+				return unchecked(fmt.Errorf("EKS did not finish switching off the built-in pools of %s within %s; "+
+					"run %s again", cluster.Name, crdWait, connectCommand))
+			}
+			after, err := entryExists(ctx)
+			if err != nil || !before || after {
+				return unchecked(err)
+			}
+			note("creating the access entry of " + role + " again")
+			if err := runner.Run(ctx, create); err != nil {
+				return unchecked(err)
+			}
+			return unchecked(runner.Run(ctx, associate))
+		},
 	}
-	plan.note(lead + "none of the cluster's own NodePools uses an " + kube.KindEC2NodeClass + " it can copy. " +
-		"Add a NodePool of your own on an " + kube.KindEC2NodeClass + " and run " + prepareCommand + " again, or " +
-		"create " + kube.KindEC2NodeClass + " " + kube.BaseNodeClassName + " yourself (Amazon Linux 2023, " +
-		"amiSelectorTerms alias " + eksAMIAlias + ", with your node role and your subnet and security group " +
-		"selectors).")
 }
 
-func copyable(source *kube.EC2NodeClassSource) bool {
-	return source != nil && (source.Role != "" || source.InstanceProfile != "") &&
-		len(source.SubnetSelectorTerms) > 0 && len(source.SecurityGroupSelectorTerms) > 0
+func oidcProviderStep(runner *Runner, cluster EKSCluster, issuer string) Step {
+	provider := oidcProviderARN(cluster, strings.TrimPrefix(issuer, "https://"))
+	create := Cmd(awsCLI, awsArgs(cluster, "iam", "create-open-id-connect-provider", "--url", issuer,
+		"--client-id-list", stsAudience)...)
+	exists := func(ctx context.Context) (bool, error) {
+		err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-open-id-connect-provider",
+			"--open-id-connect-provider-arn", provider)...))
+		if NotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	return Step{
+		Title: "Add the cluster's OIDC provider to IAM",
+		Why: "Karpenter's controller runs on Fargate, where EKS Pod Identity does not work, so it signs in with its " +
+			"service account token (IRSA). IAM trusts that token only through this provider.",
+		Commands: []string{create.String()},
+		Check:    exists,
+		Apply: func(ctx context.Context, note func(string)) error {
+			present, err := exists(ctx)
+			if err != nil || present {
+				return err
+			}
+			return runner.Run(ctx, create)
+		},
+	}
 }
 
-func nodeIdentityOf(source *kube.EC2NodeClassSource) string {
-	if source.Role != "" {
-		return "node role " + source.Role
-	}
-	return "instance profile " + source.InstanceProfile
+type fargateProfileState struct {
+	Status  string `json:"status"`
+	RoleARN string `json:"podExecutionRoleArn"`
 }
 
-func copiedNodeClass(source *kube.EC2NodeClassSource) map[string]any {
-	spec := map[string]any{
-		"amiSelectorTerms":           []any{map[string]any{"alias": eksAMIAlias}},
-		"subnetSelectorTerms":        source.SubnetSelectorTerms,
-		"securityGroupSelectorTerms": source.SecurityGroupSelectorTerms,
+func karpenterProfile(ctx context.Context, runner *Runner, cluster EKSCluster) (fargateProfileState, error) {
+	var described struct {
+		FargateProfile fargateProfileState `json:"fargateProfile"`
 	}
-	if source.Role != "" {
-		spec["role"] = source.Role
-	} else {
-		spec["instanceProfile"] = source.InstanceProfile
+	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "eks", "describe-fargate-profile", "--cluster-name",
+		cluster.Name, "--fargate-profile-name", fargateProfile)...), &described)
+	if NotFound(err) {
+		return fargateProfileState{}, nil
 	}
-	return spec
+	return described.FargateProfile, err
 }
 
-func eksBaseNodeClassStep(target *kube.Target, spec map[string]any, copied string) Step {
-	return karpenterObjectStep(target, kube.EC2NodeClassGroup, kube.KindEC2NodeClass, kube.BaseNodeClassName, spec,
-		"Zoorik's own zoorik-* pools clone this node class, and rebalancing creates its new nodes with it when the "+
-			"cluster has no NodePool of its own to copy. It uses Amazon Linux 2023, the image live migration "+
-			"supports on EKS, with "+copied+". It is not a pool and creates no node.")
+func fargateRoleARN(cluster EKSCluster, names eksNames) string {
+	return "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + names.fargateRole
+}
+
+func fargateProfileStep(runner *Runner, cluster EKSCluster, names eksNames, subnets []string) Step {
+	args := append([]string{"eks", "create-fargate-profile", "--cluster-name", cluster.Name, "--fargate-profile-name",
+		fargateProfile, "--pod-execution-role-arn", fargateRoleARN(cluster, names), "--subnets"}, subnets...)
+	create := Cmd(awsCLI, awsArgs(cluster, append(args, "--selectors", "namespace="+kube.KarpenterNamespace+
+		",labels={"+karpenterSelector+"}")...)...)
+	active := func(ctx context.Context) (bool, error) {
+		profile, err := karpenterProfile(ctx, runner, cluster)
+		return profile.Status == "ACTIVE", err
+	}
+	return Step{
+		Title: "Run Karpenter's controller on Fargate",
+		Why: "The Fargate profile " + fargateProfile + " runs the pods labelled " + karpenterSelector + " in " +
+			kube.KarpenterNamespace + " in the cluster's private subnets, off the machines Karpenter manages.",
+		Commands: []string{create.String()},
+		Check:    active,
+		Apply: func(ctx context.Context, note func(string)) error {
+			profile, err := karpenterProfile(ctx, runner, cluster)
+			if err != nil {
+				return err
+			}
+			if profile.Status == "" {
+				var refused error
+				created, err := waitWithin(ctx, stepSettleWait, func() (bool, error) {
+					refused = runner.Run(ctx, create)
+					if stderrHas(refused, roleNotSettled) {
+						return false, nil
+					}
+					return refused == nil, refused
+				})
+				if err != nil {
+					return err
+				}
+				if !created {
+					return refused
+				}
+			}
+			note("EKS is creating the Fargate profile; it usually takes a few minutes")
+			done, err := waitFor(ctx, func() (bool, error) { return active(ctx) })
+			if err != nil {
+				return err
+			}
+			if !done {
+				return fmt.Errorf("EKS did not report the Fargate profile %s active within %s; run %s again",
+					fargateProfile, crdWait, connectCommand)
+			}
+			return nil
+		},
+	}
+}
+
+func privateSubnets(ctx context.Context, runner *Runner, cluster EKSCluster, vpc string, subnets []string) ([]string,
+	error) {
+	var described struct {
+		RouteTables []struct {
+			Associations []struct {
+				Main     bool   `json:"Main"`
+				SubnetID string `json:"SubnetId"`
+			} `json:"Associations"`
+			Routes []struct {
+				GatewayID string `json:"GatewayId"`
+			} `json:"Routes"`
+		} `json:"RouteTables"`
+	}
+	if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "ec2", "describe-route-tables", "--filters",
+		"Name=vpc-id,Values="+vpc)...), &described); err != nil {
+		return nil, err
+	}
+	public := map[string]bool{}
+	mainPublic := false
+	for _, table := range described.RouteTables {
+		internet := slices.ContainsFunc(table.Routes, func(route struct {
+			GatewayID string `json:"GatewayId"`
+		}) bool {
+			return strings.HasPrefix(route.GatewayID, "igw-")
+		})
+		for _, association := range table.Associations {
+			if association.Main {
+				mainPublic = internet
+			} else if association.SubnetID != "" {
+				public[association.SubnetID] = internet
+			}
+		}
+	}
+	var private []string
+	for _, subnet := range subnets {
+		internet, associated := public[subnet]
+		if !associated {
+			internet = mainPublic
+		}
+		if !internet {
+			private = append(private, subnet)
+		}
+	}
+	return private, nil
+}
+
+// autoModeBuiltInPoolsCommand sets which built-in pools run. EKS refuses a node role with no pool, and the compute
+// config without the load balancing and block storage configs.
+func autoModeBuiltInPoolsCommand(cluster EKSCluster, role string, pools []string) Command {
+	enabled := map[string]any{"enabled": true}
+	compute := map[string]any{"enabled": true, "nodePools": pools}
+	if role != "" {
+		compute["nodeRoleArn"] = role
+	}
+	return Cmd(awsCLI, awsArgs(cluster, "eks", "update-cluster-config", "--name", cluster.Name,
+		"--compute-config", compactJSON(compute),
+		"--kubernetes-network-config", compactJSON(map[string]any{"elasticLoadBalancing": enabled}),
+		"--storage-config", compactJSON(map[string]any{"blockStorage": enabled}))...)
 }
 
 func autoscalerStatus(found kube.Autoprovisioner) string {
 	return found.ClusterAutoscalerNamespace + "/" + kube.ClusterAutoscalerStatus
-}
-
-func noteKeptAutoscaler(plan *Plan, groups []string, unread error, status, reason string) {
-	managed := "its node groups"
-	if len(groups) > 0 {
-		managed = "node group(s) " + strings.Join(groups, ", ")
-	}
-	plan.note("The cluster autoscaler stays on " + managed + " (its status is in " + status + "). " + reason +
-		" Node optimization and workload optimization work as before.")
-	if unread != nil {
-		plan.note("The node groups it manages could not be read from " + status + " (" +
-			text.OneLine(innerCause(unread).Error()) + ").")
-	}
-}
-
-func zoorikctlKarpenter(found kube.Autoprovisioner) bool {
-	for _, controller := range found.Controllers {
-		if installedByZoorikctl(controller) {
-			return true
-		}
-	}
-	return false
-}
-
-func innerCause(err error) error {
-	if inner := errors.Unwrap(err); inner != nil {
-		return inner
-	}
-	return err
-}
-
-func defaultNodePool(nodeClass string) map[string]any {
-	requirement := func(key, operator string, values ...any) map[string]any {
-		return map[string]any{"key": key, "operator": operator, "values": values}
-	}
-	return map[string]any{
-		"template": map[string]any{
-			"spec": map[string]any{
-				"requirements": []any{
-					requirement(kube.ArchLabel, "In", "amd64"),
-					requirement(kube.OSLabel, "In", "linux"),
-					requirement("karpenter.sh/capacity-type", "In", "on-demand"),
-					requirement("karpenter.k8s.aws/instance-category", "In", "c", "m", "r"),
-					requirement("karpenter.k8s.aws/instance-generation", "Gt", "2"),
-				},
-				"nodeClassRef": map[string]any{"group": kube.EC2NodeClassGroup, "kind": kube.KindEC2NodeClass,
-					"name": nodeClass},
-				"expireAfter": "720h",
-			},
-		},
-		"limits":     map[string]any{"cpu": int64(1000)},
-		"disruption": map[string]any{"consolidationPolicy": "WhenEmptyOrUnderutilized", "consolidateAfter": "1m"},
-	}
 }
 
 func describeEKSCluster(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, p purpose) (
@@ -856,18 +918,36 @@ func awsArgs(cluster EKSCluster, args ...string) []string {
 func nodeRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
 	trust := compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
 		"Effect": "Allow", "Principal": map[string]any{"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}}})
-	create := Cmd(awsCLI, awsArgs(cluster, "iam", "create-role", "--role-name", names.nodeRole,
+	return managedRoleStep(runner, cluster, names.nodeRole, trust, nodeRolePolicies,
+		"Create the node role "+names.nodeRole, "Karpenter's nodes join the cluster with this role. It carries the "+
+			"four AWS-managed policies an EKS node needs, and nothing else.")
+}
+
+func fargateRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
+	profiles := "arn:" + cluster.Partition + ":eks:" + cluster.Region + ":" + cluster.Account + ":fargateprofile/" +
+		cluster.Name + "/*"
+	trust := compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
+		"Effect": "Allow", "Principal": map[string]any{"Service": "eks-fargate-pods.amazonaws.com"},
+		"Action": "sts:AssumeRole", "Condition": map[string]any{"ArnLike": map[string]any{"aws:SourceArn": profiles}}}}})
+	return managedRoleStep(runner, cluster, names.fargateRole, trust, []string{fargatePodPolicy},
+		"Create the Fargate pod execution role "+names.fargateRole, "Fargate starts Karpenter's controller pods "+
+			"with this role: it pulls their images and writes their logs, and nothing else.")
+}
+
+func managedRoleStep(runner *Runner, cluster EKSCluster, role, trust string, policies []string, title,
+	why string) Step {
+	create := Cmd(awsCLI, awsArgs(cluster, "iam", "create-role", "--role-name", role,
 		"--assume-role-policy-document", trust, "--tags", "Key="+discoveryTag+",Value="+cluster.Name)...)
 	commands := []string{create.String()}
-	attach := make([]Command, 0, len(nodeRolePolicies))
-	for _, policy := range nodeRolePolicies {
-		command := Cmd(awsCLI, awsArgs(cluster, "iam", "attach-role-policy", "--role-name", names.nodeRole,
+	attach := make([]Command, 0, len(policies))
+	for _, policy := range policies {
+		command := Cmd(awsCLI, awsArgs(cluster, "iam", "attach-role-policy", "--role-name", role,
 			"--policy-arn", "arn:"+cluster.Partition+":iam::aws:policy/"+policy)...)
 		attach = append(attach, command)
 		commands = append(commands, command.String())
 	}
 	roleExists := func(ctx context.Context) (bool, error) {
-		err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role", "--role-name", names.nodeRole)...))
+		err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role", "--role-name", role)...))
 		if NotFound(err) {
 			return false, nil
 		}
@@ -880,7 +960,7 @@ func nodeRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
 			} `json:"AttachedPolicies"`
 		}
 		err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "list-attached-role-policies", "--role-name",
-			names.nodeRole)...), &listed)
+			role)...), &listed)
 		if err != nil {
 			return nil, err
 		}
@@ -891,9 +971,8 @@ func nodeRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
 		return present, nil
 	}
 	return Step{
-		Title: "Create the node role " + names.nodeRole,
-		Why: "Karpenter's nodes join the cluster with this role. It carries the four AWS-managed policies an EKS " +
-			"node needs, and nothing else.",
+		Title:    title,
+		Why:      why,
 		Commands: commands,
 		Check: func(ctx context.Context) (bool, error) {
 			exists, err := roleExists(ctx)
@@ -904,7 +983,7 @@ func nodeRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
 			if err != nil {
 				return false, err
 			}
-			for _, policy := range nodeRolePolicies {
+			for _, policy := range policies {
 				if !present[policy] {
 					return false, nil
 				}
@@ -925,7 +1004,7 @@ func nodeRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
 			if err != nil {
 				return err
 			}
-			for i, policy := range nodeRolePolicies {
+			for i, policy := range policies {
 				if present[policy] {
 					continue
 				}
@@ -1028,24 +1107,24 @@ func controllerPolicy(cluster EKSCluster, names eksNames) string {
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
 }
 
-func podIdentityTrust() string {
+func karpenterTrust(cluster EKSCluster, hostPath string) string {
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
-		"Effect": "Allow", "Principal": map[string]any{"Service": "pods.eks.amazonaws.com"},
-		"Action": []string{"sts:AssumeRole", "sts:TagSession"}}}})
+		"Effect": "Allow", "Principal": map[string]any{"Federated": oidcProviderARN(cluster, hostPath)},
+		"Action": webIdentityAction,
+		"Condition": map[string]any{"StringEquals": map[string]any{
+			hostPath + ":aud": stsAudience,
+			hostPath + ":sub": "system:serviceaccount:" + kube.KarpenterNamespace + ":" + kube.KarpenterServiceAccount,
+		}}}}})
 }
 
-func controllerRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
+func controllerRoleStep(runner *Runner, cluster EKSCluster, names eksNames, hostPath string) Step {
+	trust := karpenterTrust(cluster, hostPath)
 	create := Cmd(awsCLI, awsArgs(cluster, "iam", "create-role", "--role-name", names.controllerRole,
-		"--assume-role-policy-document", podIdentityTrust(), "--tags", "Key="+discoveryTag+",Value="+cluster.Name)...)
+		"--assume-role-policy-document", trust, "--tags", "Key="+discoveryTag+",Value="+cluster.Name)...)
+	retrust := Cmd(awsCLI, awsArgs(cluster, "iam", "update-assume-role-policy", "--role-name", names.controllerRole,
+		"--policy-document", trust)...)
 	put := Cmd(awsCLI, awsArgs(cluster, "iam", "put-role-policy", "--role-name", names.controllerRole,
 		"--policy-name", controllerPolicyName, "--policy-document", controllerPolicy(cluster, names))...)
-	roleExists := func(ctx context.Context) (bool, error) {
-		err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role", "--role-name", names.controllerRole)...))
-		if NotFound(err) {
-			return false, nil
-		}
-		return err == nil, err
-	}
 	policyExists := func(ctx context.Context) (bool, error) {
 		err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name",
 			names.controllerRole, "--policy-name", controllerPolicyName)...))
@@ -1056,24 +1135,31 @@ func controllerRoleStep(runner *Runner, cluster EKSCluster, names eksNames) Step
 	}
 	return Step{
 		Title: "Create the controller role " + names.controllerRole,
-		Why: "Karpenter's controller assumes this role through EKS Pod Identity. Its policy is Karpenter's own, " +
-			"scoped to this cluster: it launches and terminates only instances tagged for " + cluster.Name +
-			", passes only " + names.nodeRole + ", and reads only the interruption queue " + names.queue + ".",
+		Why: "Karpenter's controller assumes this role with its service account token: only " +
+			kube.KarpenterNamespace + "/" + kube.KarpenterServiceAccount + " on this cluster may. Its policy is " +
+			"Karpenter's own, scoped to this cluster: it launches and terminates only instances tagged for " +
+			cluster.Name + ", passes only " + names.nodeRole + ", and reads only the interruption queue " +
+			names.queue + ".",
 		Commands: []string{create.String(), put.String()},
 		Check: func(ctx context.Context) (bool, error) {
-			exists, err := roleExists(ctx)
-			if err != nil || !exists {
+			role, exists, err := getRole(ctx, runner, cluster, names.controllerRole)
+			if err != nil || !exists || !sameDocument(role.Role.AssumeRolePolicyDocument, trust) {
 				return false, err
 			}
 			return policyExists(ctx)
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
-			exists, err := roleExists(ctx)
-			if err != nil {
+			role, exists, err := getRole(ctx, runner, cluster, names.controllerRole)
+			switch {
+			case err != nil:
 				return err
-			}
-			if !exists {
+			case !exists:
 				if err := runner.Run(ctx, create); err != nil {
+					return err
+				}
+			case !sameDocument(role.Role.AssumeRolePolicyDocument, trust):
+				note("trusting " + kube.KarpenterNamespace + "/" + kube.KarpenterServiceAccount + " through IRSA")
+				if err := runner.Run(ctx, retrust); err != nil {
 					return err
 				}
 			}
@@ -1304,7 +1390,7 @@ func authenticationModeStep(runner *Runner, cluster EKSCluster) Step {
 				return err
 			}
 			if !done {
-				return fmt.Errorf("EKS did not finish switching %s to %s within %s; run prepare again",
+				return fmt.Errorf("EKS did not finish switching %s to %s within %s; run "+connectCommand+" again",
 					cluster.Name, accessModeAPIAndConfigMap, crdWait)
 			}
 			return nil
@@ -1365,48 +1451,18 @@ func podIdentityAddonStep(runner *Runner, cluster EKSCluster, why string) Step {
 	}
 }
 
-func podIdentityAssociationStep(runner *Runner, cluster EKSCluster, names eksNames) Step {
-	role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + names.controllerRole
-	create := Cmd(awsCLI, awsArgs(cluster, "eks", "create-pod-identity-association", "--cluster-name", cluster.Name,
-		"--namespace", kube.KarpenterNamespace, "--service-account", kube.KarpenterServiceAccount, "--role-arn", role)...)
-	exists := func(ctx context.Context) (bool, error) {
-		var listed struct {
-			Associations []struct{} `json:"associations"`
-		}
-		err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "eks", "list-pod-identity-associations",
-			"--cluster-name", cluster.Name, "--namespace", kube.KarpenterNamespace, "--service-account",
-			kube.KarpenterServiceAccount)...), &listed)
-		if err != nil {
-			return false, err
-		}
-		return len(listed.Associations) > 0, nil
-	}
-	return Step{
-		Title:    "Give Karpenter's service account the controller role",
-		Why:      "Only " + kube.KarpenterNamespace + "/" + kube.KarpenterServiceAccount + " may assume " + names.controllerRole + ".",
-		Commands: []string{create.String()},
-		Check:    exists,
-		Apply: func(ctx context.Context, note func(string)) error {
-			present, err := exists(ctx)
-			if err != nil || present {
-				return err
-			}
-			return runner.Run(ctx, create)
-		},
-	}
-}
-
 func helmStep(runner *Runner, target *kube.Target, cluster EKSCluster, names eksNames) Step {
 	release := helmRelease{target: target, chart: karpenterChart, version: DefaultKarpenterVersion,
 		release: karpenterRelease, namespace: kube.KarpenterNamespace, values: []string{
 			"settings.clusterName=" + cluster.Name,
 			"settings.interruptionQueue=" + names.queue,
-			staticCapacityValue,
+			roleARNValue + "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + names.controllerRole,
+			"dnsPolicy=Default",
 			"controller.resources.requests.cpu=1",
 			"controller.resources.requests.memory=1Gi",
 			"controller.resources.limits.cpu=1",
 			"controller.resources.limits.memory=1Gi",
-		}, install: true, wait: true, timeout: helmTimeout}
+		}, wait: true, timeout: helmTimeout}
 	args := []string{"upgrade", "--install", karpenterRelease, karpenterChart, "--version", DefaultKarpenterVersion,
 		"--namespace", kube.KarpenterNamespace}
 	args = append(args, target.HelmArgs()...)
@@ -1416,13 +1472,12 @@ func helmStep(runner *Runner, target *kube.Target, cluster EKSCluster, names eks
 	install := Cmd(helmCLI, append(args, "--wait", "--timeout", helmTimeout.String())...)
 	return Step{
 		Title: "Install Karpenter " + DefaultKarpenterVersion + " into " + kube.KarpenterNamespace,
-		Why: "The chart installs Karpenter's resource definitions and its controller (two replicas), with" +
-			" static capacity on: Coral's rebalancing creates its new nodes as NodePools with a fixed count. " +
-			helmLibrary,
-		Commands:   []string{install.String()},
-		NotInPlace: StaticCapacityNotInPlace,
+		Why: "The chart installs Karpenter's resource definitions and its controller (two replicas), which runs on " +
+			"Fargate and signs in with the controller role. dnsPolicy=Default lets it reach AWS before CoreDNS has " +
+			"machines to run on. " + helmLibrary,
+		Commands: []string{install.String()},
 		Check: func(ctx context.Context) (bool, error) {
-			return kube.KarpenterReadyWithStaticCapacity(ctx, target)
+			return kube.KarpenterRunning(ctx, target)
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
 			note("helm is installing Karpenter and waiting for it to be ready")

@@ -17,36 +17,18 @@ const (
 
 	managedIdentityPrincipal = "ServicePrincipal"
 
-	nodeRemovalRoleDescription = "Lets the zoorik-agent of one AKS cluster read its agent pools, delete " +
-		"specific machines it has already drained, and lower an agent pool's minimum count. agentPools/write is " +
-		"the narrowest action for that and also allows creating or changing agent pools; the agent never creates " +
-		"a pool or a machine and never raises a count, minimum or maximum."
-
-	spotCapacityRoleDescription = "Lets the zoorik-agent of AKS clusters read a region's spot vCPU quota and " +
-		"usage, and ask Azure how likely spot capacity is for given VM sizes. Both are reads; they change nothing."
-
-	spotCapacityWhy = "It lets the identity read the region's spot vCPU quota and usage and ask Azure how likely " +
-		"spot capacity is for given machine sizes. Both are reads; they change nothing. Azure offers them only on " +
-		"the subscription, so the assignment is on the subscription. This step only adds these reads: node " +
-		"deletion works without it."
-
-	spotCapacityLeft = "node deletion is set up without it, and Zoorik reads no spot quota or score"
+	nodeManagerRoleDescription = "Lets the zoorik-agent of one AKS cluster read its agent pools and delete " +
+		"specific machines it has already drained. It cannot create, change or resize a pool."
 )
 
 var assignmentRetryMarkers = []string{"PrincipalNotFound", "RoleDefinitionDoesNotExist", "doesn't exist"}
 
-var nodeRemovalActions = []string{
+var nodeManagerActions = []string{
 	"Microsoft.ContainerService/managedClusters/read",
 	"Microsoft.ContainerService/managedClusters/agentPools/read",
 	"Microsoft.ContainerService/managedClusters/agentPools/machines/read",
 	"Microsoft.ContainerService/managedClusters/agentPools/deleteMachines/action",
 	"Microsoft.Authorization/permissions/read",
-	"Microsoft.ContainerService/managedClusters/agentPools/write",
-}
-
-var spotCapacityActions = []string{
-	"Microsoft.Compute/locations/usages/read",
-	"Microsoft.Compute/locations/placementScores/generate/action",
 }
 
 type azureIdentity struct {
@@ -82,10 +64,6 @@ type roleDefinition struct {
 	ID               string           `json:"id"`
 	AssignableScopes []string         `json:"assignableScopes"`
 	Permissions      []rolePermission `json:"permissions"`
-}
-
-func (d roleDefinition) removesNodesOnly() bool {
-	return d.only(nodeRemovalActions)
 }
 
 func (d roleDefinition) only(allowed []string) bool {
@@ -125,13 +103,8 @@ type customRole struct {
 	actions     []string
 }
 
-var (
-	nodeRemoval = customRole{name: nodeRemovalRole, description: nodeRemovalRoleDescription,
-		actions: nodeRemovalActions}
-
-	spotCapacity = customRole{name: spotCapacityRole, description: spotCapacityRoleDescription,
-		actions: spotCapacityActions}
-)
+var nodeManager = customRole{name: nodeManagerRole, description: nodeManagerRoleDescription,
+	actions: nodeManagerActions}
 
 func (r customRole) document(scopes []string) map[string]any {
 	return map[string]any{
@@ -157,16 +130,12 @@ func (r customRole) extension(existing roleDefinition, subscription string) stri
 	return compactJSON(document)
 }
 
-func (r customRole) ready(ctx context.Context, runner *Runner, subscription string) (bool, error) {
-	return customRoleReady(ctx, runner, subscription, r.name, r.actions)
-}
-
 func (r customRole) id(ctx context.Context, runner *Runner, subscription string) (string, error) {
 	return customRoleID(ctx, runner, subscription, r.name, r.actions)
 }
 
 func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
-	plan := Plan{Cloud: kube.CloudAzure, Provisioner: NodeDeletionTitle, Credential: "your Azure CLI sign-in (az)"}
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: PermissionTitle, Credential: "your Azure CLI sign-in (az)"}
 	cluster, shown, showCommand, ok := signInAKS(ctx, runner, &plan, input, aksNodeDeletion)
 	if !ok {
 		return NodeDeletion{Plan: plan}
@@ -212,35 +181,30 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		chosen = own
 	}
 
-	extended, ok := roleToDefine(ctx, runner, &plan, subscription, nodeRemoval)
+	extended, ok := roleToDefine(ctx, runner, &plan, subscription, nodeManager)
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
-	spotExtended, ok := roleToDefine(ctx, runner, &plan, subscription, spotCapacity)
-	if !ok {
-		return NodeDeletion{Plan: plan}
-	}
-	var legacy []string
-	var err error
-	if chosen.PrincipalID != "" {
-		legacy, err = roleAssignmentsOn(ctx, runner, cluster, legacyNodeRemovalRole, chosen.PrincipalID)
+	legacy := map[string][]string{}
+	for _, role := range legacyNodeRemovalRoles {
+		if chosen.PrincipalID == "" {
+			break
+		}
+		ids, err := roleAssignmentsOn(ctx, runner, cluster, role, chosen.PrincipalID)
 		if err != nil {
 			plan.block("Azure would not list the role assignments on "+cluster.ID()+": "+err.Error(),
 				"Check that your sign-in may read them, and run this again. Nothing has been changed.")
 			return NodeDeletion{Plan: plan}
 		}
-	}
-	if len(legacy) > 0 {
-		plan.Found = append(plan.Found, chosen.Name+" holds \""+legacyNodeRemovalRole+"\" on "+cluster.Name+
-			", which only deletes machines; \""+nodeRemovalRole+"\" replaces it")
+		if len(ids) > 0 {
+			legacy[role] = ids
+			plan.Found = append(plan.Found, chosen.Name+" holds \""+role+"\" on "+cluster.Name+"; \""+
+				nodeManagerRole+"\" replaces it")
+		}
 	}
 
-	plan.note("Zoorik never creates a machine itself. The identity below may read this cluster, delete a named " +
-		"machine of one of its agent pools, and create or change its agent pools, sizes and VM sizes included, " +
-		"because Azure has no narrower permission than agentPools/write. The agent only ever lowers an autoscaled " +
-		"pool's minimum count, never below 1 on a " +
-		"System pool or 0 on a User pool, and only when that minimum alone keeps a node it has cordoned and " +
-		"emptied. It never raises a count, minimum or maximum, and disconnect puts every minimum it lowered back.")
+	plan.note("The identity below may read this cluster, its agent pools and their machines, and delete a named " +
+		"machine of one of its agent pools. It cannot create, change or resize a pool.")
 
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
 		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
@@ -252,22 +216,18 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 			identityStep(runner, cluster, chosen, shown.Location, identityShow),
 			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
 	}
-	upgrade := []Step{roleDefinitionStep(runner, subscription, extended),
-		roleAssignmentStep(runner, cluster, chosen, identityShow)}
-	if len(legacy) > 0 {
-		upgrade = append(upgrade, legacyAssignmentRemovalStep(runner, cluster, chosen, identityShow, legacy))
-	}
-	upgrade = append(upgrade, spotCapacitySteps(runner, cluster, chosen, identityShow, spotExtended)...)
-	var earlier string
-	if len(legacy) > 0 {
-		for i := range upgrade {
-			upgrade[i].Upgrade = true
+	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, extended),
+		roleAssignmentStep(runner, cluster, chosen, identityShow))
+	for _, role := range legacyNodeRemovalRoles {
+		if ids := legacy[role]; len(ids) > 0 {
+			plan.Steps = append(plan.Steps, legacyAssignmentRemovalStep(runner, cluster, chosen, identityShow, role, ids))
 		}
-		earlier = "\"" + legacyNodeRemovalRole + "\" held by " + chosen.Name
 	}
-	plan.Steps = append(plan.Steps, upgrade...)
+	if chosen.PrincipalID != "" && !spotRoleRemoval(ctx, runner, &plan, cluster, []string{chosen.PrincipalID}) {
+		return NodeDeletion{Plan: plan}
+	}
 
-	return NodeDeletion{Plan: plan, Earlier: earlier, Bind: func(ctx context.Context) (Binding, error) {
+	return NodeDeletion{Plan: plan, Bind: func(ctx context.Context) (Binding, error) {
 		var bound azureIdentity
 		if err := runner.JSON(ctx, identityShow, &bound); err != nil {
 			return Binding{}, err
@@ -280,7 +240,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 }
 
 func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input) Plan {
-	plan := Plan{Cloud: kube.CloudAzure, Provisioner: NodeDeletionTitle, Credential: "your Azure CLI sign-in (az)"}
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: PermissionTitle, Credential: "your Azure CLI sign-in (az)"}
 	cluster, shown, _, ok := signInAKS(ctx, runner, &plan, input, aksRemoval)
 	if !ok {
 		return plan
@@ -290,7 +250,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 
 	var holders []string
 	var unassign []Step
-	for _, role := range []string{nodeRemovalRole, legacyNodeRemovalRole} {
+	for _, role := range append([]string{nodeManagerRole}, legacyNodeRemovalRoles...) {
 		assignments, err := assignmentsAt(ctx, runner, subscription, cluster.ID(), role)
 		if err != nil {
 			plan.block("Azure would not list the role assignments on "+cluster.ID()+": "+err.Error(),
@@ -305,7 +265,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 		if len(ids) > 0 {
 			plan.Found = append(plan.Found, fmt.Sprintf("%d assignment(s) of \"%s\" on %s", len(ids), role,
 				cluster.Name))
-		} else if role == legacyNodeRemovalRole {
+		} else if role != nodeManagerRole {
 			continue
 		}
 		unassign = append(unassign, assignmentRemovalStep(runner, cluster, role, ids))
@@ -347,7 +307,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 			clusterTagValue(cluster.ID()))
 		plan.Steps = append(plan.Steps, ownIdentityRemoval(runner, cluster, name, identityShow)...)
 	}
-	for _, role := range []string{nodeRemovalRole, legacyNodeRemovalRole, spotCapacityRole} {
+	for _, role := range append(append([]string{nodeManagerRole}, legacyNodeRemovalRoles...), spotCapacityRole) {
 		definitions, err := customRoles(ctx, runner, subscription, role)
 		if err != nil {
 			plan.block("Azure would not list the role \""+role+"\": "+err.Error(),
@@ -368,7 +328,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 	}
 	if shown.napOn() {
 		plan.note("Workload identity, the OIDC issuer and Node Auto Provisioning stay on, so a cluster autoscaler " +
-			"prepare turned off stays off.")
+			"connect turned off stays off.")
 	} else {
 		plan.note("Workload identity and the OIDC issuer stay on.")
 	}
@@ -435,6 +395,30 @@ func spotCapacityRemovalStep(runner *Runner, subscription string, holders, idsAt
 	}
 }
 
+func spotRoleRemoval(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, holders []string) bool {
+	subscription := cluster.Subscription
+	held, err := spotCapacityAssignments(ctx, runner, subscription, holders)
+	if err != nil {
+		plan.block("Azure would not list the role assignments on subscription "+subscription+": "+err.Error(),
+			"Check that your sign-in may read them, and run this again. Nothing has been changed.")
+		return false
+	}
+	if len(held) > 0 {
+		plan.Steps = append(plan.Steps, spotCapacityRemovalStep(runner, subscription, holders, held))
+	}
+	definitions, err := customRoles(ctx, runner, subscription, spotCapacityRole)
+	if err != nil {
+		plan.block("Azure would not list the role \""+spotCapacityRole+"\": "+err.Error(),
+			"Check that your sign-in may read role definitions in subscription "+subscription+", and run this "+
+				"again. Nothing has been changed.")
+		return false
+	}
+	if len(definitions) > 0 && otherAssignments(ctx, runner, cluster, definitions, holders) == 0 {
+		plan.Steps = append(plan.Steps, roleRemovalStep(runner, subscription, spotCapacityRole))
+	}
+	return true
+}
+
 func roleRemovalStep(runner *Runner, subscription, role string) Step {
 	kept := ""
 	remove := Cmd(azureCLI, "role", "definition", "delete", "--subscription", subscription, "--name", role,
@@ -482,9 +466,9 @@ func assignmentRemovalStep(runner *Runner, cluster AzureCluster, role string, id
 	if len(shown) == 0 {
 		shown = []string{"<assignment ids>"}
 	}
-	allows := "delete machines of this cluster's agent pools and change those pools"
-	if role == legacyNodeRemovalRole {
-		allows = "delete machines of this cluster's agent pools"
+	allows := "delete machines of this cluster's agent pools"
+	if role == legacyNodeRemovalRoles[1] {
+		allows += " and change those pools"
 	}
 	return Step{
 		Title: "Remove the \"" + role + "\" assignments on " + cluster.Name,
@@ -822,10 +806,10 @@ func federatedCredentialStep(runner *Runner, cluster AzureCluster, chosen azureI
 
 func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefinition) Step {
 	ready := func(ctx context.Context) (bool, error) {
-		return nodeRemovalRoleReady(ctx, runner, subscription)
+		return nodeManagerRoleReady(ctx, runner, subscription)
 	}
 	unlisted := fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
-		nodeRemovalRole, subscription, crdWait)
+		nodeManagerRole, subscription, crdWait)
 	awaitListed := func(ctx context.Context, note func(string), unlisted error) error {
 		listed, err := roleListed(ctx, note, subscription, ready)
 		if err != nil {
@@ -838,14 +822,13 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 	}
 	if extended != nil {
 		update := Cmd(azureCLI, "role", "definition", "update", "--role-definition",
-			nodeRemoval.extension(*extended, subscription), "-o", "none")
+			nodeManager.extension(*extended, subscription), "-o", "none")
 		return Step{
-			Title: "Make the role \"" + nodeRemovalRole + "\" assignable in subscription " + subscription,
+			Title: "Make the role \"" + nodeManagerRole + "\" assignable in subscription " + subscription,
 			Why: "Custom role names are unique in an Azure tenant, and this role is already defined there for " +
 				strings.Join(extended.AssignableScopes, ", ") + ". Adding this subscription to its assignable scopes " +
 				"lets it be assigned on this cluster; what it allows stays the same: read the cluster, its agent " +
-				"pools and their machines, delete named machines, and write agent pools, which the agent uses only " +
-				"to lower an autoscaled pool's minimum count.",
+				"pools and their machines, and delete named machines.",
 			Commands: []string{update.String()},
 			Check:    ready,
 			Apply: func(ctx context.Context, note func(string)) error {
@@ -861,13 +844,11 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 		}
 	}
 	create := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
-		nodeRemoval.definition(subscription), "-o", "none")
+		nodeManager.definition(subscription), "-o", "none")
 	return Step{
-		Title: "Define the role \"" + nodeRemovalRole + "\" in subscription " + subscription,
-		Why: "It reads the cluster, its agent pools and their machines, deletes named machines, and writes agent " +
-			"pools: Azure has no narrower action than agentPools/write for lowering a pool's minimum count, which " +
-			"is all the agent uses it for. It is defined once per subscription and assigned only on the clusters " +
-			"that use it.",
+		Title: "Define the role \"" + nodeManagerRole + "\" in subscription " + subscription,
+		Why: "It reads the cluster, its agent pools and their machines, and deletes named machines. It is defined " +
+			"once per subscription and assigned only on the clusters that use it.",
 		Commands: []string{create.String()},
 		Check:    ready,
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -880,7 +861,7 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 				return awaitListed(ctx, note, fmt.Errorf("a custom role named %q already exists in this Azure "+
 					"tenant, in a subscription your sign-in cannot list; check that it allows exactly %s and nothing "+
 					"else, add \"/subscriptions/%s\" to its AssignableScopes with az role definition update, and run "+
-					"this again: %w", nodeRemovalRole, strings.Join(nodeRemovalActions, ", "), subscription, err))
+					"this again: %w", nodeManagerRole, strings.Join(nodeManagerActions, ", "), subscription, err))
 			}
 			if err != nil {
 				return err
@@ -898,13 +879,13 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 	}
 	principal := principalOf(runner, identityShow)
 	return Step{
-		Title: "Assign \"" + nodeRemovalRole + "\" to " + chosen.Name + " on " + cluster.Name + " only",
+		Title: "Assign \"" + nodeManagerRole + "\" to " + chosen.Name + " on " + cluster.Name + " only",
 		Why: "The assignment's scope is this one managed cluster, so the identity can delete machines of this " +
-			"cluster's agent pools and create or change those pools, and nothing in any other cluster.",
+			"cluster's agent pools, and nothing in any other cluster.",
 		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-			nodeRemovalRole).String()},
+			nodeManagerRole).String()},
 		Check: func(ctx context.Context) (bool, error) {
-			ready, err := nodeRemovalRoleReady(ctx, runner, cluster.Subscription)
+			ready, err := nodeManagerRoleReady(ctx, runner, cluster.Subscription)
 			if err != nil || !ready {
 				return false, err
 			}
@@ -912,7 +893,7 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 			if err != nil || id == "" {
 				return false, err
 			}
-			ids, err := roleAssignmentsOn(ctx, runner, cluster, nodeRemovalRole, id)
+			ids, err := roleAssignmentsOn(ctx, runner, cluster, nodeManagerRole, id)
 			return len(ids) > 0, err
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -925,7 +906,7 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 			}
 			note("assigning; Azure can take a few minutes to see a new identity or role")
 			done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
-				return nodeRemoval.id(ctx, runner, cluster.Subscription)
+				return nodeManager.id(ctx, runner, cluster.Subscription)
 			}, func(role string) Command { return assign(id, role) })
 			if err != nil {
 				return err
@@ -939,19 +920,19 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 }
 
 func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
-	idsAtPlan []string) Step {
+	role string, idsAtPlan []string) Step {
 	principal := principalOf(runner, identityShow)
 	assigned := func(ctx context.Context) ([]string, error) {
 		id, err := principal(ctx)
 		if err != nil || id == "" {
 			return nil, err
 		}
-		return roleAssignmentsOn(ctx, runner, cluster, legacyNodeRemovalRole, id)
+		return roleAssignmentsOn(ctx, runner, cluster, role, id)
 	}
 	return Step{
-		Title: "Remove the \"" + legacyNodeRemovalRole + "\" assignment of " + chosen.Name + " on " + cluster.Name,
-		Why: "\"" + nodeRemovalRole + "\", assigned above, allows everything it did. The role \"" +
-			legacyNodeRemovalRole + "\" itself stays defined for the clusters that still use it.",
+		Title: "Remove the \"" + role + "\" assignment of " + chosen.Name + " on " + cluster.Name,
+		Why: "\"" + nodeManagerRole + "\", assigned above, replaces it. The role \"" + role + "\" itself stays " +
+			"defined for the clusters that still use it.",
 		Commands: []string{unassignCommand(cluster.Subscription, idsAtPlan).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			ids, err := assigned(ctx)
@@ -963,119 +944,6 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 				return err
 			}
 			return runner.Run(ctx, unassignCommand(cluster.Subscription, ids))
-		},
-	}
-}
-
-func spotCapacitySteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
-	extended *roleDefinition) []Step {
-	subscription := cluster.Subscription
-	scope := "/subscriptions/" + subscription
-	ready := func(ctx context.Context) (bool, error) {
-		return spotCapacity.ready(ctx, runner, subscription)
-	}
-	title := "Define the role \"" + spotCapacityRole + "\" in subscription " + subscription
-	define := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
-		spotCapacity.definition(subscription), "-o", "none")
-	if extended != nil {
-		title = "Make the role \"" + spotCapacityRole + "\" assignable in subscription " + subscription
-		define = Cmd(azureCLI, "role", "definition", "update", "--role-definition",
-			spotCapacity.extension(*extended, subscription), "-o", "none")
-	}
-	assign := func(principal, role string) Command {
-		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
-			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
-			role, "--scope", scope, "-o", "none")
-	}
-	principal := principalOf(runner, identityShow)
-	undefined, unassigned := "", ""
-	return []Step{
-		{
-			Title:    title,
-			Why:      spotCapacityWhy,
-			Commands: []string{define.String()},
-			Check:    ready,
-			Apply: func(ctx context.Context, note func(string)) error {
-				present, err := ready(ctx)
-				if err != nil || present {
-					return err
-				}
-				err = runner.Run(ctx, define)
-				exists := stderrHas(err, "RoleDefinitionWithSameNameExists")
-				switch {
-				case stderrHas(err, "AuthorizationFailed"):
-					undefined = "not granted, as your sign-in may not define the role on the subscription; " +
-						spotCapacityLeft
-					return nil
-				case err != nil && !exists:
-					return err
-				}
-				listed, err := roleListed(ctx, note, subscription, ready)
-				switch {
-				case err != nil:
-					return err
-				case listed:
-					return nil
-				case exists:
-					undefined = "not granted, as a role of this name is defined in a subscription your sign-in " +
-						"cannot list; " + spotCapacityLeft
-					return nil
-				}
-				return fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
-					spotCapacityRole, subscription, crdWait)
-			},
-			Kept: func() string { return undefined },
-		},
-		{
-			Title: "Assign \"" + spotCapacityRole + "\" to " + chosen.Name + " on subscription " + subscription,
-			Why:   spotCapacityWhy,
-			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-				spotCapacityRole).String()},
-			Check: func(ctx context.Context) (bool, error) {
-				present, err := ready(ctx)
-				if err != nil || !present {
-					return false, err
-				}
-				id, err := principal(ctx)
-				if err != nil || id == "" {
-					return false, err
-				}
-				ids, err := roleAssignmentsAt(ctx, runner, subscription, scope, spotCapacityRole, id)
-				if stderrHas(err, "AuthorizationFailed") {
-					return false, nil
-				}
-				return len(ids) > 0, err
-			},
-			Apply: func(ctx context.Context, note func(string)) error {
-				if undefined != "" {
-					unassigned = "not granted, as the role above is not defined"
-					return nil
-				}
-				id, err := principal(ctx)
-				if err != nil {
-					return err
-				}
-				if id == "" {
-					return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
-				}
-				note("assigning; Azure can take a few minutes to see a new identity or role")
-				done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
-					return spotCapacity.id(ctx, runner, subscription)
-				}, func(role string) Command { return assign(id, role) })
-				if stderrHas(err, "AuthorizationFailed") {
-					unassigned = "not granted, as your sign-in may not assign it on the subscription; " +
-						spotCapacityLeft
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if !done {
-					return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
-				}
-				return nil
-			},
-			Kept: func() string { return unassigned },
 		},
 	}
 }
@@ -1205,8 +1073,8 @@ func roleListed(ctx context.Context, note func(string), subscription string,
 	return waitFor(ctx, func() (bool, error) { return ready(ctx) })
 }
 
-func nodeRemovalRoleReady(ctx context.Context, runner *Runner, subscription string) (bool, error) {
-	return customRoleReady(ctx, runner, subscription, nodeRemovalRole, nodeRemovalActions)
+func nodeManagerRoleReady(ctx context.Context, runner *Runner, subscription string) (bool, error) {
+	return customRoleReady(ctx, runner, subscription, nodeManagerRole, nodeManagerActions)
 }
 
 func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string) (bool,

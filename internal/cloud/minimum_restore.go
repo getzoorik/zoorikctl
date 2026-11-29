@@ -42,10 +42,11 @@ func (g managedNodegroup) restore() (minimumRestore, string, bool) {
 }
 
 type autoScalingGroup struct {
-	Name    string `json:"AutoScalingGroupName"`
-	MinSize int    `json:"MinSize"`
-	MaxSize int    `json:"MaxSize"`
-	Tags    []struct {
+	Name            string `json:"AutoScalingGroupName"`
+	MinSize         int    `json:"MinSize"`
+	MaxSize         int    `json:"MaxSize"`
+	DesiredCapacity int    `json:"DesiredCapacity"`
+	Tags            []struct {
 		Key   string `json:"Key"`
 		Value string `json:"Value"`
 	} `json:"Tags"`

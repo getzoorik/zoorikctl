@@ -1,0 +1,348 @@
+package kube
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/getzoorik/zoorikctl/internal/setup"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+)
+
+const (
+	ConnectRecordName = "zoorik-connect-record"
+
+	NodeManagerGrant = "node-manager"
+
+	CoralNodePool = "zoorik"
+
+	CoralSystemNodePool = "zoorik-system"
+
+	AnswerYes = "yes"
+
+	AnswerNo = "no"
+
+	recordAnswer = "answer"
+
+	recordBlocker = "blocker"
+
+	recordProvisioner = "provisioner"
+
+	recordRecordedAt = "recordedAt"
+
+	provisionerPending = "pending"
+
+	provisionerReady = "ready"
+
+	recordPoolName = "name"
+
+	gateHoldKey = "hold"
+
+	eksNodeGroupLabel = "eks.amazonaws.com/nodegroup"
+
+	nodePoolPoll = 5 * time.Second
+)
+
+type ConnectRecord struct {
+	Answer  string
+	Blocker string
+	Key     string
+	Pools   string
+}
+
+func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
+	kept := make([]setup.Document, 0, len(docs))
+	for _, doc := range docs {
+		if doc.GetLabels()[GrantLabel] != NodeManagerGrant {
+			kept = append(kept, doc)
+		}
+	}
+	return kept
+}
+
+// WriteConnectRecord keeps the pool values once a Yes connect has written them: by then Coral may have emptied
+// the pools, and disconnect puts back what the record holds.
+func WriteConnectRecord(ctx context.Context, target *Target, record ConnectRecord, now time.Time) error {
+	configMaps := target.Clientset.CoreV1().ConfigMaps(AgentNamespace)
+	existing, err := configMaps.Get(ctx, ConnectRecordName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = configMaps.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: ConnectRecordName, Namespace: AgentNamespace,
+				Labels: map[string]string{ManagedByLabelKey: FieldManager}},
+			Data: recordData(nil, record, now),
+		}, metav1.CreateOptions{FieldManager: FieldManager})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	existing.Data = recordData(existing.Data, record, now)
+	_, err = configMaps.Update(ctx, existing, metav1.UpdateOptions{FieldManager: FieldManager})
+	return err
+}
+
+func recordData(previous map[string]string, record ConnectRecord, now time.Time) map[string]string {
+	data := map[string]string{
+		recordAnswer:     record.Answer,
+		recordBlocker:    record.Blocker,
+		recordRecordedAt: now.UTC().Format(time.RFC3339),
+	}
+	if provisioner, written := previous[recordProvisioner]; written {
+		data[recordProvisioner] = provisioner
+		if pools, held := previous[record.Key]; held {
+			data[record.Key] = pools
+			if record.Answer == AnswerYes {
+				data[record.Key] = withNewPools(pools, record.Pools)
+			}
+		}
+		return data
+	}
+	if record.Key != "" {
+		data[record.Key] = record.Pools
+	}
+	if record.Answer == AnswerYes {
+		data[recordProvisioner] = provisionerPending
+	}
+	return data
+}
+
+// withNewPools adds the pools made since the record was written: this connect may change them too.
+func withNewPools(held, found string) string {
+	var record, now map[string]any
+	if json.Unmarshal([]byte(held), &record) != nil || json.Unmarshal([]byte(found), &now) != nil {
+		return held
+	}
+	for list, value := range now {
+		pools, _ := value.([]any)
+		kept, _ := record[list].([]any)
+		for _, pool := range pools {
+			if !slices.ContainsFunc(kept, func(one any) bool { return recordedName(one) == recordedName(pool) }) {
+				kept = append(kept, pool)
+				record[list] = kept
+			}
+		}
+	}
+	merged, err := json.Marshal(record)
+	if err != nil {
+		return held
+	}
+	return string(merged)
+}
+
+func recordedName(pool any) any {
+	fields, _ := pool.(map[string]any)
+	return fields[recordPoolName]
+}
+
+func MarkProvisionerReady(ctx context.Context, target *Target) error {
+	configMaps := target.Clientset.CoreV1().ConfigMaps(AgentNamespace)
+	existing, err := configMaps.Get(ctx, ConnectRecordName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if existing.Data == nil {
+		existing.Data = map[string]string{}
+	}
+	existing.Data[recordProvisioner] = provisionerReady
+	_, err = configMaps.Update(ctx, existing, metav1.UpdateOptions{FieldManager: FieldManager})
+	return err
+}
+
+func ConnectRecordAnswer(ctx context.Context, target *Target) (string, error) {
+	existing, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, ConnectRecordName,
+		metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return existing.Data[recordAnswer], nil
+}
+
+// PinnedPods lists, for each built-in pool, the pods that can run on it and on none of Coral's pools, judged only
+// by the karpenter.sh/nodepool label in their node selector and required node affinity.
+func PinnedPods(ctx context.Context, target *Target, builtIn, coral []string) (map[string][]string, error) {
+	pods, err := target.Clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	pinned := map[string][]string{}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if slices.ContainsFunc(coral, func(pool string) bool { return runsOnPool(pod, pool) }) {
+			continue
+		}
+		for _, pool := range builtIn {
+			if runsOnPool(pod, pool) {
+				pinned[pool] = append(pinned[pool], pod.Namespace+"/"+pod.Name)
+			}
+		}
+	}
+	return pinned, nil
+}
+
+func runsOnPool(pod corev1.Pod, pool string) bool {
+	if value, set := pod.Spec.NodeSelector[karpenterNodePoolLabel]; set && value != pool {
+		return false
+	}
+	affinity := pod.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil ||
+		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return true
+	}
+	terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(terms, func(term corev1.NodeSelectorTerm) bool { return poolTermAllows(term, pool) })
+}
+
+func poolTermAllows(term corev1.NodeSelectorTerm, pool string) bool {
+	set := labels.Set{karpenterNodePoolLabel: pool}
+	for _, expression := range term.MatchExpressions {
+		if expression.Key != karpenterNodePoolLabel {
+			continue
+		}
+		operator, known := nodeOperators[expression.Operator]
+		if !known {
+			return false
+		}
+		requirement, err := labels.NewRequirement(expression.Key, operator, expression.Values)
+		if err != nil || !requirement.Matches(set) {
+			return false
+		}
+	}
+	return true
+}
+
+// AwaitSwitchOff waits until Coral's pools are Ready and the gate holds. The switch-off drains the built-in pools'
+// machines at once, and a gate that does not hold lets every eviction through before the new copy is Ready.
+func AwaitSwitchOff(ctx context.Context, target *Target, names []string, deadline time.Time) (bool, error) {
+	for {
+		ready, err := false, target.Rediscover()
+		if err == nil {
+			ready, err = switchOffReady(ctx, target, names)
+		}
+		if ready || !time.Now().Before(deadline) {
+			return ready, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(nodePoolPoll):
+		}
+	}
+}
+
+func switchOffReady(ctx context.Context, target *Target, names []string) (bool, error) {
+	for _, name := range names {
+		if ready, err := NodePoolReady(ctx, target, name); err != nil || !ready {
+			return false, err
+		}
+	}
+	gate, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, EvictionGate, metav1.GetOptions{})
+	if err != nil {
+		return false, err
+	}
+	_, holds := gate.Data[gateHoldKey]
+	return holds, nil
+}
+
+func NodePoolReady(ctx context.Context, target *Target, name string) (bool, error) {
+	gvr, served := mappedResource(target, KarpenterGroup, KindNodePool)
+	if !served {
+		return false, nil
+	}
+	item, err := target.Dynamic.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return readyCondition(item), nil
+}
+
+func readyCondition(item *unstructured.Unstructured) bool {
+	conditions, _, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+	for _, condition := range conditions {
+		entry, ok := condition.(map[string]any)
+		if ok && entry["type"] == "Ready" {
+			return entry["status"] == "True"
+		}
+	}
+	return false
+}
+
+func KarpenterRunning(ctx context.Context, target *Target) (bool, error) {
+	controllers, err := karpenterControllers(ctx, target)
+	if err != nil {
+		return false, err
+	}
+	return Autoprovisioner{Controllers: controllers}.KarpenterRunning(), nil
+}
+
+// KarpenterNodeGroups names the managed node groups that run a Karpenter controller pod, and the EC2 instance ids
+// of the other nodes that do. Fargate nodes are left out.
+func KarpenterNodeGroups(ctx context.Context, target *Target) ([]string, []string, error) {
+	controllers, err := karpenterControllers(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	var groups, instances []string
+	for _, controller := range controllers {
+		deployment, err := target.Clientset.AppsV1().Deployments(controller.Namespace).Get(ctx, controller.Name,
+			metav1.GetOptions{})
+		if err != nil {
+			return nil, nil, err
+		}
+		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+		if err != nil {
+			return nil, nil, err
+		}
+		pods, err := target.Clientset.CoreV1().Pods(controller.Namespace).List(ctx,
+			metav1.ListOptions{LabelSelector: selector.String()})
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, pod := range pods.Items {
+			if pod.Spec.NodeName == "" {
+				continue
+			}
+			node, err := target.Clientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			switch {
+			case node.Labels[eksComputeTypeLabel] == "fargate":
+			case node.Labels[eksNodeGroupLabel] != "":
+				groups = appendNew(groups, node.Labels[eksNodeGroupLabel])
+			default:
+				if match := awsProviderInstance.FindStringSubmatch(strings.TrimSpace(node.Spec.ProviderID)); match != nil {
+					instances = appendNew(instances, match[1])
+				}
+			}
+		}
+	}
+	return groups, instances, nil
+}
+
+func appendNew(list []string, value string) []string {
+	if slices.Contains(list, value) {
+		return list
+	}
+	return append(list, value)
+}

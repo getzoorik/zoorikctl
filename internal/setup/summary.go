@@ -36,6 +36,7 @@ var clusterScopedKinds = map[string]bool{
 	"MutatingWebhookConfiguration":     true,
 	"ValidatingAdmissionPolicy":        true,
 	"ValidatingAdmissionPolicyBinding": true,
+	"ValidatingWebhookConfiguration":   true,
 }
 
 func Summarize(docs []Document) Summary {

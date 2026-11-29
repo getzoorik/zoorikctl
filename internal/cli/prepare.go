@@ -16,32 +16,16 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/ui"
 )
 
-type prepareOptions struct {
-	commonOptions
-	ClusterResourceID string
-}
-
-const prepareCanceled = "Prepare canceled."
-
 const strayEnterWindow = 300 * time.Millisecond
 
 var errStepNotInPlace = errors.New("a step ran without an error, and its check does not find it in place")
 
-func parsePrepare(args []string, out, errOut io.Writer) (*prepareOptions, error) {
-	options := &prepareOptions{}
+func parsePrepare(args []string, out, errOut io.Writer) (*commonOptions, error) {
+	options := &commonOptions{}
 	set := flag.NewFlagSet("zoorikctl cluster prepare", flag.ContinueOnError)
-	commonFlags(set, &options.commonOptions)
-	set.StringVar(&options.ClusterResourceID, "cluster-resource-id", "",
-		"the AKS managed cluster's ARM id or the EKS cluster's ARN")
-	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
+	targetFlags(set, options)
+	if parsed, err := parseCommon(set, args, out, errOut, options); !parsed {
 		return nil, err
-	}
-	options.ClusterResourceID = strings.TrimSpace(options.ClusterResourceID)
-	if options.ClusterResourceID != "" {
-		if _, ok := kube.ParseClusterResource(options.ClusterResourceID); !ok {
-			return nil, usageError(set.Name(), fmt.Sprintf("--cluster-resource-id=%q is neither an AKS managed "+
-				"cluster's ARM id nor an EKS cluster's ARN.", options.ClusterResourceID))
-		}
 	}
 	return options, nil
 }
@@ -67,9 +51,6 @@ func runPrepare(ctx context.Context, args []string, s *session) error {
 	out.Field("Cluster", text.OrNone(target.ClusterName))
 	out.Field("API server", target.ServerURL)
 	out.Field("Kubeconfig", text.OrNone(target.Origin))
-	if options.ClusterResourceID != "" {
-		out.Field("Cluster resource", options.ClusterResourceID)
-	}
 
 	out.Section("Cluster Access")
 	spinner := out.Spin("Connecting to " + target.ServerURL + "...")
@@ -89,9 +70,6 @@ func runPrepare(ctx context.Context, args []string, s *session) error {
 	if identity.Region != "" {
 		out.Field("Region", identity.Region)
 	}
-	if err := requirePinMatches(options.ClusterResourceID, identity); err != nil {
-		return err
-	}
 	warnings.flush()
 
 	out.Section("Node Provisioning")
@@ -109,107 +87,7 @@ func runPrepare(ctx context.Context, args []string, s *session) error {
 	}
 	printReadiness(out, identity.Cloud, pools, found.NodePoolsServed || found.AutoModeServed)
 	warnings.flush()
-
-	out.Section("Plan")
-	if identity.Cloud == kube.CloudLocal {
-		out.Success("A local cluster: no node provisioner is set up for it")
-		out.Detail("Live migration on a local cluster moves pods only between the nodes it already has. The " +
-			"readiness report above is what applies.")
-		return nil
-	}
-	plan := planProvisioner(ctx, out, target, identity, found, clusterResourceOf(options.ClusterResourceID), nil)
-	if plan.Cluster != "" {
-		out.Field("Cloud cluster", plan.Cluster)
-	}
-	for _, line := range plan.Found {
-		out.Dim(line)
-	}
-	if plan.Present && len(plan.Steps) == 0 && len(plan.Blockers) == 0 {
-		out.Success(plan.Provisioner + " is already on this cluster; prepare changes nothing")
-		warnRebalancingUnavailable(out, plan)
-		printNotes(out, plan.Notes)
-		return nil
-	}
-	if plan.Present {
-		out.Success(plan.Provisioner + " is already on this cluster")
-	}
-	if len(plan.Blockers) > 0 {
-		printNotes(out, plan.Notes)
-		if options.DryRun && plan.ToolingBlocked() {
-			for _, blocker := range plan.Blockers {
-				out.Warn(blocker.What)
-				out.Detail(blocker.Remedy)
-			}
-			out.Blank()
-			out.Info("Dry run: the cloud was not read, so no step is planned. Nothing was changed.")
-			return nil
-		}
-		return planBlocked(plan)
-	}
-
-	if err := checkSteps(ctx, out, &plan); err != nil {
-		return err
-	}
-	printSetupPlan(out, plan)
-
-	pending := plan.Pending()
-	if len(pending) == 0 {
-		out.Blank()
-		out.Success(plan.Provisioner + " is already set up; nothing was changed.")
-		return nil
-	}
-	if options.DryRun {
-		out.Blank()
-		out.Info("Dry run: nothing was changed. Run it again without --dry-run to make these changes.")
-		return nil
-	}
-
-	out.Section("Confirm")
-	if err := confirmCloudChanges(ctx, s, plan, len(pending), options.Yes, prepareCanceled); err != nil {
-		return err
-	}
-
-	out.Section("Set Up " + plan.Provisioner)
-	if err := applySteps(ctx, out, plan, pending); err != nil {
-		return err
-	}
-	warnings.flush()
-
-	if err := target.Rediscover(); err == nil {
-		if after, err := kube.DetectAutoprovisioner(ctx, target); err == nil {
-			out.Blank()
-			printProvisioning(out, identity.Cloud, after)
-		}
-	}
-	out.Blank()
-	where := text.OrText(plan.Cluster, target.ContextName)
-	if plan.Present {
-		out.Success(fmt.Sprintf("%s was already on %s; the %d change(s) above are made.", plan.Provisioner, where,
-			len(pending)))
-		adds := " adds nodes for Pending pods as before."
-		if plan.Poolless {
-			adds = " now adds nodes for Pending pods."
-		}
-		out.Paragraph("", "Running prepare again changes nothing. "+plan.Provisioner+adds+" Zoorik only removes "+
-			"nodes, and adds its own zoorik-* pools on it when live migration or rebalancing needs them.")
-		return nil
-	}
-	out.Success(plan.Provisioner + " is set up on " + where + ".")
-	out.Paragraph("", "Running prepare again changes nothing. "+plan.Provisioner+" now adds nodes for Pending pods. "+
-		"Zoorik only removes nodes, and adds its own zoorik-* pools on it when live migration or rebalancing needs "+
-		"them. Node pools that are not ready for live migration stay as they are.")
 	return nil
-}
-
-func warnRebalancingUnavailable(out *ui.Printer, plan cloud.Plan) {
-	if plan.Provisioner != cloud.ProvisionerClusterAutoscaler {
-		return
-	}
-	pools := "this cluster's node groups"
-	if len(plan.AutoscaledPools) > 0 {
-		pools = strings.Join(plan.AutoscaledPools, ", ")
-	}
-	out.Warn("Rebalancing is not available: the cluster autoscaler manages " + pools)
 }
 
 func planProvisioner(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,
@@ -237,9 +115,6 @@ func printProvisioning(out *ui.Printer, cloudName string, found kube.Autoprovisi
 	case found.NodePoolsServed && found.EC2ClassesServed:
 		if found.KarpenterRunning() {
 			out.Success("Karpenter is installed and running")
-			if !found.KarpenterStaticCapacity() {
-				out.Warn("Karpenter's static capacity is off, so Coral's rebalancing cannot create its new nodes here")
-			}
 		} else {
 			out.Warn("Karpenter's resources are served, but no Karpenter controller pod is ready")
 		}
@@ -265,10 +140,7 @@ func printProvisioning(out *ui.Printer, cloudName string, found kube.Autoprovisi
 		if pool.NodeClass != "" {
 			line += " (node class " + pool.NodeClass + ")"
 		}
-		switch {
-		case pool.ZoorikOwned:
-			line += ": Zoorik's own"
-		case pool.CreatesNoNode:
+		if pool.CreatesNoNode {
 			line += ": creates no node (cpu limit 0)"
 		}
 		out.Item(line)
@@ -277,9 +149,6 @@ func printProvisioning(out *ui.Printer, cloudName string, found kube.Autoprovisi
 		line := class.Kind + " " + class.Name
 		if class.ImageFamily != "" {
 			line += ": image family " + class.ImageFamily
-		}
-		if class.ZoorikOwned {
-			line += " (Zoorik's own)"
 		}
 		out.Item(line)
 	}
@@ -401,6 +270,9 @@ func moveAdvice(cloudName string, pool kube.PoolCRIUReadiness) string {
 }
 
 func checkSteps(ctx context.Context, out *ui.Printer, plan *cloud.Plan) error {
+	if len(plan.Steps) == 0 {
+		return nil
+	}
 	spinner := out.Spin("Checking what is already set up...")
 	for i := range plan.Steps {
 		done, err := plan.Steps[i].Check(ctx)
@@ -532,24 +404,12 @@ func stepFailed(plan cloud.Plan, pending []cloud.Step, index int, err error) err
 		"Setting up "+plan.Provisioner+" stopped at \""+pending[index].Title+"\".", next).WithDetail(lines...)
 }
 
-func confirmCloudChanges(ctx context.Context, s *session, plan cloud.Plan, changes int, yes bool,
-	canceled string) error {
-	return askCloudChanges(ctx, s, plan, changes, yes, canceled, false, fmt.Sprintf(
-		"Make these %d change(s) to %s with %s? [y/N]", changes, text.OrText(plan.Cluster, "this cluster"),
-		plan.Credential))
-}
-
-func confirmNodeDeletion(ctx context.Context, s *session, plan cloud.Plan, changes int, yes bool,
-	canceled string) error {
-	return askCloudChanges(ctx, s, plan, changes, yes, canceled, true, fmt.Sprintf(
-		"Let Zoorik remove spare machines and adjust node pool sizes in %s, with %s? [Y/n]",
-		text.OrText(plan.Cluster, "this cluster"), plan.Credential))
-}
-
 func askCloudChanges(ctx context.Context, s *session, plan cloud.Plan, changes int, yes bool, canceled string,
 	agreedByDefault bool, question string) error {
 	if yes {
-		s.errs.Success(fmt.Sprintf("Making %d change(s) (--yes)", changes))
+		if changes > 0 {
+			s.errs.Success(fmt.Sprintf("Making %d change(s) (--yes)", changes))
+		}
 		return nil
 	}
 	if !s.streams.Interactive {

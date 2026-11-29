@@ -24,6 +24,8 @@ const (
 
 	WebhookConfiguration = "zoorik-agent-webhook"
 
+	EvictionGate = "zoorik-agent-eviction-gate"
+
 	WebhookProbeName = "probe.webhook.coral.zoorik.com"
 
 	WebhookProbeLabel = "coral.zoorik.com/webhook-probe"
