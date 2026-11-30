@@ -149,7 +149,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		help, _ := runner.Output(ctx, Cmd(azureCLI, "aks", "update", "--help"))
 		if !strings.Contains(string(help), enableWorkloadIdentityFlag) {
 			plan.block("This Azure CLI cannot turn on workload identity: `az aks update` has no "+
-				enableWorkloadIdentityFlag+".", "Run `az upgrade` and run this again. Nothing has been changed.")
+				enableWorkloadIdentityFlag+".", azureUpgrade()+" and run this again. Nothing has been changed.")
 			return NodeDeletion{Plan: plan}
 		}
 	}

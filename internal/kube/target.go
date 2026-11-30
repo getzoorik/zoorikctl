@@ -33,6 +33,7 @@ type Target struct {
 	kubeconfigPath string
 
 	Dynamic   dynamic.Interface
+	Agent     dynamic.Interface
 	Clientset kubernetes.Interface
 	Mapper    meta.RESTMapper
 
@@ -151,6 +152,13 @@ func (t *Target) Connect() error {
 		return refusal.Wrap(refusal.CodeKubeconfig, err,
 			fmt.Sprintf("Could not build a client for %s.", t.ServerURL), "Check the context's credentials.")
 	}
+	agentConfig := rest.CopyConfig(restConfig)
+	agentConfig.Impersonate = rest.ImpersonationConfig{UserName: AgentUser}
+	agentClient, err := dynamic.NewForConfig(agentConfig)
+	if err != nil {
+		return refusal.Wrap(refusal.CodeKubeconfig, err,
+			fmt.Sprintf("Could not build a client for %s.", t.ServerURL), "Check the context's credentials.")
+	}
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return refusal.Wrap(refusal.CodeKubeconfig, err,
@@ -171,6 +179,7 @@ func (t *Target) Connect() error {
 	}
 
 	t.Dynamic = dynamicClient
+	t.Agent = agentClient
 	t.Clientset = clientset
 	t.Mapper = restmapper.NewDiscoveryRESTMapper(groups)
 	return nil

@@ -43,6 +43,11 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	} else {
 		kept = clusterResourceOf(options.ClusterResourceID)
 	}
+	if identity.Cloud == kube.CloudAzure && !options.DryRun {
+		if err := openSystemPools(ctx, out, target); err != nil {
+			return manager, manager.unread(ctx, out, target, err)
+		}
+	}
 	found, err := kube.DetectAutoprovisioner(ctx, target)
 	if err != nil {
 		return manager, manager.unread(ctx, out, target, err)
@@ -136,6 +141,22 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 		out.Detail("Through " + manager.binding.Via + ": " + manager.binding.Identity + ".")
 	}
 	return manager, nil
+}
+
+// openSystemPools opens the pools that a connect which died during a machine-size change left closed.
+func openSystemPools(ctx context.Context, out *ui.Printer, target *kube.Target) error {
+	closed, err := kube.ClosedSystemPools(ctx, target)
+	if err != nil {
+		return err
+	}
+	if err := kube.OpenSystemPools(ctx, target, closed); err != nil {
+		out.Warn(err.Error())
+		return nil
+	}
+	for _, pool := range closed {
+		out.Success("NodePool " + pool.Name + " is open to new machines again, after a connect that stopped part-way")
+	}
+	return nil
 }
 
 func (m *nodeManager) unread(ctx context.Context, out *ui.Printer, target *kube.Target, err error) error {

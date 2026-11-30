@@ -148,6 +148,60 @@ func TestConnectRecordNoIsReplacedByTheNextConnect(t *testing.T) {
 	}
 }
 
+func TestConnectRecordKeepsTheSizesZoorikctlLeft(t *testing.T) {
+	target := &Target{Clientset: fake.NewSimpleClientset()}
+	ctx := context.Background()
+	write := func(answer string) {
+		t.Helper()
+		if err := WriteConnectRecord(ctx, target, ConnectRecord{Answer: answer, Key: "aks.json",
+			Pools: `{"pools":[]}`}, recordTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(AnswerYes)
+	if err := NotePoolSize(ctx, target, "nodepool1", "Standard_D2s_v5", "Standard_D2as_v5"); err != nil {
+		t.Fatal(err)
+	}
+	for _, answer := range []string{AnswerYes, AnswerNo} {
+		write(answer)
+		left, asked := PoolSize(readRecord(t, target).Data, "nodepool1")
+		if left != "Standard_D2s_v5" || asked != "Standard_D2as_v5" {
+			t.Fatalf("after a later %s: left %q, asked %q", answer, left, asked)
+		}
+	}
+}
+
+func TestNotePoolSize(t *testing.T) {
+	target := &Target{Clientset: fake.NewSimpleClientset()}
+	ctx := context.Background()
+	if err := NotePoolSize(ctx, target, "nodepool1", "Standard_D2s_v5", ""); err == nil {
+		t.Fatal("a size was noted without a connect record")
+	}
+	if err := WriteConnectRecord(ctx, target, ConnectRecord{Answer: AnswerYes, Key: "aks.json",
+		Pools: `{"pools":[]}`}, recordTime); err != nil {
+		t.Fatal(err)
+	}
+	before := readRecord(t, target).Data
+	for _, pool := range []string{"nodepool1", "nodepool2"} {
+		if err := NotePoolSize(ctx, target, pool, "Standard_D2s_v5", "Standard_D2as_v5"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := NotePoolSize(ctx, target, "nodepool2", "Standard_D2as_v5", ""); err != nil {
+		t.Fatal(err)
+	}
+	after := readRecord(t, target).Data
+	for pool, want := range map[string]string{"nodepool1": "Standard_D2s_v5 Standard_D2as_v5",
+		"nodepool2": "Standard_D2as_v5 "} {
+		if left, asked := PoolSize(after, pool); left+" "+asked != want {
+			t.Errorf("%s: left %q, asked %q, want %q", pool, left, asked, want)
+		}
+	}
+	if len(after) != len(before)+3 || after["aks.json"] != before["aks.json"] {
+		t.Fatalf("data = %v, was %v", after, before)
+	}
+}
+
 func TestConnectRecordAnswerWithoutRecord(t *testing.T) {
 	answer, err := ConnectRecordAnswer(context.Background(), &Target{Clientset: fake.NewSimpleClientset()})
 	if err != nil || answer != "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -155,10 +156,54 @@ func PlanDisconnectAKS(ctx context.Context, runner *Runner, input Input, recorde
 			d.PutBack.block(unreadRecord(aksRecordKey, err))
 			break
 		}
+		d.sizesBackAKS(ctx, runner, input.Target, cluster, shown, showCommand, record, recorded)
 		d.putBackAKS(runner, input.Target, cluster, shown, showCommand, record)
 	}
+	d.openSystemSurge(ctx, input.Target)
 	planCleanupAKS(ctx, runner, &d.Undo, cluster, shown)
 	return d
+}
+
+// sizesBackAKS puts back each machine size zoorikctl set, before the machine counts: AKS takes one change at a time,
+// and Zoorik's pod sizes are still in place.
+func (d *Disconnect) sizesBackAKS(ctx context.Context, runner *Runner, target *kube.Target, cluster AzureCluster,
+	shown aksCluster, showCommand Command, record aksConnectRecord, recorded map[string]string) {
+	var changes []sizeChange
+	for _, pool := range record.Pools {
+		now, exists := shown.pool(pool.Name)
+		left, asked := kube.PoolSize(recorded, pool.Name)
+		switch {
+		case !exists || pool.VMSize == "" || left == "":
+		case strings.EqualFold(now.VMSize, pool.VMSize):
+			if asked != "" && now.ProvisioningState != poolSucceeded {
+				changes = append(changes, sizeBack(cluster, pool, left))
+			}
+		case strings.EqualFold(now.VMSize, left), strings.EqualFold(now.VMSize, asked):
+			changes = append(changes, sizeBack(cluster, pool, now.VMSize))
+		default:
+			d.PutBack.note("Node pool " + pool.Name + " has machine size " + now.VMSize + " now, not the " + left +
+				" zoorikctl left on it, so its size is left as it is.")
+		}
+	}
+	d.PutBack.Steps = append(d.PutBack.Steps, sizeSteps(ctx, runner, target, cluster, showCommand, &d.PutBack,
+		changes)...)
+}
+
+func sizeBack(cluster AzureCluster, pool aksRecordPool, back string) sizeChange {
+	command := "`" + cluster.sizeCommand(pool.Name, pool.VMSize).String() + "`"
+	return sizeChange{
+		pool:  pool.Name,
+		to:    pool.VMSize,
+		back:  back,
+		title: "Put node pool " + pool.Name + " back to machine size " + pool.VMSize,
+		why: "Connect found " + pool.VMSize + " on it, and zoorikctl changed it. Azure starts a machine of the old " +
+			"size, moves the pods onto it and removes the other; the old size is no smaller, so everything on it " +
+			"fits. This runs before the machine count comes back, as Azure takes one change at a time. " +
+			sizeBackOnStop(back),
+		tooOld: "Node pool " + pool.Name + " is not put back to machine size " + pool.VMSize + ":",
+		next:   command,
+		after:  "The rest of disconnect goes on. To put it back yourself, run " + command + ".",
+	}
 }
 
 func (d *Disconnect) putBackAKS(runner *Runner, target *kube.Target, cluster AzureCluster, shown aksCluster,
@@ -185,6 +230,36 @@ func (d *Disconnect) putBackAKS(runner *Runner, target *kube.Target, cluster Azu
 		for _, name := range aksBuiltInPools {
 			d.ready = append(d.ready, nodePoolReady(target, name))
 		}
+	}
+}
+
+// openSystemSurge opens NodePool system-surge when a connect that died left it closed. NodePool zoorik-system needs no
+// opening here, as disconnect deletes it.
+func (d *Disconnect) openSystemSurge(ctx context.Context, target *kube.Target) {
+	closedSurge := func(ctx context.Context) ([]kube.SystemPool, error) {
+		closed, err := kube.ClosedSystemPools(ctx, target)
+		return slices.DeleteFunc(closed, func(pool kube.SystemPool) bool {
+			return pool.Name != kube.SystemSurgeNodePool
+		}), err
+	}
+	closed, err := closedSurge(ctx)
+	if err != nil {
+		d.PutBack.note("Whether a connect that stopped part-way left NodePool " + kube.SystemSurgeNodePool +
+			" closed to new machines could not be read (" + text.OneLine(err.Error()) + ").")
+	}
+	for _, pool := range closed {
+		d.PutBack.Steps = append(d.PutBack.Steps, Step{
+			Title:    "Open NodePool " + pool.Name + " to new machines",
+			Why:      "A connect that stopped part-way left it with CPU limit 0. This gives it the limit it had.",
+			Commands: []string{target.Kubectl("patch nodepool " + pool.Name + " --type=merge -p '" + pool.OpeningPatch() + "'")},
+			Check: func(ctx context.Context) (bool, error) {
+				closed, err := closedSurge(ctx)
+				return err == nil && len(closed) == 0, err
+			},
+			Apply: func(ctx context.Context, note func(string)) error {
+				return pool.Open(ctx, target)
+			},
+		})
 	}
 }
 

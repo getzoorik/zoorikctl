@@ -181,7 +181,7 @@ func (s Step) NotInPlaceMessage() string {
 }
 
 func AgentSubject() string {
-	return "system:serviceaccount:" + kube.AgentNamespace + ":" + kube.AgentServiceAccount
+	return kube.AgentUser
 }
 
 func (p *Plan) block(what, remedy string) {

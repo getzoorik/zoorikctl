@@ -3,6 +3,7 @@ package cloud
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -27,8 +28,7 @@ const (
 
 	azureCredential = "your Azure CLI sign-in (az)"
 
-	azureCLIUpgradeRemedy = "Run `az upgrade` (or `az extension add --name aks-preview`) and run this again. " +
-		"Nothing has been changed."
+	azureHomebrewUpgrade = " (with Homebrew: `brew uninstall azure-cli`, then `brew install --cask azure-cli`)"
 
 	disableAutoscalerFlag = "--disable-cluster-autoscaler"
 
@@ -39,7 +39,18 @@ const (
 	aksManagedPoolPrefix = "aksmanaged"
 
 	aksMachinesMode = "Machines"
+
+	aksSystemMode = "System"
 )
+
+var operatingSystem = runtime.GOOS
+
+func azureUpgrade() string {
+	if operatingSystem == "darwin" {
+		return "Run `az upgrade`" + azureHomebrewUpgrade
+	}
+	return "Run `az upgrade`"
+}
 
 type AzureCluster struct {
 	Subscription  string
@@ -65,6 +76,12 @@ func (c AzureCluster) autoscalerOnCommand(pool string, minimum, maximum int) Com
 func (c AzureCluster) autoscalerOffCommand(pool string) Command {
 	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
 		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, disableAutoscalerFlag, "-o", "none")
+}
+
+func (c AzureCluster) sizeCommand(pool, size string) Command {
+	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
+		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, "--node-vm-size", size, "--yes", "-o",
+		"none")
 }
 
 type aksCluster struct {
@@ -100,15 +117,28 @@ type aksCluster struct {
 }
 
 type aksPoolProfile struct {
-	Name              string `json:"name"`
-	Mode              string `json:"mode"`
-	OSType            string `json:"osType"`
-	VnetSubnetID      string `json:"vnetSubnetId"`
-	PodSubnetID       string `json:"podSubnetId"`
-	EnableAutoScaling bool   `json:"enableAutoScaling"`
-	Count             *int   `json:"count"`
-	MinCount          *int   `json:"minCount"`
-	MaxCount          *int   `json:"maxCount"`
+	Name                       string   `json:"name"`
+	Mode                       string   `json:"mode"`
+	Type                       string   `json:"type"`
+	ProvisioningState          string   `json:"provisioningState"`
+	OSType                     string   `json:"osType"`
+	VMSize                     string   `json:"vmSize"`
+	OSDiskType                 string   `json:"osDiskType"`
+	KubeletDiskType            string   `json:"kubeletDiskType"`
+	AvailabilityZones          []string `json:"availabilityZones"`
+	MaxPods                    *int     `json:"maxPods"`
+	ScaleSetPriority           string   `json:"scaleSetPriority"`
+	CapacityReservationGroupID string   `json:"capacityReservationGroupId"`
+	HostGroupID                string   `json:"hostGroupId"`
+	VnetSubnetID               string   `json:"vnetSubnetId"`
+	PodSubnetID                string   `json:"podSubnetId"`
+	EnableAutoScaling          bool     `json:"enableAutoScaling"`
+	Count                      *int     `json:"count"`
+	MinCount                   *int     `json:"minCount"`
+	MaxCount                   *int     `json:"maxCount"`
+	UpgradeSettings            struct {
+		MaxSurge string `json:"maxSurge"`
+	} `json:"upgradeSettings"`
 }
 
 func (p aksPoolProfile) windows() bool {
@@ -259,7 +289,7 @@ func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command
 	}
 }
 
-var aksBuiltInPools = []string{"default", "system-surge"}
+var aksBuiltInPools = []string{"default", kube.SystemSurgeNodePool}
 
 const aksSummary = "Zoorik sets up its own node pool, zoorik, and decides its machine types, spot and when idle " +
 	"machines go. Node auto provisioning starts, replaces and removes its machines. Zoorik switches off node auto " +
@@ -300,7 +330,8 @@ func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
 	}
 	if missing := missingUpdateFlags(ctx, runner, flags...); len(missing) > 0 {
 		plan.block("This Azure CLI cannot set node auto provisioning: `az aks update` has no "+
-			strings.Join(missing, " or ")+".", azureCLIUpgradeRemedy)
+			strings.Join(missing, " or ")+".", azureUpgrade()+", or `az extension add --name aks-preview`, and run this "+
+			"again. Nothing has been changed.")
 		return plan
 	}
 
@@ -313,6 +344,7 @@ func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
 			putBack = append(putBack, "`"+command+"`")
 		}
 	}
+	plan.Steps = append(plan.Steps, systemSizeSteps(ctx, runner, input.Target, cluster, shown, showCommand, &plan)...)
 	if !shown.napOn() {
 		plan.Steps = append(plan.Steps, napOnStep(runner, cluster, showCommand, putBack))
 	}
@@ -389,6 +421,7 @@ func napBuiltInPoolsOffStep(runner *Runner, cluster AzureCluster, showCommand Co
 type aksRecordPool struct {
 	Name       string `json:"name"`
 	Mode       string `json:"mode"`
+	VMSize     string `json:"vmSize,omitempty"`
 	Count      *int   `json:"count,omitempty"`
 	Autoscaler bool   `json:"autoscaler"`
 	MinCount   *int   `json:"minCount,omitempty"`
@@ -405,8 +438,12 @@ func aksRecord(shown aksCluster) (string, string) {
 	record := aksConnectRecord{NAPAtConnect: onOff(shown.napOn()), DefaultNodePools: shown.napDefaultPools(),
 		Pools: []aksRecordPool{}}
 	for _, pool := range shown.pools() {
-		record.Pools = append(record.Pools, aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
-			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount})
+		recorded := aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
+			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount}
+		if pool.Mode == aksSystemMode {
+			recorded.VMSize = pool.VMSize
+		}
+		record.Pools = append(record.Pools, recorded)
 	}
 	return aksRecordKey, compactJSON(record)
 }

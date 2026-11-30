@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/client-go/kubernetes/fake"
+
 	"github.com/getzoorik/zoorikctl/internal/kube"
 )
 
@@ -157,6 +159,19 @@ func TestAKSRecordLeavesOutNodeAutoProvisioningPools(t *testing.T) {
 	}
 }
 
+func TestAKSRecordHoldsTheSystemPoolSize(t *testing.T) {
+	_, value := aksRecord(aksCluster{AgentPoolProfiles: []aksPoolProfile{
+		{Name: "nodepool1", Mode: "System", VMSize: "Standard_D2s_v5", Count: intPointer(1)},
+		{Name: "userpool", Mode: "User", VMSize: "Standard_D4s_v5", Count: intPointer(1)},
+	}})
+	want := `{"napAtConnect":"off","defaultNodePools":"Auto","pools":[{"name":"nodepool1","mode":"System",` +
+		`"vmSize":"Standard_D2s_v5","count":1,"autoscaler":false},{"name":"userpool","mode":"User","count":1,` +
+		`"autoscaler":false}]}`
+	if value != want {
+		t.Fatalf("%s, want %s", value, want)
+	}
+}
+
 func TestEKSRecord(t *testing.T) {
 	groups := []managedNodegroup{{Name: "workers"}}
 	groups[0].ScalingConfig.MinSize, groups[0].ScalingConfig.MaxSize = intPointer(2), intPointer(6)
@@ -236,6 +251,39 @@ func TestNAPBlocker(t *testing.T) {
 			t.Errorf("%s: blocked by %q", test.name, blocker.What)
 		case test.what != "" && (blocker == nil || blocker.What != test.what || blocker.Remedy != test.remedy):
 			t.Errorf("%s: got %+v, want %q with %q", test.name, blocker, test.what, test.remedy)
+		}
+	}
+}
+
+func TestOldAzureCLIRemedies(t *testing.T) {
+	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/00000000-0000-0000-0000-000000000000/" +
+		"resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+*help*) ;;
+"aks show"*) echo '{"fqdn":"shop.example","networkProfile":{"networkPlugin":"azure","networkPluginMode":"overlay",
+"networkDataplane":"cilium"},"identity":{"type":"SystemAssigned"}}' ;;
+*) echo '{}' ;;
+esac`)
+	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}
+	for system, homebrew := range map[string]string{"linux": "",
+		"darwin": " (with Homebrew: `brew uninstall azure-cli`, then `brew install --cask azure-cli`)"} {
+		onSystem(t, system)
+		for what, test := range map[string]struct {
+			plan Plan
+			want string
+		}{
+			"node auto provisioning": {PlanAKS(context.Background(), &Runner{}, input), "Run `az upgrade`" + homebrew +
+				", or `az extension add --name aks-preview`, and run this again. Nothing has been changed."},
+			"workload identity": {PlanNodeDeletionAKS(context.Background(), &Runner{}, input).Plan, "Run `az upgrade`" +
+				homebrew + " and run this again. Nothing has been changed."},
+		} {
+			if blockers := test.plan.Blockers; len(blockers) != 1 || blockers[0].Remedy != test.want {
+				t.Errorf("%s on %s: %v, want %s", what, system, blockers, test.want)
+			}
 		}
 	}
 }

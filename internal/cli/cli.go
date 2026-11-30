@@ -273,11 +273,15 @@ CONNECT
              terminate an instance only in a group tagged for this cluster, bound with EKS Pod
              Identity.
     2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: the
-       answer, any blocker, and how every pool is, for disconnect. A later connect keeps the pool
-       values a yes wrote, and a later yes adds the pools made since.
+       answer, any blocker, and how every pool is, for disconnect, each system pool's machine size
+       among it. A later connect keeps the pool values a yes wrote, and a later yes adds the pools
+       made since.
     3. AKS   turns the cluster autoscaler off on each autoscaled pool (the pool keeps its machines),
-             then turns node auto provisioning on without its built-in pools
-             (--node-provisioning-default-pools None).
+             changes each system pool to the cheapest machine size with the same CPU and memory,
+             when one is cheaper at Azure's list price (az aks nodepool update --node-vm-size, Azure
+             CLI 2.93.0 or later; one extra machine for about 5 minutes, and CPU limit 0 on the
+             NodePools system-surge and zoorik-system meanwhile), then turns node auto
+             provisioning on without its built-in pools (--node-provisioning-default-pools None).
        EKS   installs Karpenter `+cloud.DefaultKarpenterVersion+` where neither Karpenter nor EKS Auto Mode runs: its
              controller runs on Fargate (the profile karpenter) and signs in through IRSA. It stops
              the cluster autoscaler (the ValidatingAdmissionPolicy zoorik-no-cluster-autoscaler, 0
@@ -288,6 +292,9 @@ CONNECT
        holds, then switches off the built-in pools: --node-provisioning-default-pools None on AKS,
        an empty compute config on EKS Auto Mode. A built-in pool that runs a pinned app stays on;
        on AKS both stay on, as AKS switches them off only together.
+  A later connect, once Zoorik has sized the pods, offers a smaller system machine when everything
+  on the pool fits on it by its requests. A size someone else set is left as it is. If Azure cannot
+  make the change, the pool keeps its old size, and connect says so and goes on.
   A no installs the agent without the node-manager grant and changes nothing in the cloud. On AKS,
   kubenet, another network plugin, Calico, a service principal, Windows pools, IPv6-only, a Basic
   Load Balancer in a custom VNet or a dynamic pod subnet stops node auto provisioning: connect
@@ -325,11 +332,13 @@ DISCONNECT
     1. tells Zoorik, with the agent's key, that the cluster is leaving, so Zoorik stops every
        machine change on it. If Zoorik cannot be reached, it stops here and changes nothing. Then,
        without asking, with your own az or aws sign-in, it puts each node pool back as the
-       ConfigMap zoorik-agent/zoorik-connect-record holds it. On AKS: each pool's machine count,
-       with its cluster autoscaler off, since AKS refuses the autoscaler while Node Auto
-       Provisioning is on (while it is off, the autoscaler comes back on with its range from
+       ConfigMap zoorik-agent/zoorik-connect-record holds it. On AKS: first each system pool's
+       machine size, when connect changed it and it is still as zoorikctl set it; then each pool's
+       machine count, with its cluster autoscaler off, since AKS refuses the autoscaler while Node
+       Auto Provisioning is on (while it is off, the autoscaler comes back on with its range from
        connect); and Node Auto Provisioning's built-in pools default and system-surge
-       back on, when they were on at connect or connect turned Node Auto Provisioning on. On EKS:
+       back on, when they were on at connect or connect turned Node Auto Provisioning on. NodePool
+       system-surge gets its CPU limit back if a connect that stopped part-way left it at 0. On EKS:
        each node group's and Auto Scaling group's minimum, maximum and desired size (a larger
        desired size now is kept, up to that maximum), and EKS Auto Mode's built-in pools, with the
        node role connect noted. A pool gone since connect, or whose autoscaler is on, is left

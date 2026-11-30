@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/getzoorik/zoorikctl/internal/kube"
 )
 
 func fakeCLI(t *testing.T, name, script string) {
@@ -96,6 +98,151 @@ func TestPutBackAKS(t *testing.T) {
 	if got := off.PutBack.Steps[0].Commands[0]; !strings.Contains(got,
 		"--enable-cluster-autoscaler --min-count 1 --max-count 5") {
 		t.Fatalf("autoscaler command %s", got)
+	}
+}
+
+func TestSizesBackAKS(t *testing.T) {
+	const old, set = "Standard_D2s_v5", "Standard_D2as_v5"
+	record := aksConnectRecord{NAPAtConnect: "off", DefaultNodePools: "Auto", Pools: []aksRecordPool{
+		{Name: "nodepool1", Mode: "System", VMSize: old, Count: intPointer(3)}}}
+	left := map[string]string{"aks.size.nodepool1": set}
+	asked := map[string]string{"aks.size.nodepool1": old, "aks.sizeTo.nodepool1": set}
+	goingBack := map[string]string{"aks.size.nodepool1": set, "aks.sizeTo.nodepool1": old}
+	shown := func(size, state string) aksCluster {
+		return aksCluster{AgentPoolProfiles: []aksPoolProfile{{Name: "nodepool1", Mode: "System", VMSize: size,
+			ProvisioningState: state, Count: intPointer(1)}}}
+	}
+	put := func(shown aksCluster, recorded map[string]string) Disconnect {
+		var d Disconnect
+		d.sizesBackAKS(context.Background(), &Runner{}, nil, testAKS, shown, Cmd(azureCLI, "aks", "show"), record,
+			recorded)
+		return d
+	}
+	const title = "Put node pool nodepool1 back to machine size Standard_D2s_v5"
+	fakeCLI(t, azureCLI, `echo '{"azure-cli":"2.93.0"}'`)
+	for _, test := range []struct {
+		what     string
+		size     string
+		state    string
+		recorded map[string]string
+		want     []string
+		note     string
+		back     string
+	}{
+		{"as zoorikctl left it", "standard_d2as_v5", "Succeeded", left, []string{title}, "", "standard_d2as_v5"},
+		{"asked, and Azure made it", set, "Succeeded", asked, []string{title}, "", set},
+		{"asked, and Azure still makes it", set, "Upgrading", asked, []string{title}, "", set},
+		{"asked, and Azure did not take it", old, "Succeeded", asked, []string{}, "", ""},
+		{"stopped part-way", set, "Failed", asked, []string{title}, "", set},
+		{"a put-back stopped part-way", old, "Failed", goingBack, []string{title}, "", set},
+		{"a put-back still running", old, "Upgrading", goingBack, []string{title}, "", set},
+		{"back already", old, "Succeeded", goingBack, []string{}, "", ""},
+		{"put back by someone else, and failed", old, "Failed", left, []string{}, "", ""},
+		{"zoorikctl asked for none", set, "Succeeded", nil, []string{}, "", ""},
+		{"changed since", "Standard_D8s_v5", "Succeeded", left, []string{}, "Node pool nodepool1 has machine size " +
+			"Standard_D8s_v5 now, not the Standard_D2as_v5 zoorikctl left on it, so its size is left as it is.", ""},
+	} {
+		d := put(shown(test.size, test.state), test.recorded)
+		if got := titlesOf(d.PutBack.Steps); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%s: steps = %v, want %v", test.what, got, test.want)
+		}
+		if got := strings.Join(d.PutBack.Notes, "\n"); got != test.note {
+			t.Errorf("%s: notes = %q, want %q", test.what, got, test.note)
+		}
+		if len(d.PutBack.Steps) == 1 && !strings.HasSuffix(d.PutBack.Steps[0].Why, "zoorikctl puts "+test.back+
+			" back and goes on.") {
+			t.Errorf("%s: %q, want %s back", test.what, d.PutBack.Steps[0].Why, test.back)
+		}
+	}
+	if d := put(aksCluster{}, left); len(d.PutBack.Steps)+len(d.PutBack.Notes) != 0 {
+		t.Errorf("a pool that is gone: %+v", d.PutBack)
+	}
+	record.Pools[0].VMSize = ""
+	if d := put(shown(set, "Succeeded"), left); len(d.PutBack.Steps)+len(d.PutBack.Notes) != 0 {
+		t.Errorf("a record without the size: %+v", d.PutBack)
+	}
+	record.Pools[0].VMSize = old
+	if got := put(shown(set, "Succeeded"), left).PutBack.Steps[0].Commands; !reflect.DeepEqual(got,
+		[]string{resizeBack}) {
+		t.Errorf("commands = %q, want %q", got, resizeBack)
+	}
+
+	onSystem(t, "linux")
+	fakeCLI(t, azureCLI, `echo '{"azure-cli":"2.90.0"}'`)
+	d := put(shown(set, "Succeeded"), left)
+	want := "Node pool nodepool1 is not put back to machine size Standard_D2s_v5: this Azure CLI is 2.90.0, and " +
+		"changing a pool's machine size needs 2.93.0 or later. Run `az upgrade`, then `" + resizeBack + "`."
+	if len(d.PutBack.Steps) != 0 || !reflect.DeepEqual(d.PutBack.Notes, []string{want}) {
+		t.Errorf("az too old: steps %v, notes %q, want %q", titlesOf(d.PutBack.Steps), d.PutBack.Notes, want)
+	}
+	onSystem(t, "darwin")
+	want = strings.Replace(want, "Run `az upgrade`", "Run `az upgrade` (with Homebrew: `brew uninstall azure-cli`, then "+
+		"`brew install --cask azure-cli`)", 1)
+	if d := put(shown(set, "Succeeded"), left); !reflect.DeepEqual(d.PutBack.Notes, []string{want}) {
+		t.Errorf("az too old on macOS: notes %q, want %q", d.PutBack.Notes, want)
+	}
+}
+
+// onSystem has the texts be those zoorikctl prints on this operating system.
+func onSystem(t *testing.T, name string) {
+	t.Helper()
+	before := operatingSystem
+	operatingSystem = name
+	t.Cleanup(func() { operatingSystem = before })
+}
+
+func TestDisconnectPutsTheSizeBackBeforeTheCount(t *testing.T) {
+	resource, parsed := kube.ParseClusterResource("/subscriptions/00000000-0000-0000-0000-000000000000/" +
+		"resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+version*) echo '{"azure-cli":"2.93.0"}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","agentPoolProfiles":[{"name":"nodepool1","mode":"System","count":1,`+
+		`"vmSize":"Standard_D2as_v5","provisioningState":"Succeeded"}]}' ;;
+"identity show"*) echo '{}' ;;
+*list*) echo '[]' ;;
+*) echo '{}' ;;
+esac`)
+	recorded := map[string]string{"aks.size.nodepool1": "Standard_D2as_v5",
+		"aks.json": `{"pools":[{"name":"nodepool1","mode":"System","vmSize":"Standard_D2s_v5","count":3}]}`}
+	target, limits, _ := heldTarget(t)
+	target.ServerURL, target.ContextName = "https://shop.example:443", "shop"
+	plan := func() Disconnect {
+		return PlanDisconnectAKS(context.Background(), &Runner{}, Input{Resource: &resource, Target: target}, recorded,
+			false)
+	}
+	want := []string{"Put node pool nodepool1 back to machine size Standard_D2s_v5",
+		"Put node pool nodepool1 back to 3 machine(s)"}
+	if got := titlesOf(plan().PutBack.Steps); !reflect.DeepEqual(got, want) {
+		t.Fatalf("steps = %v, want %v", got, want)
+	}
+
+	ctx := context.Background()
+	if _, err := kube.CloseSystemPools(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	steps := plan().PutBack.Steps
+	want = append(want, "Open NodePool system-surge to new machines")
+	if got := titlesOf(steps); !reflect.DeepEqual(got, want) {
+		t.Fatalf("a connect that died: steps = %v, want %v", got, want)
+	}
+	open := steps[2]
+	if command := `kubectl --context=shop patch nodepool system-surge --type=merge -p '{"metadata":{"annotations":` +
+		`{"coral.zoorik.com/cpu-limit-before":null}},"spec":{"limits":{"cpu":"8"}}}'`; open.Commands[0] != command {
+		t.Errorf("command %s, want %s", open.Commands[0], command)
+	}
+	for _, done := range []bool{false, true} {
+		if got, err := open.Check(ctx); err != nil || got != done {
+			t.Errorf("open: %v, %v, want %v", got, err, done)
+		}
+		if err := open.Apply(ctx, func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := limits(); got != "8 and 0" {
+		t.Errorf("limits %s, want system-surge's back", got)
 	}
 }
 

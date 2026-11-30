@@ -104,7 +104,9 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
 
 - **The machines** (`connect`, if you say yes to "Let Zoorik run the machines"). Zoorik sets up its
   own node pool, `zoorik`, and empties every other pool onto it, one machine at a time, each app's new
-  copy first; the AKS system pool keeps one machine and no pool is deleted. On AKS, `connect` turns the
+  copy first; the AKS system pool keeps one machine and no pool is deleted. On AKS, `connect` also
+  moves the system pool to the cheapest machine size with the same CPU and memory, and a later
+  `connect` offers a smaller one once Zoorik has sized the pods. On AKS, `connect` turns the
   cluster autoscaler off on each pool (the pool keeps its machines) and turns on Node Auto
   Provisioning without its built-in pools. On EKS, it installs Karpenter where neither Karpenter nor
   EKS Auto Mode runs, with its controller on Fargate signed in through IRSA; stops the cluster
@@ -139,7 +141,8 @@ asks one question only when `zoorikctl` left Zoorik's access in the cloud.
    changing its machines; if Zoorik cannot be reached, it stops there and changes nothing. Then,
    with your `az` or `aws` sign-in and without asking, it puts each pool back as
    `zoorik-connect-record` holds it, turns the built-in pools back on if they were on, and scales a
-   cluster autoscaler that `connect` stopped back to what it was. On AKS each pool gets its machine
+   cluster autoscaler that `connect` stopped back to what it was. On AKS a system pool that `connect`
+   moved to a cheaper machine size gets its old size back first. On AKS each pool gets its machine
    count back with its autoscaler off, because AKS refuses the cluster autoscaler while Node Auto
    Provisioning is on; Node Auto Provisioning adds machines in its place. It waits until those
    machines are Ready.
