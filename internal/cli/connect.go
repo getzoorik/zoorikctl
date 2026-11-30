@@ -104,7 +104,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	warnings := &kubeWarnings{out: out, seen: map[string]bool{}}
+	warnings := newKubeWarnings(out)
 	target.OnWarning = warnings.add
 
 	out.Section("Configuration")
@@ -955,10 +955,17 @@ func clusterNameFor(options *connectOptions, target *kube.Target) string {
 }
 
 func setReleaseParam(docs []setup.Document, key, value string) {
+	setAgentField(docs, "ConfigMap", kube.ReleaseParamsConfigMap, value, "data", key)
+}
+
+// setAgentField sets one string field on every document of the given kind and name in
+// the agent's namespace. The field is set only where the rendered parent is a map (or
+// absent): a parent of any other shape is left as the control plane rendered it, and
+// the install is applied as rendered rather than refused, so the error is not returned.
+func setAgentField(docs []setup.Document, kind, name, value string, fields ...string) {
 	for _, doc := range docs {
-		if doc.GetKind() == "ConfigMap" && doc.GetNamespace() == kube.AgentNamespace &&
-			doc.GetName() == kube.ReleaseParamsConfigMap {
-			_ = unstructured.SetNestedField(doc.Object, value, "data", key)
+		if doc.GetKind() == kind && doc.GetNamespace() == kube.AgentNamespace && doc.GetName() == name {
+			_ = unstructured.SetNestedField(doc.Object, value, fields...)
 		}
 	}
 }
@@ -988,22 +995,12 @@ func cloudIdentityAnnotation(identity string) string {
 }
 
 func bindCloudIdentity(docs []setup.Document, identity string) {
-	for _, doc := range docs {
-		if doc.GetKind() == "ServiceAccount" && doc.GetNamespace() == kube.AgentNamespace &&
-			doc.GetName() == kube.AgentServiceAccount {
-			_ = unstructured.SetNestedField(doc.Object, identity, "metadata", "annotations",
-				cloudIdentityAnnotation(identity))
-		}
-	}
+	setAgentField(docs, "ServiceAccount", kube.AgentServiceAccount, identity, "metadata", "annotations",
+		cloudIdentityAnnotation(identity))
 }
 
 func setAgentConfig(docs []setup.Document, key, value string) {
-	for _, doc := range docs {
-		if doc.GetKind() == "ConfigMap" && doc.GetNamespace() == kube.AgentNamespace &&
-			doc.GetName() == kube.AgentConfigMap {
-			_ = unstructured.SetNestedField(doc.Object, value, "data", key)
-		}
-	}
+	setAgentField(docs, "ConfigMap", kube.AgentConfigMap, value, "data", key)
 }
 
 func unkeptReason(pin string, identity kube.Identity) string {

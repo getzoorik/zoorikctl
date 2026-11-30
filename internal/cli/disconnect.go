@@ -49,7 +49,7 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	warnings := &kubeWarnings{out: out, seen: map[string]bool{}}
+	warnings := newKubeWarnings(out)
 	target.OnWarning = warnings.add
 
 	out.Section("Configuration")

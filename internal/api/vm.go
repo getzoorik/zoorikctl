@@ -149,8 +149,7 @@ func (c *Client) FetchVMConnectStatus(ctx context.Context) (*VMConnectStatus, er
 }
 
 func refuseVM(status int, body []byte, requestID []string, action, expiresAt string) error {
-	var problem Problem
-	_ = json.Unmarshal(body, &problem)
+	problem := problemOf(body)
 	detail := strings.TrimSpace(problem.Detail)
 	unchanged := "Nothing has been changed on this VM."
 

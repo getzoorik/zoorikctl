@@ -71,6 +71,10 @@ const (
 	hashedTagPrefix = "sha256:"
 )
 
+// Step is one cloud change. Check reports whether it is already in place, and is run
+// before Apply and again after it (see InPlace) to confirm the change landed. Commands
+// are the equivalent CLI commands printed in the plan. Kept, when set and non-empty after
+// Apply, names something left as it was, and the after-check is skipped.
 type Step struct {
 	Title           string
 	Why             string
@@ -84,12 +88,20 @@ type Step struct {
 	Kept            func() string
 }
 
+// Blocker is a reason a plan cannot go ahead. Tooling marks one caused by the user's az
+// or aws rather than the account: the CLI is missing, not signed in, or signed in where
+// it cannot see what it must read. Callers treat a plan blocked only by tooling as "the
+// cloud could not be read" (a dry run still reports, vm connect prints the commands to
+// run elsewhere) rather than as a refusal.
 type Blocker struct {
 	What    string
 	Remedy  string
 	Tooling bool
 }
 
+// Plan is what one part of the cloud setup found and what it would change. Planning
+// only reads: Found and Notes describe the account as it is, Blockers stop the plan, and
+// Steps are the changes, made only after the user agrees.
 type Plan struct {
 	Cloud           string
 	Provisioner     string
@@ -197,6 +209,8 @@ var (
 			"associations in the cluster's account", removal: true}
 )
 
+// InPlace re-runs Check for up to a minute, since a cloud change can take a while to
+// show in reads after the command that made it returns.
 func (s Step) InPlace(ctx context.Context) (bool, error) {
 	return waitWithin(ctx, stepSettleWait, func() (bool, error) { return s.Check(ctx) })
 }
@@ -266,6 +280,9 @@ func (p Plan) Settled() []Step {
 	return settled
 }
 
+// boundedName returns prefix+cluster, or, when that is longer than limit, cuts the
+// cluster name and appends "-" and 8 hex digits of its SHA-256, so two long names that
+// share a start still get different, stable names within the cloud's length limit.
 func boundedName(prefix, cluster string, limit int) string {
 	name := prefix + cluster
 	if len(name) <= limit {

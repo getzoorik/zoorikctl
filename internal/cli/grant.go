@@ -54,13 +54,11 @@ func parseGrant(args []string, out, errOut io.Writer) (*grantOptions, error) {
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
 		return nil, err
 	}
-	options.ClusterResourceID = strings.TrimSpace(options.ClusterResourceID)
-	if options.ClusterResourceID != "" {
-		if _, ok := kube.ParseClusterResource(options.ClusterResourceID); !ok {
-			return nil, usageError(set.Name(), fmt.Sprintf("--cluster-resource-id=%q is neither an AKS managed "+
-				"cluster's ARM id nor an EKS cluster's ARN.", options.ClusterResourceID))
-		}
+	pin, err := clusterResourceFlag(set.Name(), options.ClusterResourceID)
+	if err != nil {
+		return nil, err
 	}
+	options.ClusterResourceID = pin
 	return options, nil
 }
 
@@ -72,45 +70,10 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 
 	out := s.out
 	out.Banner("Zoorik Node Deletion")
-	target, err := kube.Load(options.Kubeconfig, options.KubeContext)
+	target, identity, warnings, err := openCluster(ctx, out, options.commonOptions, options.ClusterResourceID)
 	if err != nil {
 		return err
 	}
-	warnings := &kubeWarnings{out: out, seen: map[string]bool{}}
-	target.OnWarning = warnings.add
-
-	out.Section("Configuration")
-	out.Success("Kubeconfig loaded.")
-	out.Field("Kube context", target.ContextName)
-	out.Field("Cluster", text.OrNone(target.ClusterName))
-	out.Field("API server", target.ServerURL)
-	out.Field("Kubeconfig", text.OrNone(target.Origin))
-	if options.ClusterResourceID != "" {
-		out.Field("Cluster resource", options.ClusterResourceID)
-	}
-
-	out.Section("Cluster Access")
-	spinner := out.Spin("Connecting to " + target.ServerURL + "...")
-	if err := target.Connect(); err != nil {
-		spinner.Fail("Cluster could not be reached")
-		return err
-	}
-	spinner.Success("Cluster access verified.")
-	spinner = out.Spin("Identifying the cluster...")
-	identity, err := kube.Identify(ctx, target)
-	if err != nil {
-		spinner.Fail("Cluster could not be identified")
-		return err
-	}
-	spinner.Success("Cluster identified")
-	out.Field("Provider", providerName(identity.Cloud))
-	if identity.Region != "" {
-		out.Field("Region", identity.Region)
-	}
-	if err := requirePinMatches(options.ClusterResourceID, identity); err != nil {
-		return err
-	}
-	warnings.flush()
 
 	if identity.Cloud == kube.CloudLocal {
 		out.Success("A local cluster: Zoorik removes no machine there, so there is nothing to grant")

@@ -15,6 +15,10 @@ import (
 
 const maxStderr = 2000
 
+// notFoundMarkers and permissionMarkers classify a failed az or aws command by the text
+// it printed. The CLIs offer no stable error code across every command zoorikctl runs,
+// so these are best-effort heuristics tied to their current wording: a miss only makes
+// the reported exit code and message less specific, it never changes what is run.
 var notFoundMarkers = []string{
 	"NoSuchEntity",
 	"NonExistentQueue",
@@ -25,6 +29,12 @@ var notFoundMarkers = []string{
 	"was not found",
 	"could not be found",
 	"does not exist",
+}
+
+var permissionMarkers = []string{
+	"AccessDenied",
+	"AuthorizationFailed",
+	"Forbidden",
 }
 
 type Command struct {
@@ -76,8 +86,27 @@ func NotFound(err error) bool {
 	return false
 }
 
+// PermissionDenied reports whether err reads as the cloud refusing a change for lack of
+// permission. It looks at the whole error text, not only a CommandError's stderr,
+// because a step may wrap the command's failure in its own message.
+func PermissionDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	for _, marker := range permissionMarkers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 var cliEnv = []string{"AWS_PAGER=", "AZURE_CORE_ONLY_SHOW_ERRORS=true", "AZURE_CORE_NO_COLOR=true"}
 
+// Runner runs az, aws and Helm commands. OnRun, when set, sees each command before it
+// runs, for the run log. As, when set, runs each command as that user through sudo, so
+// that vm connect started with sudo uses the invoking user's own cloud sign-in.
 type Runner struct {
 	OnRun func(Command)
 	As    string

@@ -248,6 +248,7 @@ func dropFixedIdentity(object *unstructured.Unstructured) bool {
 		}
 		containers[index] = container
 	}
+	// The slice was just read from this path, so every parent is a map and the set cannot fail.
 	_ = unstructured.SetNestedSlice(object.Object, containers, "spec", "template", "spec", "containers")
 	return dropped
 }

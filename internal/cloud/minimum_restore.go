@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -206,7 +207,7 @@ func aksMinimumRestoreStep(runner *Runner, cluster AzureCluster, pool aksAgentPo
 			}
 			fresh, recorded, ok := now.restore()
 			if !ok {
-				return fmt.Errorf("%s", unreadMinimum("agent pool "+pool.Name, aksOriginalMinimumTag, recorded))
+				return errors.New(unreadMinimum("agent pool "+pool.Name, aksOriginalMinimumTag, recorded))
 			}
 			return runner.Run(ctx, aksRestoreCommand(cluster, now, fresh))
 		},
@@ -331,7 +332,7 @@ func nodegroupRestoreStep(runner *Runner, cluster EKSCluster, group managedNodeg
 			}
 			fresh, recorded, ok := now.restore()
 			if !ok {
-				return fmt.Errorf("%s", unreadMinimum("node group "+now.Name, originalMinimumTag, recorded))
+				return errors.New(unreadMinimum("node group "+now.Name, originalMinimumTag, recorded))
 			}
 			if fresh.raise {
 				if err := runner.Run(ctx, update(now, fresh)); err != nil {
@@ -408,7 +409,7 @@ func autoScalingGroupRestoreStep(runner *Runner, cluster EKSCluster, group autoS
 			}
 			fresh, recorded, ok := now.restore()
 			if !ok {
-				return fmt.Errorf("%s", unreadMinimum("Auto Scaling group "+now.Name, originalMinimumTag, recorded))
+				return errors.New(unreadMinimum("Auto Scaling group "+now.Name, originalMinimumTag, recorded))
 			}
 			if fresh.raise {
 				if err := runner.Run(ctx, update(fresh)); err != nil {

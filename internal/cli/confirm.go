@@ -15,6 +15,9 @@ func readAnswer(ctx context.Context, in io.Reader) (string, error) {
 		text string
 		err  error
 	}
+	// A read from a terminal cannot be interrupted, so on cancellation this goroutine stays
+	// blocked until input arrives or the process exits, which for a CLI follows right after.
+	// The buffered channel lets it finish without a receiver.
 	answered := make(chan line, 1)
 	go func() {
 		text, err := bufio.NewReader(in).ReadString('\n')

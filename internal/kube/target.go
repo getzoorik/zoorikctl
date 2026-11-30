@@ -22,6 +22,9 @@ import (
 
 const shellWordPunctuation = "_@%+=:,./-"
 
+// Target is the cluster a command acts on: the resolved kubeconfig context and, once
+// Connect has run, the clients for it. OnWarning, when set, receives each warning the
+// API server returns, such as a deprecated API being used.
 type Target struct {
 	ContextName string
 	ClusterName string
@@ -39,6 +42,9 @@ type Target struct {
 	restConfig *rest.Config
 }
 
+// Load resolves the kubeconfig the way kubectl does, or reads kubeconfigPath when it is
+// set, and picks contextName or else the current context. It makes no call to the
+// cluster; Connect does.
 func Load(kubeconfigPath, contextName string) (*Target, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfigPath != "" {
@@ -111,6 +117,8 @@ func (t *Target) Kubectl(arguments string) string {
 	return command + " " + arguments
 }
 
+// ShellWord quotes value for a POSIX shell, so a printed command can be pasted as is.
+// A value of only letters, digits and _@%+=:,./- is returned unquoted.
 func ShellWord(value string) string {
 	if value != "" && strings.IndexFunc(value, unsafeInShellWord) < 0 {
 		return value
@@ -138,6 +146,8 @@ func originOf(entry *clientcmdapi.Context, rules *clientcmd.ClientConfigLoadingR
 	return strings.Join(rules.GetLoadingPrecedence(), string(filepath.ListSeparator))
 }
 
+// Connect builds the clients for the context and reads the API groups the cluster
+// serves, which is the first request a command sends to the cluster.
 func (t *Target) Connect() error {
 	restConfig := t.restConfig
 	if restConfig == nil {

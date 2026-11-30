@@ -46,6 +46,9 @@ type Identity struct {
 	Subscriptions []string
 }
 
+// Identify tells which cloud the cluster runs on from its nodes' provider ids (azure://
+// or aws://, virtual-kubelet nodes aside), reading at most the first 200 nodes. A cluster
+// with no such node, including one with no node yet, is CloudLocal.
 func Identify(ctx context.Context, target *Target) (Identity, error) {
 	nodes, err := target.Clientset.CoreV1().Nodes().
 		List(ctx, metav1.ListOptions{Limit: identityNodeSample})

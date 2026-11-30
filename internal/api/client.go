@@ -57,6 +57,9 @@ type DisconnectAnswer struct {
 	Reason      string
 }
 
+// Client calls one control plane with a bearer token: a connect token, or the agent's
+// key for Disconnect. Each request times out after 30 seconds, and an answer is read up
+// to 8 MiB.
 type Client struct {
 	BaseURL string
 	Token   string
@@ -136,8 +139,7 @@ func (c *Client) Disconnect(ctx context.Context) DisconnectAnswer {
 		}
 		return DisconnectAnswer{Unreachable: true, Reason: cause.Error()}
 	}
-	var problem Problem
-	_ = json.Unmarshal(body, &problem)
+	problem := problemOf(body)
 	answered := fmt.Sprintf("it answered HTTP %d", status)
 	if title := strings.TrimSpace(problem.Title); title != "" {
 		answered += " (" + title + ")"
@@ -198,9 +200,18 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (i
 	return response.StatusCode, body, response.Header, nil
 }
 
-func refuse(status int, body []byte, requestID []string) error {
+// problemOf decodes an error body the control plane sends as a Problem. The decode is
+// best effort on purpose: a body that is not JSON, such as a proxy's HTML page, yields
+// the zero Problem, and a field of the wrong type is skipped while the others are kept,
+// so callers fall back to the HTTP status and the raw body for whatever is missing.
+func problemOf(body []byte) Problem {
 	var problem Problem
 	_ = json.Unmarshal(body, &problem)
+	return problem
+}
+
+func refuse(status int, body []byte, requestID []string) error {
+	problem := problemOf(body)
 
 	if problem.Code == "unauthenticated" {
 		return refusal.New(refusal.CodeCredential,
@@ -230,8 +241,7 @@ func refuse(status int, body []byte, requestID []string) error {
 }
 
 func refuseStatus(status int, body []byte, requestID []string) error {
-	var problem Problem
-	_ = json.Unmarshal(body, &problem)
+	problem := problemOf(body)
 
 	if status == http.StatusUnauthorized || problem.Code == "unauthenticated" {
 		return refusal.New(refusal.CodeAgentNotReady,

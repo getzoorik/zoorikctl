@@ -206,6 +206,8 @@ func listCoralPools(ctx context.Context, target *Target) ([]coralPool, error) {
 		pool := coralPool{name: item.GetName(), uid: item.GetUID(),
 			emptied: item.GetDeletionTimestamp() != nil || (static && replicas == 0)}
 		if recorded := item.GetAnnotations()[AnnotationDisconnectApps]; recorded != "" {
+			// Best effort: a record that does not decode leaves only the apps found on the
+			// pool now, which unionApps adds to whatever was recorded.
 			_ = json.Unmarshal([]byte(recorded), &pool.apps)
 		}
 		pools = append(pools, pool)

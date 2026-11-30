@@ -30,6 +30,11 @@ var checkedBeforeApply = map[schema.GroupKind]bool{
 	{Group: rbacGroup, Kind: kindClusterRole}:                                true,
 }
 
+// Apply server-side applies docs as field manager zoorikctl, calling progress after each
+// object. Every ClusterRole and ValidatingAdmissionPolicy, and every policy binding whose
+// policy already exists, is first applied as a server-side dry run, so a refusal there
+// stops the install before any object is changed. On a later failure it returns the
+// objects already applied along with the error.
 func Apply(ctx context.Context, target *Target, docs []setup.Document,
 	progress func(Result, int)) ([]Result, error) {
 	if err := preflight(ctx, target, docs); err != nil {
@@ -79,6 +84,12 @@ func policyInCluster(ctx context.Context, target *Target, binding *unstructured.
 	return err == nil
 }
 
+// inDependencyOrder keeps the install's order, except that the param object a
+// ValidatingAdmissionPolicyBinding references (through its policy's paramKind) is moved
+// in front of the binding. The API server refuses a binding whose param does not exist
+// yet. A param whose Namespace is part of the install is moved only if that Namespace
+// is already placed; otherwise it keeps its own position, so it is never applied before
+// the namespace it lives in.
 func inDependencyOrder(objects []*unstructured.Unstructured) []*unstructured.Unstructured {
 	byKey := make(map[string]*unstructured.Unstructured, len(objects))
 	paramKinds := map[string]schema.GroupKind{}
@@ -199,7 +210,7 @@ func refusedBeforeApply(err error, object *unstructured.Unstructured) error {
 		return annotate(err, object, nil)
 	}
 	var typed *refusal.Refusal
-	if asRefusal(err, &typed) {
+	if errors.As(err, &typed) {
 		return typed
 	}
 	var status apierrors.APIStatus
@@ -218,7 +229,7 @@ func refusedBeforeApply(err error, object *unstructured.Unstructured) error {
 
 func annotate(err error, object *unstructured.Unstructured, applied []Result) error {
 	var typed *refusal.Refusal
-	if asRefusal(err, &typed) {
+	if errors.As(err, &typed) {
 		return typed
 	}
 
@@ -256,21 +267,6 @@ func appliedLines(applied []Result) []string {
 		lines = append(lines, "  · "+result.Object.String())
 	}
 	return lines
-}
-
-func asRefusal(err error, out **refusal.Refusal) bool {
-	for current := err; current != nil; {
-		if typed, ok := current.(*refusal.Refusal); ok {
-			*out = typed
-			return true
-		}
-		unwrapper, ok := current.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		current = unwrapper.Unwrap()
-	}
-	return false
 }
 
 func boolPtr(v bool) *bool { return &v }
