@@ -394,13 +394,15 @@ type eksRecordAutoMode struct {
 	NodeRoleArn string   `json:"nodeRoleArn"`
 }
 
+type eksConnectRecord struct {
+	AutoMode          *eksRecordAutoMode          `json:"autoMode,omitempty"`
+	NodeGroups        []eksRecordGroup            `json:"nodeGroups"`
+	AutoscalingGroups []eksRecordAutoScalingGroup `json:"autoscalingGroups"`
+}
+
 func eksRecord(described eksDescription, groups []managedNodegroup, autoscaling []autoScalingGroup) (string,
 	string) {
-	record := struct {
-		AutoMode          *eksRecordAutoMode          `json:"autoMode,omitempty"`
-		NodeGroups        []eksRecordGroup            `json:"nodeGroups"`
-		AutoscalingGroups []eksRecordAutoScalingGroup `json:"autoscalingGroups"`
-	}{NodeGroups: []eksRecordGroup{}, AutoscalingGroups: []eksRecordAutoScalingGroup{}}
+	record := eksConnectRecord{NodeGroups: []eksRecordGroup{}, AutoscalingGroups: []eksRecordAutoScalingGroup{}}
 	if described.autoModeOn() {
 		record.AutoMode = &eksRecordAutoMode{NodePools: append([]string{}, described.Cluster.ComputeConfig.NodePools...),
 			NodeRoleArn: described.autoModeRole()}
@@ -414,7 +416,7 @@ func eksRecord(described eksDescription, groups []managedNodegroup, autoscaling 
 		record.AutoscalingGroups = append(record.AutoscalingGroups, eksRecordAutoScalingGroup{Name: group.Name,
 			MinSize: group.MinSize, MaxSize: group.MaxSize, DesiredCapacity: group.DesiredCapacity})
 	}
-	return "eks.json", compactJSON(record)
+	return eksRecordKey, compactJSON(record)
 }
 
 func readNodeGroups(ctx context.Context, runner *Runner, cluster EKSCluster) ([]managedNodegroup, []autoScalingGroup,
@@ -560,15 +562,7 @@ func autoModeBuiltInPoolsOffStep(runner *Runner, cluster EKSCluster, role string
 		update = autoModeBuiltInPoolsCommand(cluster, role, kept)
 		title += ", keeping " + strings.Join(kept, " and ") + " for its pinned apps"
 	}
-	describe := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-cluster", "--name", cluster.Name)...)
-	switched := func(ctx context.Context) (bool, error) {
-		var described eksDescription
-		if err := runner.JSON(ctx, describe, &described); err != nil {
-			return false, err
-		}
-		return described.autoModeOn() && described.Cluster.Status == "ACTIVE" &&
-			sameSet(described.Cluster.ComputeConfig.NodePools, kept), nil
-	}
+	switched := autoModeRuns(runner, cluster, kept)
 	entry := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-access-entry", "--cluster-name", cluster.Name,
 		"--principal-arn", role)...)
 	create := Cmd(awsCLI, awsArgs(cluster, "eks", "create-access-entry", "--cluster-name", cluster.Name,
@@ -775,6 +769,18 @@ func privateSubnets(ctx context.Context, runner *Runner, cluster EKSCluster, vpc
 		}
 	}
 	return private, nil
+}
+
+func autoModeRuns(runner *Runner, cluster EKSCluster, pools []string) func(context.Context) (bool, error) {
+	describe := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-cluster", "--name", cluster.Name)...)
+	return func(ctx context.Context) (bool, error) {
+		var described eksDescription
+		if err := runner.JSON(ctx, describe, &described); err != nil {
+			return false, err
+		}
+		return described.autoModeOn() && described.Cluster.Status == "ACTIVE" &&
+			sameSet(described.Cluster.ComputeConfig.NodePools, pools), nil
+	}
 }
 
 // autoModeBuiltInPoolsCommand sets which built-in pools run. EKS refuses a node role with no pool, and the compute

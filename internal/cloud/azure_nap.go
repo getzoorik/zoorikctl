@@ -56,6 +56,12 @@ func (c AzureCluster) selector() []string {
 	return []string{"--subscription", c.Subscription, "--resource-group", c.ResourceGroup, "--name", c.Name}
 }
 
+func (c AzureCluster) autoscalerOnCommand(pool string, minimum, maximum int) Command {
+	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
+		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, "--enable-cluster-autoscaler", "--min-count",
+		strconv.Itoa(minimum), "--max-count", strconv.Itoa(maximum), "-o", "none")
+}
+
 func (c AzureCluster) autoscalerOffCommand(pool string) Command {
 	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
 		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, disableAutoscalerFlag, "-o", "none")
@@ -127,9 +133,7 @@ func (p aksPoolProfile) autoscalerOnCommand(cluster AzureCluster) string {
 	if p.MinCount == nil || p.MaxCount == nil {
 		return ""
 	}
-	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", cluster.Subscription, "--resource-group",
-		cluster.ResourceGroup, "--cluster-name", cluster.Name, "--name", p.Name, "--enable-cluster-autoscaler",
-		"--min-count", strconv.Itoa(*p.MinCount), "--max-count", strconv.Itoa(*p.MaxCount), "-o", "none").String()
+	return cluster.autoscalerOnCommand(p.Name, *p.MinCount, *p.MaxCount).String()
 }
 
 func (p aksPoolProfile) found() string {
@@ -212,13 +216,18 @@ func (c aksCluster) autoscaledProfiles() []aksPoolProfile {
 	return autoscaled
 }
 
-func (c aksCluster) poolAutoscaled(name string) bool {
+func (c aksCluster) pool(name string) (aksPoolProfile, bool) {
 	for _, pool := range c.AgentPoolProfiles {
 		if pool.Name == name {
-			return pool.EnableAutoScaling
+			return pool, true
 		}
 	}
-	return false
+	return aksPoolProfile{}, false
+}
+
+func (c aksCluster) poolAutoscaled(name string) bool {
+	pool, _ := c.pool(name)
+	return pool.EnableAutoScaling
 }
 
 func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command, pool aksPoolProfile,
@@ -386,17 +395,20 @@ type aksRecordPool struct {
 	MaxCount   *int   `json:"maxCount,omitempty"`
 }
 
+type aksConnectRecord struct {
+	NAPAtConnect     string          `json:"napAtConnect"`
+	DefaultNodePools string          `json:"defaultNodePools"`
+	Pools            []aksRecordPool `json:"pools"`
+}
+
 func aksRecord(shown aksCluster) (string, string) {
-	record := struct {
-		NAPAtConnect     string          `json:"napAtConnect"`
-		DefaultNodePools string          `json:"defaultNodePools"`
-		Pools            []aksRecordPool `json:"pools"`
-	}{NAPAtConnect: onOff(shown.napOn()), DefaultNodePools: shown.napDefaultPools(), Pools: []aksRecordPool{}}
+	record := aksConnectRecord{NAPAtConnect: onOff(shown.napOn()), DefaultNodePools: shown.napDefaultPools(),
+		Pools: []aksRecordPool{}}
 	for _, pool := range shown.pools() {
 		record.Pools = append(record.Pools, aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
 			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount})
 	}
-	return "aks.json", compactJSON(record)
+	return aksRecordKey, compactJSON(record)
 }
 
 func napBlocker(shown aksCluster, cluster AzureCluster) *Blocker {

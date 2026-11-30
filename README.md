@@ -57,14 +57,15 @@ zoorikctl vm connect --connect-token="<token>" --api-region="us"
 | `zoorikctl cluster prepare` | Reads the cluster, says what adds its nodes, and reports whether each node pool is ready for live migration. It changes nothing. |
 | `zoorikctl cluster connect` | Installs the Zoorik agent with the install the connect token was opened for, and asks whether Zoorik may run the cluster's machines. |
 | `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and remove machines, for a cluster that is already connected. |
-| `zoorikctl cluster disconnect` | Undoes what Zoorik changed and removes the install. |
+| `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
 | `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
 | `zoorikctl version` | Prints the version. |
 
 Every cluster command acts on your kubeconfig's current context, or on `--kube-context` (or `--context`, as
 in kubectl), and prints that context first. `--dry-run` prints the full plan, with every command it would run, and changes nothing.
 Every change is printed before it is made, and nothing in your cloud account changes until you say yes
-(or pass `--yes`). Run `zoorikctl --help` for every flag and exit code.
+(or pass `--yes`), except that `disconnect` puts your node pools back as connect found them without
+asking. Run `zoorikctl --help` for every flag and exit code.
 
 ## What it changes
 
@@ -131,17 +132,32 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
 
 ### On disconnect
 
-`disconnect` needs only your credentials and works whether or not the agent still runs. It reads
-everything first, and asks one question only when `zoorikctl` left something in the cloud. It stops
-the agent and tells Zoorik that the cluster leaves the console. On a yes, it removes the access
-`zoorikctl` granted in the cloud, and puts back any node pool minimum an earlier Zoorik release
-lowered. It removes the webhook, roles and policies, and hands back what Zoorik changed on your autoscalers, workloads and
-nodes, each field only if it is still as Zoorik left it; on EKS it removes the admission policy and
-scales the cluster autoscaler back to what it was. On AKS a cluster autoscaler that `connect` turned
-off stays off, because Node Auto Provisioning stays on. It moves your apps off Zoorik's own
-NodePools onto your machines, then empties and deletes those pools; a pod that cannot move holds its
-pool, and the run names it. Last, it deletes the resource definitions, the Helm release and the
-namespace. A disconnect that stops part-way picks up where it left off when you run it again.
+`disconnect` needs only your credentials. It reads everything first, prints its three steps, and
+asks one question only when `zoorikctl` left Zoorik's access in the cloud.
+
+1. **It puts your node pools back.** It tells Zoorik that the cluster is leaving, so Zoorik stops
+   changing its machines; if Zoorik cannot be reached, it stops there and changes nothing. Then,
+   with your `az` or `aws` sign-in and without asking, it puts each pool back as
+   `zoorik-connect-record` holds it, turns the built-in pools back on if they were on, and scales a
+   cluster autoscaler that `connect` stopped back to what it was. On AKS each pool gets its machine
+   count back with its autoscaler off, because AKS refuses the cluster autoscaler while Node Auto
+   Provisioning is on; Node Auto Provisioning adds machines in its place. It waits until those
+   machines are Ready.
+2. **Zoorik removes its pools.** Zoorik deletes `zoorik`, `zoorik-system` and their node class, and
+   each app moves to your pools, its new copy first. `disconnect` waits until their machines are
+   gone; a pod that cannot leave holds its machine, and the run names it.
+3. **It removes the rest.** It tells Zoorik that the cluster leaves the console, stops the agent, and
+   removes the lock, the copy-first gate, the webhook, roles and policies. It hands back what Zoorik
+   changed on your autoscalers, workloads and nodes, each field only if it is still as Zoorik left
+   it. On a yes, it removes the access `zoorikctl` granted in the cloud. Last, it deletes the
+   resource definitions, the Helm release and the namespace. Node Auto Provisioning and Karpenter
+   stay installed.
+
+If the connect record is gone, `disconnect` cannot put the pools back: it names each pool with its
+machine count, leaves the counts to you, and leaves `zoorik` and `zoorik-system` for you to delete
+once your apps run on your own pools. It leaves them too where the agent cannot delete them, for
+example after a connect answered no. A disconnect that stops part-way picks up where it left off
+when you run it again.
 
 ## Build from source
 

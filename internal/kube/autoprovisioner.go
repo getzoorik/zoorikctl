@@ -65,12 +65,6 @@ const (
 
 	autoscalerInitializing = "Initializing"
 
-	LabelOwnedBy = ZoorikKeyPrefix + "owned-by"
-
-	OwnedByOnboarding = "onboarding"
-
-	BaseNodeClassName = "zoorik-base"
-
 	DefaultProvisionerName = "default"
 )
 

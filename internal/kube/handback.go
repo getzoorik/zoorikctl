@@ -61,6 +61,7 @@ const (
 	kindScaledObject         = "ScaledObject"
 	kindVPA                  = "VerticalPodAutoscaler"
 	kindStatefulSet          = "StatefulSet"
+	kindRollout              = "Rollout"
 	kindNode                 = "Node"
 	releaseStepFloor         = "floor"
 	releaseStepHpaDelete     = "hpa-delete"
@@ -71,6 +72,8 @@ const (
 	releaseStepMarker        = "rollout-marker"
 	releaseStepSurge         = "surge"
 	releaseStepNode          = "node"
+	releaseStepPod           = "pod"
+	pinRemoved               = "Zoorik's pin removed"
 	releaseStepRestoreClaim  = "restore-claim"
 )
 
@@ -142,9 +145,12 @@ type actionRequest struct {
 	dropped   []int
 }
 
+// handoverRow is one pod's move: a row of an action request, or an entry of the gate's record when request is nil.
 type handoverRow struct {
 	request *actionRequest
 	index   int
+	entry   string
+	written string
 	value   map[string]any
 }
 
@@ -253,7 +259,14 @@ func (p *ReleasePlan) readMarks(ctx context.Context, target *Target) error {
 	if err != nil {
 		return err
 	}
-	p.readSurges(resource, requests)
+	gate, err := gateRecord(ctx, target)
+	if err != nil {
+		return err
+	}
+	p.readSurges(append(requestRows(resource, requests), gateRows(gate)...))
+	if p.pods, err = keptPods(ctx, target); err != nil {
+		return err
+	}
 
 	for _, kind := range []string{kindDeployment, kindStatefulSet} {
 		list, err := target.Dynamic.Resource(workloadResources[kind]).Namespace(metav1.NamespaceAll).List(ctx,
@@ -271,33 +284,40 @@ func (p *ReleasePlan) readMarks(ctx context.Context, target *Target) error {
 	return nil
 }
 
-func (p *ReleasePlan) readSurges(resource schema.GroupVersionResource, requests []unstructured.Unstructured) {
+func requestRows(resource schema.GroupVersionResource, requests []unstructured.Unstructured) []handoverRow {
+	var rows []handoverRow
+	for _, item := range requests {
+		request := &actionRequest{resource: resource, namespace: item.GetNamespace(), name: item.GetName()}
+		pods, _, _ := unstructured.NestedSlice(item.Object, "status", "handover", "pods")
+		for index, raw := range pods {
+			value, _ := raw.(map[string]any)
+			rows = append(rows, handoverRow{request: request, index: index, value: value})
+		}
+	}
+	return rows
+}
+
+func (p *ReleasePlan) readSurges(rows []handoverRow) {
 	markerAt, surgeAt := map[surgeKey]int{}, map[surgeKey]int{}
 	for index, marker := range p.markers {
 		markerAt[marker.surge()] = index
 	}
-	for _, item := range requests {
-		request := &actionRequest{resource: resource, namespace: item.GetNamespace(), name: item.GetName()}
-		rows, _, _ := unstructured.NestedSlice(item.Object, "status", "handover", "pods")
-		for index, raw := range rows {
-			value, _ := raw.(map[string]any)
-			key, held := surgeOf(value)
-			if !held {
-				continue
-			}
-			row := handoverRow{request: request, index: index, value: value}
-			if at, marked := markerAt[key]; marked {
-				p.markers[at].rows = append(p.markers[at].rows, row)
-				continue
-			}
-			at, seen := surgeAt[key]
-			if !seen {
-				at = len(p.surges)
-				surgeAt[key] = at
-				p.surges = append(p.surges, handoverSurge{surgeKey: key})
-			}
-			p.surges[at].rows = append(p.surges[at].rows, row)
+	for _, row := range rows {
+		key, held := surgeOf(row.value)
+		if !held {
+			continue
 		}
+		if at, marked := markerAt[key]; marked {
+			p.markers[at].rows = append(p.markers[at].rows, row)
+			continue
+		}
+		at, seen := surgeAt[key]
+		if !seen {
+			at = len(p.surges)
+			surgeAt[key] = at
+			p.surges = append(p.surges, handoverSurge{surgeKey: key})
+		}
+		p.surges[at].rows = append(p.surges[at].rows, row)
 	}
 }
 
@@ -330,7 +350,6 @@ func (p *ReleasePlan) handBackItems() []ReleaseItem {
 		items = append(items, ReleaseItem{Step: step, Kind: kind, Namespace: namespace, Name: name,
 			Detail: detail})
 	}
-	items = append(items, p.autoscalerSwitchItems()...)
 	for _, floor := range p.floors {
 		_, detail := floor.handBack()
 		add(releaseStepFloor, floor.kind, floor.object.GetNamespace(), floor.object.GetName(), detail)
@@ -361,6 +380,9 @@ func (p *ReleasePlan) handBackItems() []ReleaseItem {
 		_, detail := nodeHandBack(node)
 		add(releaseStepNode, kindNode, "", node.Name, detail)
 	}
+	for _, pod := range p.pods {
+		add(releaseStepPod, kindPod, pod.Namespace, pod.Name, pinRemoved)
+	}
 	for _, claim := range p.claims {
 		add(releaseStepRestoreClaim, claim.kind, claim.namespace, claim.name, "Zoorik's restore-claim note removed")
 	}
@@ -368,9 +390,6 @@ func (p *ReleasePlan) handBackItems() []ReleaseItem {
 }
 
 func (p *ReleasePlan) HandBack(ctx context.Context, target *Target, report func(ReleaseItem)) error {
-	if err := p.handBackAutoscalerSwitch(ctx, target, report); err != nil {
-		return err
-	}
 	for _, floor := range p.floors {
 		patch, detail := floor.handBack()
 		resource := hpaResource
@@ -446,6 +465,16 @@ func (p *ReleasePlan) HandBack(ctx context.Context, target *Target, report func(
 		}
 		report(settled(ReleaseItem{Step: releaseStepNode, Kind: kindNode, Name: node.Name}, outcome, detail))
 	}
+	for _, pod := range p.pods {
+		_, err := target.Clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType,
+			pinDrop(pod.Annotations).body(), jsonPatchOptions)
+		outcome, err := outcomeOf(err)
+		if err != nil {
+			return err
+		}
+		report(settled(ReleaseItem{Step: releaseStepPod, Kind: kindPod, Namespace: pod.Namespace, Name: pod.Name},
+			outcome, pinRemoved))
+	}
 	for _, claim := range p.claims {
 		var patch jsonPatch
 		patch.drop(annotationPath(AnnotationRestoreClaim), claim.value)
@@ -462,7 +491,21 @@ func (p *ReleasePlan) HandBack(ctx context.Context, target *Target, report func(
 }
 
 func dropRows(ctx context.Context, target *Target, rows []handoverRow) error {
-	pending := slices.SortedFunc(slices.Values(rows), func(a, b handoverRow) int { return b.index - a.index })
+	var entries jsonPatch
+	var pending []handoverRow
+	for _, row := range rows {
+		if row.request != nil {
+			pending = append(pending, row)
+			continue
+		}
+		entries.drop(pointer("data", row.entry), row.written)
+	}
+	if len(entries) > 0 {
+		if err := patchGateRecord(ctx, target, entries); err != nil {
+			return err
+		}
+	}
+	slices.SortFunc(pending, func(a, b handoverRow) int { return b.index - a.index })
 	for len(pending) > 0 {
 		request := pending[0].request
 		var patch jsonPatch
@@ -926,9 +969,9 @@ func nodeHandBack(node corev1.Node) (jsonPatch, string) {
 		patch.remove(pointer("spec", "unschedulable"))
 		parts = append(parts, "uncordoned, as Zoorik cordoned it")
 	}
-	if pin := pinDrop(node); len(pin) > 0 {
+	if pin := pinDrop(node.Annotations); len(pin) > 0 {
 		patch = append(patch, pin...)
-		parts = append(parts, "Zoorik's pin removed")
+		parts = append(parts, pinRemoved)
 	}
 	noted := false
 	for _, key := range nodeAnnotations {
@@ -943,14 +986,14 @@ func nodeHandBack(node corev1.Node) (jsonPatch, string) {
 	return patch, strings.Join(parts, "; ")
 }
 
-func pinDrop(node corev1.Node) jsonPatch {
+func pinDrop(annotations map[string]string) jsonPatch {
 	var patch jsonPatch
-	holder, pinned := node.Annotations[AnnotationDoNotDisruptBy]
+	holder, pinned := annotations[AnnotationDoNotDisruptBy]
 	if !pinned {
 		return nil
 	}
 	patch.drop(annotationPath(AnnotationDoNotDisruptBy), holder)
-	if value, ok := node.Annotations[AnnotationDoNotDisrupt]; ok {
+	if value, ok := annotations[AnnotationDoNotDisrupt]; ok {
 		patch.drop(annotationPath(AnnotationDoNotDisrupt), value)
 	}
 	return patch

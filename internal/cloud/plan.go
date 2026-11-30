@@ -48,13 +48,9 @@ const (
 
 	nodeRemovalPolicyName = "ZoorikNodeRemoval"
 
-	originalMinimumTag = "coral.zoorik.com/original-min"
+	aksRecordKey = "aks.json"
 
-	loweredMinimumTag = "coral.zoorik.com/lowered-min"
-
-	aksOriginalMinimumTag = "coral.zoorik.com_original-min"
-
-	aksLoweredMinimumTag = "coral.zoorik.com_lowered-min"
+	eksRecordKey = "eks.json"
 
 	azureIdentityNameLimit = 128
 
@@ -68,15 +64,14 @@ const (
 )
 
 type Step struct {
-	Title           string
-	Why             string
-	Commands        []string
-	NotInPlace      string
-	Done            bool
-	RestoresMinimum bool
-	Check           func(ctx context.Context) (bool, error)
-	Apply           func(ctx context.Context, note func(string)) error
-	Kept            func() string
+	Title      string
+	Why        string
+	Commands   []string
+	NotInPlace string
+	Done       bool
+	Check      func(ctx context.Context) (bool, error)
+	Apply      func(ctx context.Context, note func(string)) error
+	Kept       func() string
 }
 
 type Blocker struct {
@@ -159,8 +154,8 @@ var (
 		"Administrator)"}
 
 	aksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
-		allowed: "update the cluster's agent pools and delete managed identities and role assignments in the " +
-			"cluster's subscription", removal: true}
+		allowed: "update the cluster and its agent pools and delete managed identities and role assignments in " +
+			"the cluster's subscription", removal: true}
 
 	eksProvisioner = purpose{aim: "Zoorik cannot run the machines", allowed: "create IAM roles, OIDC providers, " +
 		"SQS queues, EventBridge rules and Fargate profiles, and update the cluster, its node groups and Auto " +
@@ -170,8 +165,8 @@ var (
 		"identity associations in the cluster's account"}
 
 	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
-		allowed: "update node groups and Auto Scaling groups and delete IAM roles and EKS pod identity " +
-			"associations in the cluster's account", removal: true}
+		allowed: "update the cluster, its node groups and Auto Scaling groups and delete IAM roles and EKS pod " +
+			"identity associations in the cluster's account", removal: true}
 )
 
 func (s Step) InPlace(ctx context.Context) (bool, error) {
@@ -218,15 +213,6 @@ func (p Plan) Pending() []Step {
 		}
 	}
 	return pending
-}
-
-func (p Plan) RestoresMinimums() bool {
-	for _, step := range p.Pending() {
-		if step.RestoresMinimum {
-			return true
-		}
-	}
-	return false
 }
 
 func (p Plan) Settled() []Step {

@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 const (
@@ -45,7 +46,9 @@ const (
 
 	gateHoldKey = "hold"
 
-	eksNodeGroupLabel = "eks.amazonaws.com/nodegroup"
+	EKSNodeGroupLabel = "eks.amazonaws.com/nodegroup"
+
+	AKSPoolLabel = "kubernetes.azure.com/agentpool"
 
 	nodePoolPoll = 5 * time.Second
 )
@@ -155,6 +158,27 @@ func MarkProvisionerReady(ctx context.Context, target *Target) error {
 	return err
 }
 
+// RecordedPools returns what a Yes connect noted about the pools, by cloud key, and whether the record exists. A
+// record that only No or blocked connects wrote holds nothing to put back.
+func RecordedPools(ctx context.Context, target *Target) (map[string]string, bool, error) {
+	existing, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, ConnectRecordName,
+		metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if _, yes := existing.Data[recordProvisioner]; !yes {
+		return nil, true, nil
+	}
+	return existing.Data, true, nil
+}
+
+func DeleteConnectRecord(ctx context.Context, target *Target) error {
+	return deleteConfigMap(ctx, target, ConnectRecordName)
+}
+
 func ConnectRecordAnswer(ctx context.Context, target *Target) (string, error) {
 	existing, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, ConnectRecordName,
 		metav1.GetOptions{})
@@ -207,6 +231,15 @@ func runsOnPool(pod corev1.Pod, pool string) bool {
 	return slices.ContainsFunc(terms, func(term corev1.NodeSelectorTerm) bool { return poolTermAllows(term, pool) })
 }
 
+var nodeOperators = map[corev1.NodeSelectorOperator]selection.Operator{
+	corev1.NodeSelectorOpIn:           selection.In,
+	corev1.NodeSelectorOpNotIn:        selection.NotIn,
+	corev1.NodeSelectorOpExists:       selection.Exists,
+	corev1.NodeSelectorOpDoesNotExist: selection.DoesNotExist,
+	corev1.NodeSelectorOpGt:           selection.GreaterThan,
+	corev1.NodeSelectorOpLt:           selection.LessThan,
+}
+
 func poolTermAllows(term corev1.NodeSelectorTerm, pool string) bool {
 	set := labels.Set{karpenterNodePoolLabel: pool}
 	for _, expression := range term.MatchExpressions {
@@ -250,12 +283,9 @@ func switchOffReady(ctx context.Context, target *Target, names []string) (bool, 
 			return false, err
 		}
 	}
-	gate, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, EvictionGate, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	_, holds := gate.Data[gateHoldKey]
-	return holds, nil
+	record, err := gateRecord(ctx, target)
+	_, holds := record[gateHoldKey]
+	return holds, err
 }
 
 func NodePoolReady(ctx context.Context, target *Target, name string) (bool, error) {
@@ -271,6 +301,37 @@ func NodePoolReady(ctx context.Context, target *Target, name string) (bool, erro
 		return false, err
 	}
 	return readyCondition(item), nil
+}
+
+func ReadyNodes(ctx context.Context, target *Target, selector string) (int, error) {
+	nodes, err := target.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return 0, err
+	}
+	return countReady(nodes.Items, func(corev1.Node) bool { return true }), nil
+}
+
+func ReadyInstances(ctx context.Context, target *Target, instances []string) (int, error) {
+	nodes, err := target.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, err
+	}
+	return countReady(nodes.Items, func(node corev1.Node) bool {
+		match := awsProviderInstance.FindStringSubmatch(strings.TrimSpace(node.Spec.ProviderID))
+		return match != nil && slices.Contains(instances, match[1])
+	}), nil
+}
+
+func countReady(nodes []corev1.Node, counted func(corev1.Node) bool) int {
+	ready := 0
+	for _, node := range nodes {
+		if counted(node) && slices.ContainsFunc(node.Status.Conditions, func(condition corev1.NodeCondition) bool {
+			return condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue
+		}) {
+			ready++
+		}
+	}
+	return ready
 }
 
 func readyCondition(item *unstructured.Unstructured) bool {
@@ -328,8 +389,8 @@ func KarpenterNodeGroups(ctx context.Context, target *Target) ([]string, []strin
 			}
 			switch {
 			case node.Labels[eksComputeTypeLabel] == "fargate":
-			case node.Labels[eksNodeGroupLabel] != "":
-				groups = appendNew(groups, node.Labels[eksNodeGroupLabel])
+			case node.Labels[EKSNodeGroupLabel] != "":
+				groups = appendNew(groups, node.Labels[EKSNodeGroupLabel])
 			default:
 				if match := awsProviderInstance.FindStringSubmatch(strings.TrimSpace(node.Spec.ProviderID)); match != nil {
 					instances = appendNew(instances, match[1])

@@ -239,14 +239,8 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}}
 }
 
-func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input) Plan {
-	plan := Plan{Cloud: kube.CloudAzure, Provisioner: PermissionTitle, Credential: "your Azure CLI sign-in (az)"}
-	cluster, shown, _, ok := signInAKS(ctx, runner, &plan, input, aksRemoval)
-	if !ok {
-		return plan
-	}
+func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, shown aksCluster) {
 	subscription, group := cluster.Subscription, cluster.ResourceGroup
-	planMinimumRestoreAKS(ctx, runner, &plan, cluster)
 
 	var holders []string
 	var unassign []Step
@@ -255,7 +249,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 		if err != nil {
 			plan.block("Azure would not list the role assignments on "+cluster.ID()+": "+err.Error(),
 				"Check that your sign-in may read them, and run this disconnect again. Nothing has been changed.")
-			return plan
+			return
 		}
 		ids := make([]string, 0, len(assignments))
 		for _, assignment := range assignments {
@@ -274,7 +268,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 	if err != nil {
 		plan.block("Azure would not list the role assignments on subscription "+subscription+": "+err.Error(),
 			"Check that your sign-in may read them, and run this disconnect again. Nothing has been changed.")
-		return plan
+		return
 	}
 	if len(spotHeld) > 0 {
 		plan.Found = append(plan.Found, fmt.Sprintf("%d assignment(s) of \"%s\" on subscription %s held by the "+
@@ -295,7 +289,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 		plan.block("Azure would not read the managed identity "+name+": "+err.Error(),
 			"Check that your sign-in may read managed identities in "+group+", and run this disconnect again. "+
 				"Nothing has been changed.")
-		return plan
+		return
 	case !taggedFor(tagValue(found.Tags, clusterTag), cluster.ID()):
 		plan.note("Managed identity " + name + " is not tagged " + clusterTag + "=" + clusterTagValue(cluster.ID()) +
 			", so zoorikctl did not create it for this cluster; it is left alone.")
@@ -313,7 +307,7 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 			plan.block("Azure would not list the role \""+role+"\": "+err.Error(),
 				"Check that your sign-in may read role definitions in subscription "+subscription+", and run this "+
 					"disconnect again. Nothing has been changed.")
-			return plan
+			return
 		}
 		if len(definitions) == 0 {
 			continue
@@ -332,7 +326,6 @@ func PlanNodeDeletionCleanupAKS(ctx context.Context, runner *Runner, input Input
 	} else {
 		plan.note("Workload identity and the OIDC issuer stay on.")
 	}
-	return plan
 }
 
 func otherAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, definitions []roleDefinition,

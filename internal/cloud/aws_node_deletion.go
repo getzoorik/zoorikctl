@@ -322,20 +322,14 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}}
 }
 
-func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input) Plan {
-	plan := Plan{Cloud: kube.CloudAWS, Provisioner: PermissionTitle, Credential: "your AWS CLI credentials (aws)"}
-	cluster, _, ok := signInEKS(ctx, runner, &plan, input, eksRemoval)
-	if !ok {
-		return plan
-	}
-	planMinimumRestoreEKS(ctx, runner, &plan, cluster)
+func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, occupant string) {
 	policy := nodeRemovalPolicyOf(cluster)
 	own, _, err := agentOwnRole(ctx, runner, cluster)
 	if err != nil {
 		plan.block("AWS would not read the role "+strings.Join(agentRoleNames(cluster), " or ")+": "+err.Error(),
 			"Check that your credentials may read IAM roles in account "+cluster.Account+", and run this disconnect "+
 				"again. Nothing has been changed.")
-		return plan
+		return
 	}
 	association, err := agentAssociation(ctx, runner, cluster)
 	if err != nil {
@@ -343,7 +337,7 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 			kube.AgentServiceAccount+": "+err.Error(),
 			"Check that your credentials may list and describe the pod identity associations of "+cluster.ARN()+
 				", and run this disconnect again. Nothing has been changed.")
-		return plan
+		return
 	}
 
 	var holders []string
@@ -356,7 +350,7 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 			"cluster")
 	}
 	var others []string
-	if name, ok := roleOfAccount(input.Occupant, cluster.Account); ok {
+	if name, ok := roleOfAccount(occupant, cluster.Account); ok {
 		others = append(others, name)
 	}
 	if association != nil {
@@ -386,7 +380,6 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 	}
 	plan.note("The EKS Pod Identity Agent add-on and the cluster's IAM OIDC provider stay; other workloads may use " +
 		"them. A role zoorikctl did not create keeps everything else it holds.")
-	return plan
 }
 
 func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy string) Step {
@@ -398,7 +391,7 @@ func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy stri
 	}
 	return Step{
 		Title:    "Remove the inline policy " + policy + " from " + roleName,
-		Why:      "It let the role terminate instances in this cluster's Auto Scaling groups and lower their minimums.",
+		Why:      "It let the role terminate instances in this cluster's Auto Scaling groups.",
 		Commands: []string{deletePolicy.String()},
 		Check:    policyGone,
 		Apply: func(ctx context.Context, note func(string)) error {

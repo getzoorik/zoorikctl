@@ -317,60 +317,67 @@ CONNECT
                      commands that list them.
 
 DISCONNECT
-  Takes the cluster off Zoorik and hands back what Zoorik changed, with your own credentials,
-  whether or not the agent still runs. It first reads the cluster and the cloud, changing nothing,
-  and prints the plan. It asks one question, only when zoorikctl left something in the cloud:
-  "Remove Zoorik's access to <cluster> in the cloud and put back the node pool minimums it lowered,
-  with <sign-in>? [Y/n]", without "and put back ..." when no minimum was lowered. Enter answers
-  yes. When nothing of Zoorik's is left in the cluster or the cloud, it changes nothing. Otherwise,
-  in order, it:
-    1. scales the zoorik-agent Deployment to 0 and waits for its pods to stop;
-    2. tells Zoorik, with the agent's key, that the cluster leaves the console. Zoorik ends any
-       rebalancing run and revokes the cluster's keys;
-    3. on a yes, with your own az or aws sign-in: puts each node pool minimum the agent lowered
-       back to the value in its tag coral.zoorik.com/original-min (coral.zoorik.com_original-min
-       on AKS), never above the pool's maximum now and never below its minimum now, which may add
-       machines. Then it removes what zoorikctl created for the cloud permission. On AKS: the
-       "Zoorik Node Manager v1", "Zoorik Node Removal v2" and "v1" assignments on the cluster, the
-       "Zoorik Spot Capacity Reader v1" assignment of the agent's identity on the subscription, the
-       federated credential and the managed identity zoorik-agent-<cluster>, only when zoorikctl
-       created that identity, and the four roles, unless something else is still assigned them or
-       your sign-in may not delete them. On EKS: the inline policy
-       ZoorikNodeRemoval-<cluster>-<hash>, and the pod identity association and the IAM role
-       zoorik-agent-<cluster>, only when zoorikctl created that role. An identity or role zoorikctl
-       did not create keeps everything else it holds;
-    4. deletes the zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their
-       own sizes, and scales its Deployment to 0. Then it deletes the roles, bindings and admission
-       policies labelled app.kubernetes.io/part-of=zoorik-agent, and the namespace zoorik-node;
-    5. hands back what Zoorik changed on your objects, each field only if it is still as Zoorik
-       left it: the bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA
-       ScaledObjects, the update mode of VerticalPodAutoscalers, a replica Zoorik added for a
-       rollout or a move, its notes on your workloads, and its taints, cordons, pins and notes on
-       your nodes. A HorizontalPodAutoscaler Zoorik created is held at its current replicas and
-       deleted. On EKS it first deletes the ValidatingAdmissionPolicy zoorik-no-cluster-autoscaler
-       and its binding, then scales each cluster autoscaler Deployment connect stopped back to the
-       replicas in its coral.zoorik.com/replicas-before-karpenter annotation, if it is still at 0;
-    6. moves your apps off Zoorik's NodePools (labelled coral.zoorik.com/owned-by=rebalancing). It
-       cordons their machines, restarts each Deployment whose every ready copy runs there, and
-       waits for the new copies to start on your machines, which your node provisioner adds. Then
-       it sets each pool to 0 machines, waits until its machines are gone and its apps run again,
-       and deletes it. The node class zoorik-base goes once no NodePool uses it;
-    7. deletes the Recommendation and ActionRequest definitions with their records;
-    8. uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.
-  A pod that cannot move holds its pool: one that no controller owns, one with hostPath data, or
-  one whose volume can attach only to its machine, unless it is annotated
-  cluster-autoscaler.kubernetes.io/safe-to-evict=true or coral.zoorik.com/disposable=true. Such a
-  pool is not emptied, and the run names each such pod.
-  When for 20 minutes no pod leaves Zoorik's machines and no moved app gets a copy running again,
-  the run stops and names what waits and why. Before emptying starts, it first lifts its own
-  cordon, so your apps keep serving there.
+  Takes the cluster off Zoorik and hands back what Zoorik changed, with your own credentials. It
+  first reads the cluster and the cloud, changing nothing, and prints its three steps. It asks one
+  question, only when zoorikctl left Zoorik's access in the cloud: "Remove Zoorik's access to
+  <cluster> in the cloud, with <sign-in>? [Y/n]". Enter answers yes. When nothing of Zoorik's is
+  left in the cluster or the cloud, it changes nothing. Otherwise, in order, it:
+    1. tells Zoorik, with the agent's key, that the cluster is leaving, so Zoorik stops every
+       machine change on it. If Zoorik cannot be reached, it stops here and changes nothing. Then,
+       without asking, with your own az or aws sign-in, it puts each node pool back as the
+       ConfigMap zoorik-agent/zoorik-connect-record holds it. On AKS: each pool's machine count,
+       with its cluster autoscaler off, since AKS refuses the autoscaler while Node Auto
+       Provisioning is on (while it is off, the autoscaler comes back on with its range from
+       connect); and Node Auto Provisioning's built-in pools default and system-surge
+       back on, when they were on at connect or connect turned Node Auto Provisioning on. On EKS:
+       each node group's and Auto Scaling group's minimum, maximum and desired size (a larger
+       desired size now is kept, up to that maximum), and EKS Auto Mode's built-in pools, with the
+       node role connect noted. A pool gone since connect, or whose autoscaler is on, is left
+       as it is. It deletes the ValidatingAdmissionPolicy zoorik-no-cluster-autoscaler and its
+       binding, and scales each cluster autoscaler Deployment connect stopped back to the replicas
+       in its coral.zoorik.com/replicas-before-karpenter annotation, if it is still at 0. While
+       Zoorik's NodePools exist, it waits until every pool it put back has its machines Ready and
+       every built-in NodePool it turned back on is Ready;
+    2. asks Zoorik, with the agent's key, to delete its NodePools zoorik and zoorik-system and
+       their node class. The agent deletes them, node auto provisioning removes their machines,
+       and the copy-first gate starts each app's new copy on your pools first. It waits until both
+       NodePools and every NodeClaim of theirs are gone;
+    3. tells Zoorik that the cluster leaves the console; Zoorik revokes the cluster's keys. It
+       scales the zoorik-agent Deployment to 0 and waits for its pods to stop. It deletes the
+       ValidatingWebhookConfiguration zoorik-agent-eviction-gate (the copy-first gate) and the
+       zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
+       and scales its Deployment to 0. It deletes the roles, bindings and admission policies
+       labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools among them,
+       and the namespace zoorik-node. It hands back what Zoorik changed on your objects, each field
+       only if it is still as Zoorik left it: the bounds and metrics of HorizontalPodAutoscalers,
+       the bounds of KEDA ScaledObjects, the update mode of VerticalPodAutoscalers, a replica
+       Zoorik added for a rollout or a move, its notes on your workloads, and its taints, cordons,
+       pins and notes on your nodes. A HorizontalPodAutoscaler Zoorik created is held at its
+       current replicas and deleted. It deletes the Recommendation and ActionRequest definitions
+       with their records. On a yes, with your own az or aws sign-in, it removes what zoorikctl
+       created for the cloud permission. On AKS: the "Zoorik Node Manager v1", "Zoorik Node
+       Removal v2" and "v1" assignments on the cluster, the "Zoorik Spot Capacity Reader v1"
+       assignment of the agent's identity on the subscription, the federated credential and the
+       managed identity zoorik-agent-<cluster>, only when zoorikctl created that identity, and the
+       four roles, unless something else is still assigned them or your sign-in may not delete
+       them. On EKS: the inline policy ZoorikNodeRemoval-<cluster>-<hash>, and the pod identity
+       association and the IAM role zoorik-agent-<cluster>, only when zoorikctl created that role.
+       An identity or role zoorikctl did not create keeps everything else it holds. Last, it
+       uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.
+  When for 20 minutes the machines of step 1 get no closer to Ready, or in step 2 no NodePool,
+  machine or pod leaves Zoorik's pools, the run stops and names what waits and why: for a pod
+  that cannot leave, its PodDisruptionBudget, its karpenter.sh/do-not-disrupt annotation or its
+  newest warning.
+  If the connect record is gone, the node pools cannot be put back: the run names each pool with
+  its machine count and leaves the counts to you, and Zoorik's NodePools stay, for you to delete
+  once your apps run on your own pools. They stay too when the agent or its key is not on the
+  cluster, or the agent no longer has the right to delete them, after a connect answered no.
   The zoorik-agent namespace stays while Zoorik could not be reached or the cloud changes are not
-  undone: it holds the key and the settings a rerun needs. Running the same command again resumes
-  where a run stopped.
-  These stay: the node provisioner and its pools (on AKS a cluster autoscaler connect turned off
-  stays off, since Azure allows it only while Node Auto Provisioning is off), workload identity
-  and the OIDC issuer on AKS, the Pod Identity Agent on EKS, and the sizes and notes Zoorik set on
-  pods that were not restarted, until those pods are replaced.
+  undone: it holds the key and the settings a rerun needs, and the connect record until the node
+  pools are back. Running the same command again resumes where a run stopped.
+  These stay: Node Auto Provisioning or Karpenter, workload identity and the OIDC issuer on AKS,
+  the Pod Identity Agent on EKS, and the sizes and notes Zoorik set on pods that were not
+  restarted, until those pods are replaced.
 
   --kube-context     The kubeconfig context to disconnect. Without it, the current context.
   --yes, -y          Answer yes to the cloud question without asking.
@@ -379,8 +386,8 @@ DISCONNECT
 
   Exit codes: 0 disconnected, or nothing of Zoorik's was left; 4 Zoorik could not be reached or
   was not told; 6 your credentials may not make a change; 8 the run stopped, the cloud could not
-  be read, or a cloud change failed; 10 the cloud question was answered no, or there was no
-  terminal and no --yes.
+  be read, a cloud change failed, or the connect record is gone; 10 the cloud question was
+  answered no, or there was no terminal and no --yes.
 
 GRANT-NODE-MANAGER
   Grants connect's cloud permission for a cluster that is already connected, with no connect token:
