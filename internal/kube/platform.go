@@ -34,6 +34,8 @@ const (
 
 	kindMutatingWebhookConfiguration = "MutatingWebhookConfiguration"
 
+	kindValidatingWebhookConfiguration = "ValidatingWebhookConfiguration"
+
 	kindValidatingAdmissionPolicy = "ValidatingAdmissionPolicy"
 
 	kindValidatingAdmissionPolicyBinding = "ValidatingAdmissionPolicyBinding"

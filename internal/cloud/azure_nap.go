@@ -2,8 +2,9 @@ package cloud
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,23 +22,34 @@ const (
 
 	napDefaultPoolsAuto = "Auto"
 
+	napDefaultPoolsNone = "None"
+
 	napDefaultPoolsFlag = "--node-provisioning-default-pools"
 
 	azureCredential = "your Azure CLI sign-in (az)"
 
-	azureCLIUpgradeRemedy = "Run `az upgrade` (or `az extension add --name aks-preview`) and run this again. " +
-		"Nothing has been changed."
-
-	aksBaseImageFamily = "AzureLinux"
+	azureHomebrewUpgrade = " (with Homebrew: `brew uninstall azure-cli`, then `brew install --cask azure-cli`)"
 
 	disableAutoscalerFlag = "--disable-cluster-autoscaler"
 
-	prepareCommand = "zoorikctl cluster prepare"
+	connectCommand = "zoorikctl cluster connect"
+
+	noFix = "None"
+
+	aksManagedPoolPrefix = "aksmanaged"
+
+	aksMachinesMode = "Machines"
+
+	aksSystemMode = "System"
 )
 
-type napStaticPools struct {
-	line   string
-	served bool
+var operatingSystem = runtime.GOOS
+
+func azureUpgrade() string {
+	if operatingSystem == "darwin" {
+		return "Run `az upgrade`" + azureHomebrewUpgrade
+	}
+	return "Run `az upgrade`"
 }
 
 type AzureCluster struct {
@@ -55,20 +67,21 @@ func (c AzureCluster) selector() []string {
 	return []string{"--subscription", c.Subscription, "--resource-group", c.ResourceGroup, "--name", c.Name}
 }
 
-func (c AzureCluster) known() bool {
-	return c.Name != ""
-}
-
-func (c AzureCluster) upgradesCommand() string {
-	if !c.known() {
-		return azureCLI + " aks get-upgrades --resource-group <resource group> --name <cluster> -o table"
-	}
-	return Cmd(azureCLI, append([]string{"aks", "get-upgrades"}, append(c.selector(), "-o", "table")...)...).String()
+func (c AzureCluster) autoscalerOnCommand(pool string, minimum, maximum int) Command {
+	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
+		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, "--enable-cluster-autoscaler", "--min-count",
+		strconv.Itoa(minimum), "--max-count", strconv.Itoa(maximum), "-o", "none")
 }
 
 func (c AzureCluster) autoscalerOffCommand(pool string) Command {
 	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
 		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, disableAutoscalerFlag, "-o", "none")
+}
+
+func (c AzureCluster) sizeCommand(pool, size string) Command {
+	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
+		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, "--node-vm-size", size, "--yes", "-o",
+		"none")
 }
 
 type aksCluster struct {
@@ -90,10 +103,12 @@ type aksCluster struct {
 		DefaultNodePools string `json:"defaultNodePools"`
 	} `json:"nodeProvisioningProfile"`
 	NetworkProfile struct {
-		NetworkPlugin     string `json:"networkPlugin"`
-		NetworkPluginMode string `json:"networkPluginMode"`
-		NetworkDataplane  string `json:"networkDataplane"`
-		NetworkPolicy     string `json:"networkPolicy"`
+		NetworkPlugin     string   `json:"networkPlugin"`
+		NetworkPluginMode string   `json:"networkPluginMode"`
+		NetworkDataplane  string   `json:"networkDataplane"`
+		NetworkPolicy     string   `json:"networkPolicy"`
+		IPFamilies        []string `json:"ipFamilies"`
+		LoadBalancerSku   string   `json:"loadBalancerSku"`
 	} `json:"networkProfile"`
 	ServicePrincipalProfile *struct {
 		ClientID string `json:"clientId"`
@@ -102,12 +117,28 @@ type aksCluster struct {
 }
 
 type aksPoolProfile struct {
-	Name              string `json:"name"`
-	OSType            string `json:"osType"`
-	EnableAutoScaling bool   `json:"enableAutoScaling"`
-	Count             *int   `json:"count"`
-	MinCount          *int   `json:"minCount"`
-	MaxCount          *int   `json:"maxCount"`
+	Name                       string   `json:"name"`
+	Mode                       string   `json:"mode"`
+	Type                       string   `json:"type"`
+	ProvisioningState          string   `json:"provisioningState"`
+	OSType                     string   `json:"osType"`
+	VMSize                     string   `json:"vmSize"`
+	OSDiskType                 string   `json:"osDiskType"`
+	KubeletDiskType            string   `json:"kubeletDiskType"`
+	AvailabilityZones          []string `json:"availabilityZones"`
+	MaxPods                    *int     `json:"maxPods"`
+	ScaleSetPriority           string   `json:"scaleSetPriority"`
+	CapacityReservationGroupID string   `json:"capacityReservationGroupId"`
+	HostGroupID                string   `json:"hostGroupId"`
+	VnetSubnetID               string   `json:"vnetSubnetId"`
+	PodSubnetID                string   `json:"podSubnetId"`
+	EnableAutoScaling          bool     `json:"enableAutoScaling"`
+	Count                      *int     `json:"count"`
+	MinCount                   *int     `json:"minCount"`
+	MaxCount                   *int     `json:"maxCount"`
+	UpgradeSettings            struct {
+		MaxSurge string `json:"maxSurge"`
+	} `json:"upgradeSettings"`
 }
 
 func (p aksPoolProfile) windows() bool {
@@ -132,9 +163,7 @@ func (p aksPoolProfile) autoscalerOnCommand(cluster AzureCluster) string {
 	if p.MinCount == nil || p.MaxCount == nil {
 		return ""
 	}
-	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", cluster.Subscription, "--resource-group",
-		cluster.ResourceGroup, "--cluster-name", cluster.Name, "--name", p.Name, "--enable-cluster-autoscaler",
-		"--min-count", strconv.Itoa(*p.MinCount), "--max-count", strconv.Itoa(*p.MaxCount), "-o", "none").String()
+	return cluster.autoscalerOnCommand(p.Name, *p.MinCount, *p.MaxCount).String()
 }
 
 func (p aksPoolProfile) found() string {
@@ -170,6 +199,10 @@ func (c aksCluster) defaultPoolsOn() bool {
 	return strings.EqualFold(c.napDefaultPools(), napDefaultPoolsAuto)
 }
 
+func (c aksCluster) defaultPoolsOff() bool {
+	return strings.EqualFold(c.napDefaultPools(), napDefaultPoolsNone)
+}
+
 func (c aksCluster) napReport() string {
 	return "Azure reports node provisioning mode " + c.napMode() + ", default NodePools " + c.napDefaultPools()
 }
@@ -190,61 +223,41 @@ func (c aksCluster) workloadIdentity() bool {
 	return c.SecurityProfile.WorkloadIdentity != nil && c.SecurityProfile.WorkloadIdentity.Enabled
 }
 
-func (c aksCluster) autoscaledPools() []string {
-	var autoscaled []string
-	for _, pool := range c.autoscaledProfiles() {
-		autoscaled = append(autoscaled, pool.Name)
+// pools leaves out the pool AKS keeps for node auto provisioning's machines (aksmanagedap, mode Machines), which
+// AKS says not to touch.
+func (c aksCluster) pools() []aksPoolProfile {
+	var pools []aksPoolProfile
+	for _, pool := range c.AgentPoolProfiles {
+		if pool.Mode != aksMachinesMode && !strings.HasPrefix(pool.Name, aksManagedPoolPrefix) {
+			pools = append(pools, pool)
+		}
 	}
-	return autoscaled
+	sort.Slice(pools, func(i, j int) bool { return pools[i].Name < pools[j].Name })
+	return pools
 }
 
 func (c aksCluster) autoscaledProfiles() []aksPoolProfile {
 	var autoscaled []aksPoolProfile
-	for _, pool := range c.AgentPoolProfiles {
+	for _, pool := range c.pools() {
 		if pool.EnableAutoScaling {
 			autoscaled = append(autoscaled, pool)
 		}
 	}
-	sort.Slice(autoscaled, func(i, j int) bool { return autoscaled[i].Name < autoscaled[j].Name })
 	return autoscaled
 }
 
-func (c aksCluster) poolAutoscaled(name string) bool {
+func (c aksCluster) pool(name string) (aksPoolProfile, bool) {
 	for _, pool := range c.AgentPoolProfiles {
 		if pool.Name == name {
-			return pool.EnableAutoScaling
+			return pool, true
 		}
 	}
-	return false
+	return aksPoolProfile{}, false
 }
 
-func napCannotReplace(shown aksCluster, autoscaled []aksPoolProfile) string {
-	switch plugin := strings.ToLower(shown.NetworkProfile.NetworkPlugin); plugin {
-	case "azure":
-	case "kubenet":
-		return "The cluster uses kubenet networking, which Node Auto Provisioning does not support."
-	default:
-		return "Its network plugin is " + text.OrText(plugin, "none (bring your own CNI)") + ", and Node Auto " +
-			"Provisioning runs only on Azure CNI."
-	}
-	if strings.EqualFold(shown.NetworkProfile.NetworkPolicy, "calico") {
-		return "The cluster uses Calico network policy, which Node Auto Provisioning does not support."
-	}
-	if shown.servicePrincipal() {
-		return "The cluster signs in to Azure with a service principal, and Node Auto Provisioning needs a managed " +
-			"identity."
-	}
-	var windows []string
-	for _, pool := range autoscaled {
-		if pool.windows() {
-			windows = append(windows, pool.Name)
-		}
-	}
-	if len(windows) > 0 {
-		return "Node pool(s) " + strings.Join(windows, ", ") + " run Windows, and Node Auto Provisioning adds only " +
-			"Linux nodes."
-	}
-	return ""
+func (c aksCluster) poolAutoscaled(name string) bool {
+	pool, _ := c.pool(name)
+	return pool.EnableAutoScaling
 }
 
 func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command, pool aksPoolProfile,
@@ -257,7 +270,7 @@ func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command
 	if span := pool.autoscalerRange(); span != "" {
 		why += " (its autoscaler range was " + span + ")"
 	}
-	why += "; nothing adds nodes to it until Node Auto Provisioning is on."
+	why += "."
 	if first {
 		why = "AKS turns Node Auto Provisioning on only when no node pool uses the cluster autoscaler, and from " +
 			"then on refuses the autoscaler on any pool while Node Auto Provisioning is on. " + why
@@ -276,45 +289,24 @@ func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command
 	}
 }
 
-func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
-	plan := Plan{Cloud: kube.CloudAzure, Provisioner: ProvisionerNAP, Credential: azureCredential}
-	found := input.Found
-	if found.NodePoolsServed && found.AKSClassesServed {
-		plan.Present = true
-		plan.Credential = kubeCredential(input.Target)
-		plan.Found = describeFound(found)
-		var cluster AzureCluster
-		if found.HasCustomerNodePool() {
-			plan.note("Node Auto Provisioning is on, so it is left as it is. Its NodePools and node classes are the " +
-				"cluster's own and stay as they are; Zoorik adds only its own zoorik-* node class and pools when " +
-				"live migration or rebalancing needs them.")
-			cluster = readNAPCluster(ctx, runner, &plan, input)
-		} else {
-			resolved, ok := planNAPDefaultPools(ctx, runner, &plan, input)
-			if !ok {
-				return plan
-			}
-			cluster = resolved
-		}
-		if pools := readNAPStaticPools(ctx, input.Target, cluster); pools.served {
-			plan.Found = append(plan.Found, pools.line)
-		} else {
-			plan.note(pools.line)
-		}
-		plan.Steps = append(plan.Steps, staleStatusSteps(ctx, runner, input, nil)...)
-		if !found.Has(kube.KindAKSNodeClass, kube.BaseNodeClassName) {
-			plan.Steps = append(plan.Steps, aksBaseNodeClassStep(input.Target))
-		}
-		return plan
-	}
-	if found.NodePoolsServed && !found.AKSClassesServed {
-		plan.Present = true
-		plan.Found = describeFound(found)
-		plan.note("This cluster serves karpenter.sh NodePools without AKSNodeClass, so something other than " +
-			"Node Auto Provisioning provisions its nodes. It is left as it is.")
-		return plan
-	}
+var aksBuiltInPools = []string{"default", kube.SystemSurgeNodePool}
 
+const aksSummary = "Zoorik sets up its own node pool, zoorik, and decides its machine types, spot and when idle " +
+	"machines go. Node auto provisioning starts, replaces and removes its machines. Zoorik switches off node auto " +
+	"provisioning's built-in pools, unless an app needs one, and empties every other pool onto zoorik, one machine at " +
+	"a time, each app's new copy first. The system pool keeps one machine. No pool is deleted, and zoorikctl " +
+	"disconnect puts every pool back."
+
+func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: ProvisionerNAP, Credential: azureCredential, Summary: aksSummary}
+	found := input.Found
+	if found.NodePoolsServed && !found.AKSClassesServed {
+		plan.Found = describeFound(found)
+		plan.block("This cluster serves karpenter.sh NodePools without AKSNodeClass, so a provisioner other than "+
+			"Node Auto Provisioning runs its machines.", "On AKS, Zoorik runs machines only through Node Auto "+
+			"Provisioning. Nothing has been changed.")
+		return plan
+	}
 	cluster, shown, showCommand, ok := signInAKS(ctx, runner, &plan, input, aksProvisioner)
 	if !ok {
 		return plan
@@ -323,96 +315,181 @@ func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
 		"Network: plugin "+text.OrText(shown.NetworkProfile.NetworkPlugin, "none")+
 			modeSuffix(shown.NetworkProfile.NetworkPluginMode)+", dataplane "+
 			text.OrText(shown.NetworkProfile.NetworkDataplane, "azure"))
-	if shown.napOn() {
-		plan.Present = true
-		plan.note("Azure reports Node Auto Provisioning on, but this cluster does not serve its NodePool and " +
-			"AKSNodeClass resources yet. It is left as it is; run prepare again once they appear.")
-		plan.Steps = append(plan.Steps, staleStatusSteps(ctx, runner, input, &shown)...)
-		return plan
-	}
-	var switched []aksPoolProfile
-	if autoscaled := shown.autoscaledProfiles(); len(autoscaled) > 0 {
-		if reason := napCannotReplace(shown, autoscaled); reason != "" {
-			plan.Present = true
-			plan.Provisioner = ProvisionerClusterAutoscaler
-			plan.AutoscaledPools = shown.autoscaledPools()
-			plan.note("The cluster autoscaler stays on node pool(s) " + strings.Join(plan.AutoscaledPools, ", ") +
-				". " + reason + " Node optimization and workload optimization work as before.")
+	plan.RecordKey, plan.RecordPools = aksRecord(shown)
+	builtIn := shown.napOn() && shown.defaultPoolsOn()
+	var flags []string
+	switch {
+	case !shown.napOn():
+		if blocker := napBlocker(shown, cluster); blocker != nil {
+			plan.CannotRun = blocker
 			return plan
 		}
-		switched = autoscaled
-		plan.Switch = true
+		flags = []string{napModeFlag, napDefaultPoolsFlag}
+	case builtIn:
+		flags = []string{napDefaultPoolsFlag}
 	}
-
-	checkAKSPrerequisites(&plan, shown)
-	if len(plan.Blockers) > 0 {
+	if missing := missingUpdateFlags(ctx, runner, flags...); len(missing) > 0 {
+		plan.block("This Azure CLI cannot set node auto provisioning: `az aks update` has no "+
+			strings.Join(missing, " or ")+".", azureUpgrade()+", or `az extension add --name aks-preview`, and run this "+
+			"again. Nothing has been changed.")
 		return plan
 	}
 
-	if missing := missingUpdateFlags(ctx, runner, napModeFlag, napDefaultPoolsFlag); len(missing) > 0 {
-		plan.block("This Azure CLI cannot turn on Node Auto Provisioning: `az aks update` has no "+
-			strings.Join(missing, " or ")+".", azureCLIUpgradeRemedy)
-		return plan
-	}
-
+	autoscaled := shown.autoscaledProfiles()
 	var putBack []string
-	for i, pool := range switched {
+	for i, pool := range autoscaled {
 		plan.Found = append(plan.Found, pool.found())
-		plan.Steps = append(plan.Steps, autoscalerOffStep(runner, cluster, showCommand, pool, i == 0))
+		plan.Steps = append(plan.Steps, autoscalerOffStep(runner, cluster, showCommand, pool, i == 0 && !shown.napOn()))
 		if command := pool.autoscalerOnCommand(cluster); command != "" {
 			putBack = append(putBack, "`"+command+"`")
 		}
 	}
-	enable := append([]string{"aks", "update"}, cluster.selector()...)
-	enableCommand := Cmd(azureCLI, append(enable, napModeFlag, napModeAuto, napDefaultPoolsFlag, napDefaultPoolsAuto,
-		"-o", "none")...)
-	napOn := azureReports(runner, showCommand, func(shown aksCluster) bool {
-		return shown.napOn() && shown.defaultPoolsOn()
+	plan.Steps = append(plan.Steps, systemSizeSteps(ctx, runner, input.Target, cluster, shown, showCommand, &plan)...)
+	if !shown.napOn() {
+		plan.Steps = append(plan.Steps, napOnStep(runner, cluster, showCommand, putBack))
+	}
+	if len(autoscaled) > 0 && found.ClusterAutoscaler {
+		plan.Steps = append(plan.Steps, autoscalerStatusStep(input.Target, found.ClusterAutoscalerNamespace))
+	} else {
+		plan.Steps = append(plan.Steps, staleStatusSteps(ctx, input, shown)...)
+	}
+	if builtIn {
+		plan.BuiltIn = aksBuiltInPools
+		plan.SwitchOff = func(pinned []string) []Step {
+			if len(pinned) > 0 {
+				return nil
+			}
+			return []Step{napBuiltInPoolsOffStep(runner, cluster, showCommand)}
+		}
+	}
+	return plan
+}
+
+func napOnStep(runner *Runner, cluster AzureCluster, showCommand Command, putBack []string) Step {
+	enable := Cmd(azureCLI, append(append([]string{"aks", "update"}, cluster.selector()...), napModeFlag, napModeAuto,
+		napDefaultPoolsFlag, napDefaultPoolsNone, "-o", "none")...)
+	on := azureReports(runner, showCommand, func(shown aksCluster) bool {
+		return shown.napOn() && shown.defaultPoolsOff()
 	})
-	plan.Steps = append(plan.Steps, Step{
-		Title: "Turn on Node Auto Provisioning for " + cluster.Name,
-		Why: "Node Auto Provisioning is AKS's managed Karpenter. Its default NodePools add nodes for Pending pods: " +
-			"it is the cluster's own provisioner, and Zoorik still creates no machine. Existing node pools, their " +
-			"nodes and their pods are not touched.",
-		Commands: []string{enableCommand.String()},
-		Check:    napOn,
+	return Step{
+		Title: "Turn on node auto provisioning for " + cluster.Name + ", without its built-in pools",
+		Why: "Node auto provisioning is AKS's managed Karpenter. It starts, replaces and removes the machines of " +
+			"zoorik, the pool Zoorik sets up next. Its built-in pools stay off, so it starts no machine outside " +
+			"zoorik. The existing node pools, their machines and their pods are not touched here.",
+		Commands: []string{enable.String()},
+		Check:    on,
 		Apply: func(ctx context.Context, note func(string)) error {
 			note("az aks update is running; Azure usually takes several minutes")
-			if err := runner.Run(ctx, enableCommand); err != nil {
+			if err := runner.Run(ctx, enable); err != nil {
 				if len(putBack) > 0 {
 					return fmt.Errorf("%w. To put the cluster autoscaler back on the node pools turned off above, "+
 						"run %s", err, strings.Join(putBack, " and "))
 				}
 				return err
 			}
-			on, err := napOn(ctx)
+			done, err := on(ctx)
 			if err != nil {
 				return err
 			}
-			if !on {
+			if !done {
 				return fmt.Errorf("az aks update finished, but Azure does not report node provisioning mode %s "+
-					"with default NodePools %s; run prepare again", napModeAuto, napDefaultPoolsAuto)
+					"with default NodePools %s; run %s again", napModeAuto, napDefaultPoolsNone, connectCommand)
 			}
-			note("checking whether Node Auto Provisioning serves static NodePools")
-			note(awaitNAPStaticPools(ctx, input.Target, cluster).line)
 			return nil
 		},
-	})
-	if len(switched) > 0 && found.ClusterAutoscaler {
-		plan.Steps = append(plan.Steps, autoscalerStatusStep(input.Target, found.ClusterAutoscalerNamespace))
-	} else {
-		plan.Steps = append(plan.Steps, staleStatusSteps(ctx, runner, input, &shown)...)
 	}
-	plan.Steps = append(plan.Steps, aksBaseNodeClassStep(input.Target))
-	return plan
+}
+
+func napBuiltInPoolsOffStep(runner *Runner, cluster AzureCluster, showCommand Command) Step {
+	update := Cmd(azureCLI, append(append([]string{"aks", "update"}, cluster.selector()...), napDefaultPoolsFlag,
+		napDefaultPoolsNone, "-o", "none")...)
+	off := azureReports(runner, showCommand, aksCluster.defaultPoolsOff)
+	return Step{
+		Title: "Switch off node auto provisioning's built-in pools " + strings.Join(aksBuiltInPools, " and "),
+		Why: "AKS deletes the two NodePools and their node classes, and node auto provisioning drains their " +
+			"machines onto zoorik and zoorik-system; the gate holds each eviction until the app's new copy is " +
+			"Ready. zoorikctl checks the apps once more just before: while one is pinned to either pool, or can't " +
+			"move off its machines without stopping, both stay on. zoorikctl disconnect switches them back on.",
+		Commands: []string{update.String()},
+		Check:    off,
+		Apply: func(ctx context.Context, note func(string)) error {
+			note("az aks update is running; Azure usually takes several minutes")
+			return runner.Run(ctx, update)
+		},
+	}
+}
+
+type aksRecordPool struct {
+	Name       string `json:"name"`
+	Mode       string `json:"mode"`
+	VMSize     string `json:"vmSize,omitempty"`
+	Count      *int   `json:"count,omitempty"`
+	Autoscaler bool   `json:"autoscaler"`
+	MinCount   *int   `json:"minCount,omitempty"`
+	MaxCount   *int   `json:"maxCount,omitempty"`
+}
+
+type aksConnectRecord struct {
+	NAPAtConnect     string          `json:"napAtConnect"`
+	DefaultNodePools string          `json:"defaultNodePools"`
+	Pools            []aksRecordPool `json:"pools"`
+}
+
+func aksRecord(shown aksCluster) (string, string) {
+	record := aksConnectRecord{NAPAtConnect: onOff(shown.napOn()), DefaultNodePools: shown.napDefaultPools(),
+		Pools: []aksRecordPool{}}
+	for _, pool := range shown.pools() {
+		recorded := aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
+			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount}
+		if pool.Mode == aksSystemMode {
+			recorded.VMSize = pool.VMSize
+		}
+		record.Pools = append(record.Pools, recorded)
+	}
+	return aksRecordKey, compactJSON(record)
+}
+
+func napBlocker(shown aksCluster, cluster AzureCluster) *Blocker {
+	update := func(flags ...string) string {
+		return Cmd(azureCLI, append(append([]string{"aks", "update"}, cluster.selector()...), flags...)...).String()
+	}
+	restarts := " Every machine restarts."
+	switch plugin := strings.ToLower(shown.NetworkProfile.NetworkPlugin); plugin {
+	case "azure":
+	case "kubenet":
+		return &Blocker{What: "kubenet", Remedy: update("--network-plugin", "azure", "--network-plugin-mode",
+			"overlay") + " --pod-cidr <range>." + restarts}
+	default:
+		return &Blocker{What: "The " + text.OrText(plugin, "none") + " network plugin", Remedy: noFix}
+	}
+	if strings.EqualFold(shown.NetworkProfile.NetworkPolicy, "calico") {
+		return &Blocker{What: "Calico", Remedy: noFix}
+	}
+	if shown.servicePrincipal() {
+		return &Blocker{What: "Service principal", Remedy: update("--enable-managed-identity") + "." + restarts}
+	}
+	families := shown.NetworkProfile.IPFamilies
+	if len(families) == 1 && strings.EqualFold(families[0], "IPv6") {
+		return &Blocker{What: "IPv6-only", Remedy: noFix}
+	}
+	pools := shown.pools()
+	switch {
+	case slices.ContainsFunc(pools, aksPoolProfile.windows):
+		return &Blocker{What: "Windows pools", Remedy: noFix}
+	case strings.EqualFold(shown.NetworkProfile.LoadBalancerSku, "basic") &&
+		slices.ContainsFunc(pools, func(pool aksPoolProfile) bool { return pool.VnetSubnetID != "" }):
+		return &Blocker{What: "Basic Load Balancer in a custom VNet", Remedy: noFix}
+	case slices.ContainsFunc(pools, func(pool aksPoolProfile) bool { return pool.PodSubnetID != "" }):
+		return &Blocker{What: "Dynamic Pod Subnet", Remedy: noFix}
+	}
+	return nil
 }
 
 // staleStatusSteps deletes a cluster-autoscaler-status that still lists node groups while no node pool uses the
 // cluster autoscaler and no Deployment runs it, as after a switch that stopped once the pools were turned off.
-// shown is read from Azure when nil.
-func staleStatusSteps(ctx context.Context, runner *Runner, input Input, shown *aksCluster) []Step {
+func staleStatusSteps(ctx context.Context, input Input, shown aksCluster) []Step {
 	found := input.Found
-	if !found.ClusterAutoscaler {
+	if !found.ClusterAutoscaler || len(shown.autoscaledProfiles()) > 0 {
 		return nil
 	}
 	if groups, err := kube.AutoscaledNodeGroups(ctx, input.Target); err != nil || len(groups) == 0 {
@@ -427,102 +504,7 @@ func staleStatusSteps(ctx context.Context, runner *Runner, input Input, shown *a
 			return nil
 		}
 	}
-	if shown == nil {
-		if !runner.Available(azureCLI) {
-			return nil
-		}
-		cluster, err := resolveAzureCluster(ctx, runner, input)
-		if err != nil {
-			return nil
-		}
-		var read aksCluster
-		if runner.JSON(ctx, Cmd(azureCLI, append([]string{"aks", "show"}, append(cluster.selector(), "-o",
-			"json")...)...), &read) != nil {
-			return nil
-		}
-		shown = &read
-	}
-	if len(shown.autoscaledProfiles()) > 0 {
-		return nil
-	}
 	return []Step{autoscalerStatusStep(input.Target, found.ClusterAutoscalerNamespace)}
-}
-
-func readNAPCluster(ctx context.Context, runner *Runner, plan *Plan, input Input) AzureCluster {
-	var cluster AzureCluster
-	if input.Resource != nil {
-		if resolved, err := azureClusterOf(*input.Resource); err == nil {
-			cluster = resolved
-		}
-	}
-	if cluster.known() && runner.Available(azureCLI) {
-		var shown aksCluster
-		if runner.JSON(ctx, Cmd(azureCLI, append([]string{"aks", "show"},
-			append(cluster.selector(), "-o", "json")...)...), &shown) == nil {
-			plan.Cluster = cluster.ID()
-			plan.Found = append(plan.Found, shown.napReport())
-		}
-	}
-	return cluster
-}
-
-func planNAPDefaultPools(ctx context.Context, runner *Runner, plan *Plan, input Input) (AzureCluster, bool) {
-	plan.Poolless = true
-	plan.Credential = azureCredential
-	plan.note("The cluster has no NodePool of its own (Zoorik's zoorik-* pools do not count), so nothing adds " +
-		"nodes for Pending pods until it has one. Apart from its default NodePools, Node Auto Provisioning's " +
-		"settings and the cluster's node classes stay as they are; Zoorik adds only its own zoorik-* node class " +
-		"and pools when live migration or rebalancing needs them.")
-	cluster, shown, showCommand, ok := signInAKS(ctx, runner, plan, input, aksDefaultPools)
-	if !ok {
-		return AzureCluster{}, false
-	}
-	plan.Found = append(plan.Found, shown.napReport())
-	if missing := missingUpdateFlags(ctx, runner, napDefaultPoolsFlag); len(missing) > 0 {
-		plan.block("This Azure CLI cannot turn on Node Auto Provisioning's default NodePools: `az aks update` has "+
-			"no "+strings.Join(missing, " or ")+".", azureCLIUpgradeRemedy)
-		return AzureCluster{}, false
-	}
-	if !shown.napOn() {
-		plan.block("Azure reports Node Auto Provisioning off (node provisioning mode "+shown.napMode()+"), so it "+
-			"has no default NodePools to turn on, though this cluster serves NodePool and AKSNodeClass resources "+
-			"and has no NodePool of its own.", "Add a NodePool of your own on one of the cluster's AKSNodeClasses, "+
-			"then run "+prepareCommand+" again. Nothing has been changed.")
-		return AzureCluster{}, false
-	}
-	plan.Steps = append(plan.Steps, napDefaultPoolsStep(runner, cluster, showCommand))
-	return cluster, true
-}
-
-func napDefaultPoolsStep(runner *Runner, cluster AzureCluster, showCommand Command) Step {
-	update := Cmd(azureCLI, append(append([]string{"aks", "update"}, cluster.selector()...), napDefaultPoolsFlag,
-		napDefaultPoolsAuto, "-o", "none")...)
-	on := azureReports(runner, showCommand, aksCluster.defaultPoolsOn)
-	return Step{
-		Title: "Turn on Node Auto Provisioning's default NodePools for " + cluster.Name,
-		Why: "The cluster has no NodePool of its own (Zoorik's zoorik-* pools do not count), so nothing adds nodes " +
-			"for Pending pods. Node Auto Provisioning's default NodePools add them, as on a cluster where zoorikctl " +
-			"turns Node Auto Provisioning on: they are the cluster's own provisioner, and Zoorik still creates no " +
-			"machine. Node Auto Provisioning's other settings, its node classes, the existing node pools, their " +
-			"nodes and their pods are not touched.",
-		Commands: []string{update.String()},
-		Check:    on,
-		Apply: func(ctx context.Context, note func(string)) error {
-			note("az aks update is running; Azure usually takes several minutes")
-			if err := runner.Run(ctx, update); err != nil {
-				return err
-			}
-			done, err := on(ctx)
-			if err != nil {
-				return err
-			}
-			if !done {
-				return fmt.Errorf("az aks update finished, but Azure does not report default NodePools %s; run "+
-					"prepare again", napDefaultPoolsAuto)
-			}
-			return nil
-		},
-	}
 }
 
 func azureReports(runner *Runner, showCommand Command, state func(aksCluster) bool) func(context.Context) (bool,
@@ -545,86 +527,6 @@ func missingUpdateFlags(ctx context.Context, runner *Runner, flags ...string) []
 		}
 	}
 	return missing
-}
-
-func aksBaseNodeClassStep(target *kube.Target) Step {
-	return karpenterObjectStep(target, kube.AKSNodeClassGroup, kube.KindAKSNodeClass, kube.BaseNodeClassName,
-		map[string]any{"imageFamily": aksBaseImageFamily},
-		"Zoorik's own zoorik-* pools clone this node class, and rebalancing creates its new nodes with it when "+
-			"the cluster has no NodePool of its own to copy. It uses Azure Linux, which ships containerd 2 and a "+
-			"6.6 kernel. It is not a pool and creates no node.")
-}
-
-func readNAPStaticPools(ctx context.Context, target *kube.Target, cluster AzureCluster) napStaticPools {
-	served, err := kube.NodePoolServesReplicas(ctx, target)
-	switch {
-	case err != nil:
-		return staticPoolsUnread(err, "Check that the context's credential may run `"+
-			target.Kubectl("get --raw "+kube.KarpenterOpenAPIPath)+"`, then run "+prepareCommand+" again.")
-	case served:
-		return napStaticPools{line: "Node Auto Provisioning serves static NodePools (spec.replicas), which " +
-			"rebalancing creates its new nodes with", served: true}
-	}
-	return napStaticPools{line: "Node Auto Provisioning on this cluster does not serve static NodePools " +
-		"(spec.replicas on NodePool), so Coral's rebalancing cannot create its new nodes here. zoorikctl changes " +
-		"nothing for it: upgrade the cluster to an AKS version whose Node Auto Provisioning serves spec.replicas " +
-		"(`" + cluster.upgradesCommand() + "` lists the versions it can move to), then run " + prepareCommand +
-		" again. Node optimization and workload optimization work as before."}
-}
-
-func awaitNAPStaticPools(ctx context.Context, target *kube.Target, cluster AzureCluster) napStaticPools {
-	served, err := waitFor(ctx, func() (bool, error) {
-		if err := target.Rediscover(); err != nil {
-			return false, nil
-		}
-		found, err := kube.DetectAutoprovisioner(ctx, target)
-		if err != nil {
-			return false, err
-		}
-		return found.NodePoolsServed, nil
-	})
-	switch {
-	case err != nil:
-		return staticPoolsUnread(err, "Run "+prepareCommand+" again; it reads this again.")
-	case !served:
-		return staticPoolsUnread(fmt.Errorf("the cluster did not serve %s within %s", kube.KindNodePool, crdWait),
-			"Run "+prepareCommand+" again once it does; it reads this again.")
-	}
-	return readNAPStaticPools(ctx, target, cluster)
-}
-
-func staticPoolsUnread(err error, remedy string) napStaticPools {
-	cause := err
-	if inner := errors.Unwrap(err); inner != nil {
-		cause = inner
-	}
-	return napStaticPools{line: "Whether Node Auto Provisioning serves static NodePools (spec.replicas), which " +
-		"rebalancing creates its new nodes with, could not be read (" + text.OneLine(cause.Error()) + "). " + remedy}
-}
-
-func checkAKSPrerequisites(plan *Plan, shown aksCluster) {
-	plugin := strings.ToLower(shown.NetworkProfile.NetworkPlugin)
-	switch plugin {
-	case "azure":
-	case "kubenet":
-		plan.block("The cluster uses kubenet networking, which Node Auto Provisioning does not support.",
-			"NAP needs Azure CNI (overlay or pod subnet). Moving a cluster off kubenet is an Azure migration "+
-				"(`az aks update --network-plugin azure --network-plugin-mode overlay`) that the cluster's owner "+
-				"plans and runs; zoorikctl never does it. Nothing has been changed.")
-	default:
-		plan.note("The cluster's network plugin is " + text.OrText(plugin, "none (bring your own CNI)") + ". Node " +
-			"Auto Provisioning is documented for Azure CNI; if `az aks update` refuses, that is why.")
-	}
-	var windows []string
-	for _, pool := range shown.AgentPoolProfiles {
-		if pool.windows() {
-			windows = append(windows, pool.Name)
-		}
-	}
-	if len(windows) > 0 {
-		plan.note("Node pool(s) " + strings.Join(windows, ", ") + " run Windows. Node Auto Provisioning " +
-			"provisions only Linux nodes, and live migration never runs on Windows.")
-	}
 }
 
 func resolveAzureCluster(ctx context.Context, runner *Runner, input Input) (AzureCluster, error) {
@@ -718,7 +620,7 @@ func karpenterObjectStep(target *kube.Target, group, kind, name string, spec map
 				return err
 			}
 			if !done {
-				return fmt.Errorf("the cluster did not serve %s within %s; run prepare again", kind, crdWait)
+				return fmt.Errorf("the cluster did not serve %s within %s; run %s again", kind, crdWait, connectCommand)
 			}
 			return nil
 		},
@@ -743,18 +645,12 @@ func describeFound(found kube.Autoprovisioner) []string {
 		if pool.LimitsCPU != "" {
 			line += ", cpu limit " + pool.LimitsCPU
 		}
-		if pool.ZoorikOwned {
-			line += " (Zoorik's own)"
-		}
 		lines = append(lines, line)
 	}
 	for _, class := range found.Classes {
 		line := class.Kind + " " + class.Name
 		if class.ImageFamily != "" {
 			line += ", image family " + class.ImageFamily
-		}
-		if class.ZoorikOwned {
-			line += " (Zoorik's own)"
 		}
 		lines = append(lines, line)
 	}

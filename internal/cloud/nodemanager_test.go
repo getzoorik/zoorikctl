@@ -1,0 +1,429 @@
+package cloud
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/getzoorik/zoorikctl/internal/kube"
+)
+
+var testEKS = EKSCluster{Partition: "aws", Region: "eu-west-1", Account: "111122223333", Name: "shop"}
+
+var testAKS = AzureCluster{Subscription: "sub", ResourceGroup: "rg", Name: "shop"}
+
+func intPointer(value int) *int {
+	return &value
+}
+
+func TestNodeRemovalPolicyKeepsFourStatements(t *testing.T) {
+	var policy struct {
+		Statement []struct {
+			Sid    string `json:"Sid"`
+			Action any    `json:"Action"`
+		} `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(nodeRemovalPolicy(testEKS, "zoorik-agent-shop")), &policy); err != nil {
+		t.Fatal(err)
+	}
+	var sids []string
+	for _, statement := range policy.Statement {
+		sids = append(sids, statement.Sid)
+	}
+	want := []string{"DescribeGroupsAndInstances", "ConfirmOwnGrant", "TerminateInThisClustersGroups",
+		"TerminateInThisClustersNodeGroups"}
+	if !reflect.DeepEqual(sids, want) {
+		t.Fatalf("statements = %v, want %v", sids, want)
+	}
+}
+
+func TestNodeManagerRoleCannotChangePools(t *testing.T) {
+	if slices.Contains(nodeManagerActions, "Microsoft.ContainerService/managedClusters/agentPools/write") {
+		t.Fatal("the Node Manager role may write agent pools")
+	}
+	if !slices.Contains(nodeManagerActions,
+		"Microsoft.ContainerService/managedClusters/agentPools/deleteMachines/action") {
+		t.Fatal("the Node Manager role cannot delete machines")
+	}
+	if slices.Contains(legacyNodeRemovalRoles, nodeManagerRole) {
+		t.Fatal("the Node Manager role is listed as legacy")
+	}
+}
+
+func argAfter(command Command, flag string) string {
+	for i, arg := range command.Args {
+		if arg == flag && i+1 < len(command.Args) {
+			return command.Args[i+1]
+		}
+	}
+	return ""
+}
+
+func TestAutoModeBuiltInPoolsCommand(t *testing.T) {
+	role := "arn:aws:iam::111122223333:role/auto-node"
+	off := autoModeBuiltInPoolsCommand(testEKS, "", []string{})
+	if got := argAfter(off, "--compute-config"); got != `{"enabled":true,"nodePools":[]}` {
+		t.Fatalf("all off: compute config %s", got)
+	}
+	kept := autoModeBuiltInPoolsCommand(testEKS, role, []string{"system"})
+	want := `{"enabled":true,"nodePools":["system"],"nodeRoleArn":"` + role + `"}`
+	if got := argAfter(kept, "--compute-config"); got != want {
+		t.Fatalf("kept: compute config %s, want %s", got, want)
+	}
+	for _, command := range []Command{off, kept} {
+		if argAfter(command, "--kubernetes-network-config") != `{"elasticLoadBalancing":{"enabled":true}}` ||
+			argAfter(command, "--storage-config") != `{"blockStorage":{"enabled":true}}` {
+			t.Fatalf("missing the load balancing or block storage config: %v", command.Args)
+		}
+	}
+}
+
+func TestAutoModeSwitchOffPutsBackTheAccessEntryItRemoved(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	script := `#!/bin/sh
+case "$2" in
+describe-access-entry)
+	[ -e "` + state + `.entry" ] && { echo '{}'; exit 0; }
+	echo "An error occurred (ResourceNotFoundException)" >&2; exit 254 ;;
+update-cluster-config)
+	touch "` + state + `.off"; [ -n "$KEEP_ENTRY" ] || rm -f "` + state + `.entry" ;;
+describe-cluster)
+	pools='"general-purpose","system"'; [ -e "` + state + `.off" ] && pools=''
+	echo "{\"cluster\":{\"status\":\"ACTIVE\",\"computeConfig\":{\"enabled\":true,\"nodePools\":[$pools]}}}"
+	exit 0 ;;
+create-access-entry)
+	touch "` + state + `.entry" ;;
+esac
+echo '{}'
+`
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	role := "arn:aws:iam::111122223333:role/auto-node"
+	for _, keep := range []bool{false, true} {
+		for _, file := range []string{state + ".off", state + ".entry"} {
+			_ = os.Remove(file)
+		}
+		if err := os.WriteFile(state+".entry", nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		keepEntry := ""
+		if keep {
+			keepEntry = "yes"
+		}
+		t.Setenv("KEEP_ENTRY", keepEntry)
+		var ran []string
+		runner := &Runner{OnRun: func(command Command) {
+			ran = append(ran, command.Args[1])
+			if command.Args[1] == "update-cluster-config" &&
+				argAfter(command, "--compute-config") != `{"enabled":true,"nodePools":[]}` {
+				t.Errorf("switch-off sent %s", argAfter(command, "--compute-config"))
+			}
+		}}
+		if err := autoModeBuiltInPoolsOffStep(runner, testEKS, role, nil).Apply(context.Background(),
+			func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+		recreated := slices.Contains(ran, "create-access-entry") && slices.Contains(ran, "associate-access-policy")
+		if recreated == keep {
+			t.Fatalf("entry kept by EKS %v, commands %v", keep, ran)
+		}
+	}
+}
+
+func TestAKSRecordLeavesOutNodeAutoProvisioningPools(t *testing.T) {
+	shown := aksCluster{AgentPoolProfiles: []aksPoolProfile{
+		{Name: "userpool", Mode: "User"},
+		{Name: "aksmanagedap", Mode: "Machines", Count: intPointer(2)},
+		{Name: "nodepool1", Mode: "System", Count: intPointer(3), EnableAutoScaling: true, MinCount: intPointer(1),
+			MaxCount: intPointer(5)},
+	}}
+	key, value := aksRecord(shown)
+	want := `{"napAtConnect":"off","defaultNodePools":"Auto","pools":[{"name":"nodepool1","mode":"System",` +
+		`"count":3,"autoscaler":true,"minCount":1,"maxCount":5},{"name":"userpool","mode":"User",` +
+		`"autoscaler":false}]}`
+	if key != "aks.json" || value != want {
+		t.Fatalf("%s = %s, want %s", key, value, want)
+	}
+	if _, empty := aksRecord(aksCluster{}); strings.Contains(empty, "null") {
+		t.Fatalf("empty record has a null: %s", empty)
+	}
+}
+
+func TestAKSRecordHoldsTheSystemPoolSize(t *testing.T) {
+	_, value := aksRecord(aksCluster{AgentPoolProfiles: []aksPoolProfile{
+		{Name: "nodepool1", Mode: "System", VMSize: "Standard_D2s_v5", Count: intPointer(1)},
+		{Name: "userpool", Mode: "User", VMSize: "Standard_D4s_v5", Count: intPointer(1)},
+	}})
+	want := `{"napAtConnect":"off","defaultNodePools":"Auto","pools":[{"name":"nodepool1","mode":"System",` +
+		`"vmSize":"Standard_D2s_v5","count":1,"autoscaler":false},{"name":"userpool","mode":"User","count":1,` +
+		`"autoscaler":false}]}`
+	if value != want {
+		t.Fatalf("%s, want %s", value, want)
+	}
+}
+
+func TestEKSRecord(t *testing.T) {
+	groups := []managedNodegroup{{Name: "workers"}}
+	groups[0].ScalingConfig.MinSize, groups[0].ScalingConfig.MaxSize = intPointer(2), intPointer(6)
+	groups[0].ScalingConfig.DesiredSize = intPointer(3)
+	autoscaling := []autoScalingGroup{{Name: "self-managed", MinSize: 1, MaxSize: 4, DesiredCapacity: 2}}
+
+	key, value := eksRecord(eksDescription{}, groups, autoscaling)
+	want := `{"nodeGroups":[{"name":"workers","minSize":2,"maxSize":6,"desiredSize":3}],"autoscalingGroups":[` +
+		`{"name":"self-managed","minSize":1,"maxSize":4,"desiredCapacity":2}]}`
+	if key != "eks.json" || value != want {
+		t.Fatalf("%s = %s, want %s", key, value, want)
+	}
+
+	var auto eksDescription
+	if err := json.Unmarshal([]byte(`{"cluster":{"computeConfig":{"enabled":true,"nodePools":["general-purpose",`+
+		`"system"],"nodeRoleArn":"arn:aws:iam::111122223333:role/auto-node"}}}`), &auto); err != nil {
+		t.Fatal(err)
+	}
+	_, value = eksRecord(auto, nil, nil)
+	want = `{"autoMode":{"nodePools":["general-purpose","system"],"nodeRoleArn":` +
+		`"arn:aws:iam::111122223333:role/auto-node"},"nodeGroups":[],"autoscalingGroups":[]}`
+	if value != want {
+		t.Fatalf("auto mode record = %s, want %s", value, want)
+	}
+}
+
+func TestNAPBlocker(t *testing.T) {
+	azure := func(change func(*aksCluster)) aksCluster {
+		shown := aksCluster{AgentPoolProfiles: []aksPoolProfile{{Name: "nodepool1", Mode: "System"}}}
+		shown.NetworkProfile.NetworkPlugin = "azure"
+		change(&shown)
+		return shown
+	}
+	cases := []struct {
+		name   string
+		shown  aksCluster
+		what   string
+		remedy string
+	}{
+		{"azure cni", azure(func(*aksCluster) {}), "", ""},
+		{"kubenet", azure(func(c *aksCluster) { c.NetworkProfile.NetworkPlugin = "kubenet" }), "kubenet",
+			"az aks update --subscription sub --resource-group rg --name shop --network-plugin azure " +
+				"--network-plugin-mode overlay --pod-cidr <range>. Every machine restarts."},
+		{"no plugin", azure(func(c *aksCluster) { c.NetworkProfile.NetworkPlugin = "" }),
+			"The none network plugin", noFix},
+		{"calico", azure(func(c *aksCluster) { c.NetworkProfile.NetworkPolicy = "calico" }), "Calico", noFix},
+		{"service principal", azure(func(c *aksCluster) {
+			c.ServicePrincipalProfile = &struct {
+				ClientID string `json:"clientId"`
+			}{ClientID: "0000"}
+		}), "Service principal",
+			"az aks update --subscription sub --resource-group rg --name shop --enable-managed-identity. Every " +
+				"machine restarts."},
+		{"managed identity", azure(func(c *aksCluster) {
+			c.ServicePrincipalProfile = &struct {
+				ClientID string `json:"clientId"`
+			}{ClientID: "msi"}
+		}), "", ""},
+		{"ipv6 only", azure(func(c *aksCluster) { c.NetworkProfile.IPFamilies = []string{"IPv6"} }), "IPv6-only",
+			noFix},
+		{"dual stack", azure(func(c *aksCluster) { c.NetworkProfile.IPFamilies = []string{"IPv4", "IPv6"} }), "", ""},
+		{"windows", azure(func(c *aksCluster) {
+			c.AgentPoolProfiles = append(c.AgentPoolProfiles, aksPoolProfile{Name: "win", OSType: "Windows"})
+		}), "Windows pools", noFix},
+		{"basic lb custom vnet", azure(func(c *aksCluster) {
+			c.NetworkProfile.LoadBalancerSku = "Basic"
+			c.AgentPoolProfiles[0].VnetSubnetID = "subnet"
+		}), "Basic Load Balancer in a custom VNet", noFix},
+		{"basic lb own vnet", azure(func(c *aksCluster) { c.NetworkProfile.LoadBalancerSku = "basic" }), "", ""},
+		{"dynamic pod subnet", azure(func(c *aksCluster) { c.AgentPoolProfiles[0].PodSubnetID = "pods" }),
+			"Dynamic Pod Subnet", noFix},
+	}
+	for _, test := range cases {
+		blocker := napBlocker(test.shown, testAKS)
+		switch {
+		case test.what == "" && blocker != nil:
+			t.Errorf("%s: blocked by %q", test.name, blocker.What)
+		case test.what != "" && (blocker == nil || blocker.What != test.what || blocker.Remedy != test.remedy):
+			t.Errorf("%s: got %+v, want %q with %q", test.name, blocker, test.what, test.remedy)
+		}
+	}
+}
+
+func TestOldAzureCLIRemedies(t *testing.T) {
+	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/00000000-0000-0000-0000-000000000000/" +
+		"resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+*help*) ;;
+"aks show"*) echo '{"fqdn":"shop.example","networkProfile":{"networkPlugin":"azure","networkPluginMode":"overlay",
+"networkDataplane":"cilium"},"identity":{"type":"SystemAssigned"}}' ;;
+*) echo '{}' ;;
+esac`)
+	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}
+	for system, homebrew := range map[string]string{"linux": "",
+		"darwin": " (with Homebrew: `brew uninstall azure-cli`, then `brew install --cask azure-cli`)"} {
+		onSystem(t, system)
+		for what, test := range map[string]struct {
+			plan Plan
+			want string
+		}{
+			"node auto provisioning": {PlanAKS(context.Background(), &Runner{}, input), "Run `az upgrade`" + homebrew +
+				", or `az extension add --name aks-preview`, and run this again. Nothing has been changed."},
+			"workload identity": {PlanNodeDeletionAKS(context.Background(), &Runner{}, input).Plan, "Run `az upgrade`" +
+				homebrew + " and run this again. Nothing has been changed."},
+		} {
+			if blockers := test.plan.Blockers; len(blockers) != 1 || blockers[0].Remedy != test.want {
+				t.Errorf("%s on %s: %v, want %s", what, system, blockers, test.want)
+			}
+		}
+	}
+}
+
+func TestNAPOnStepLeavesBuiltInPoolsOff(t *testing.T) {
+	step := napOnStep(&Runner{}, testAKS, Cmd(azureCLI), nil)
+	want := "az aks update --subscription sub --resource-group rg --name shop --node-provisioning-mode Auto " +
+		"--node-provisioning-default-pools None -o none"
+	if !reflect.DeepEqual(step.Commands, []string{want}) {
+		t.Fatalf("commands = %v", step.Commands)
+	}
+}
+
+func TestEKSSummary(t *testing.T) {
+	held := eksSummary(ProvisionerKarpenter, true)
+	if !strings.Contains(held, "The node group that runs Karpenter keeps the machines Karpenter needs.") {
+		t.Fatalf("held summary: %s", held)
+	}
+	auto := eksSummary(ProvisionerAutoMode, false)
+	if !strings.Contains(auto, "EKS Auto Mode's built-in pools, except one that an app needs, and") ||
+		strings.Contains(auto, "Karpenter needs") || strings.Contains(auto, "system pool") {
+		t.Fatalf("auto mode summary: %s", auto)
+	}
+}
+
+func TestSwitchOffSaysThePoolsAreDecidedJustBefore(t *testing.T) {
+	stay := ", or can't move off its machines without stopping"
+	for what, test := range map[string]struct{ why, want string }{
+		"AKS": {napBuiltInPoolsOffStep(&Runner{}, testAKS, Cmd(azureCLI)).Why, "zoorikctl checks the apps once more just " +
+			"before: while one is pinned to either pool" + stay + ", both stay on."},
+		"EKS Auto Mode": {autoModeBuiltInPoolsOffStep(&Runner{}, testEKS, "role", nil).Why, "zoorikctl checks the apps " +
+			"once more just before: a pool stays on while one is pinned to it" + stay + "."},
+		"the AKS summary": {aksSummary, "built-in pools, unless an app needs one, and"},
+		"a pool kept on": {autoModeBuiltInPoolsOffStep(&Runner{}, testEKS, "role", []string{"system"}).Title,
+			"Switch off EKS Auto Mode's built-in pools, keeping system for its apps"},
+	} {
+		if !strings.Contains(test.why, test.want) {
+			t.Errorf("%s: %q does not say %q", what, test.why, test.want)
+		}
+	}
+}
+
+func TestInstallsKarpenterCarriesOnAnInstallThatStopped(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ -n "$PROFILE_ROLE" ] || { echo "ResourceNotFoundException" >&2; exit 254; }
+printf '{"fargateProfile":{"status":"ACTIVE","podExecutionRoleArn":"%s"}}' "$PROFILE_ROLE"
+`
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	zoorikctls := fargateRoleARN(testEKS, namesFor(testEKS))
+	running := []kube.ControllerState{{Ready: 1}}
+	classes := []kube.AutoprovisionerClass{{Kind: kube.KindEC2NodeClass, Name: kube.DefaultProvisionerName}}
+	var auto eksDescription
+	if err := json.Unmarshal([]byte(`{"cluster":{"computeConfig":{"enabled":true}}}`), &auto); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		described eksDescription
+		found     kube.Autoprovisioner
+		profile   string
+		want      bool
+	}{
+		{"nothing runs", eksDescription{}, kube.Autoprovisioner{}, "", true},
+		{"auto mode", auto, kube.Autoprovisioner{AutoModeServed: true, NodePoolsServed: true}, "", false},
+		{"auto mode off, its resources left", eksDescription{}, kube.Autoprovisioner{AutoModeServed: true,
+			NodePoolsServed: true}, "", true},
+		{"customer's, auto mode's resources left", eksDescription{}, kube.Autoprovisioner{AutoModeServed: true,
+			NodePoolsServed: true, EC2ClassesServed: true, Controllers: running, Classes: classes}, "", false},
+		{"customer's, its class not named default", eksDescription{}, kube.Autoprovisioner{NodePoolsServed: true,
+			EC2ClassesServed: true, Controllers: running}, "", false},
+		{"customer's on Fargate, not ready", eksDescription{}, kube.Autoprovisioner{NodePoolsServed: true,
+			EC2ClassesServed: true}, "arn:aws:iam::111122223333:role/customer", false},
+		{"zoorikctl's, controller not ready", eksDescription{}, kube.Autoprovisioner{NodePoolsServed: true,
+			EC2ClassesServed: true, Classes: classes}, zoorikctls, true},
+		{"zoorikctl's, class not made", eksDescription{}, kube.Autoprovisioner{NodePoolsServed: true,
+			EC2ClassesServed: true, Controllers: running}, zoorikctls, true},
+		{"zoorikctl's, complete", eksDescription{}, kube.Autoprovisioner{NodePoolsServed: true,
+			EC2ClassesServed: true, Controllers: running, Classes: classes}, zoorikctls, false},
+	} {
+		t.Setenv("PROFILE_ROLE", test.profile)
+		got, err := installsKarpenter(context.Background(), &Runner{}, testEKS, test.described, test.found)
+		if err != nil || got != test.want {
+			t.Errorf("%s: %v, %v, want %v", test.name, got, err, test.want)
+		}
+	}
+}
+
+func TestFargateProfileWaitsForItsNewRole(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	script := `#!/bin/sh
+case "$2" in
+describe-fargate-profile)
+	[ -e "` + state + `.made" ] || { echo "ResourceNotFoundException" >&2; exit 254; }
+	echo '{"fargateProfile":{"status":"ACTIVE"}}' ;;
+create-fargate-profile)
+	[ -z "$DENIED" ] || { echo "AccessDeniedException" >&2; exit 254; }
+	[ -e "` + state + `.tried" ] && { touch "` + state + `.made"; exit 0; }
+	touch "` + state + `.tried"
+	echo "InvalidParameterException: Misconfigured PodExecutionRole Trust Policy" >&2; exit 254 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	step := fargateProfileStep(&Runner{}, testEKS, namesFor(testEKS), []string{"subnet-a"})
+	if err := step.Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatalf("the role settled: %v", err)
+	}
+	if err := os.Remove(state + ".made"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DENIED", "yes")
+	if err := step.Apply(context.Background(), func(string) {}); err == nil {
+		t.Fatal("a refusal that is not the role's was retried away")
+	}
+}
+
+func TestPrivateSubnets(t *testing.T) {
+	dir := t.TempDir()
+	tables := `{"RouteTables":[` +
+		`{"Associations":[{"Main":true}],"Routes":[{"GatewayId":"local"}]},` +
+		`{"Associations":[{"SubnetId":"subnet-public"}],"Routes":[{"GatewayId":"igw-1"}]},` +
+		`{"Associations":[{"SubnetId":"subnet-nat"}],"Routes":[{"GatewayId":"local"}]}]}`
+	script := "#!/bin/sh\ncat <<'EOF'\n" + tables + "\nEOF\n"
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	private, err := privateSubnets(context.Background(), &Runner{}, testEKS, "vpc-1",
+		[]string{"subnet-public", "subnet-nat", "subnet-main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(private, []string{"subnet-nat", "subnet-main"}) {
+		t.Fatalf("private = %v", private)
+	}
+}

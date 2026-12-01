@@ -3,7 +3,6 @@ package cloud
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -31,8 +30,6 @@ type helmRelease struct {
 	release   string
 	namespace string
 	values    []string
-	install   bool
-	reuse     bool
 	wait      bool
 	timeout   time.Duration
 }
@@ -60,9 +57,6 @@ func (h helmRelease) apply(ctx context.Context) error {
 	}
 	uninstalled := !missing && last.Info.Status == release.StatusUninstalled
 	if missing || uninstalled {
-		if !h.install {
-			return fmt.Errorf("%q has no deployed releases", h.release)
-		}
 		install := action.NewInstall(config)
 		install.ReleaseName = h.release
 		install.Namespace = h.namespace
@@ -74,7 +68,6 @@ func (h helmRelease) apply(ctx context.Context) error {
 	}
 	upgrade := action.NewUpgrade(config)
 	upgrade.Namespace = h.namespace
-	upgrade.ReuseValues = h.reuse
 	upgrade.Wait = h.wait
 	upgrade.Timeout = h.timeout
 	upgrade.MaxHistory = settings.MaxHistory

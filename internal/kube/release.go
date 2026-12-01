@@ -36,6 +36,7 @@ const (
 	agentCredentialKey           = "credential"
 	releaseStepAgent             = "agent"
 	releaseStepZoorik            = "zoorik"
+	releaseStepGate              = "gate"
 	releaseStepWebhook           = "webhook"
 	releaseStepWebhookWorkload   = "webhook-workload"
 	releaseStepGrant             = "grant"
@@ -47,6 +48,7 @@ const (
 	admissionRegistrationGroup   = "admissionregistration.k8s.io"
 	validatingPolicyKind         = "ValidatingAdmissionPolicy"
 	validatingPolicyBindingKind  = "ValidatingAdmissionPolicyBinding"
+	nodeManagerPolicy            = "zoorik-agent-node-manager"
 	recommendationResourcePlural = "recommendations"
 	actionRequestResourcePlural  = "actionrequests"
 )
@@ -104,11 +106,14 @@ func (g releaseGrant) item(detail string) ReleaseItem {
 }
 
 type ReleasePlan struct {
+	PutBack         []ReleaseItem
+	Pools           []ReleaseItem
 	Items           []ReleaseItem
 	ControlPlaneURL string
 
 	agentKey        string
 	agentPresent    bool
+	gatePresent     bool
 	webhookPresent  bool
 	webhookWorkload bool
 	grants          []releaseGrant
@@ -120,10 +125,9 @@ type ReleasePlan struct {
 	markers         []rolloutMarker
 	surges          []handoverSurge
 	nodes           []corev1.Node
+	pods            []corev1.Pod
 	claims          []restoreClaim
 	pools           []coralPool
-	rolls           []appRoll
-	baseClass       *baseNodeClass
 	crds            []string
 	helmName        string
 	helmNamespace   string
@@ -141,6 +145,8 @@ func PlanRelease(ctx context.Context, target *Target) (*ReleasePlan, error) {
 			return nil, err
 		}
 	}
+	plan.PutBack = plan.autoscalerSwitchItems()
+	plan.Pools = plan.poolItems()
 	plan.Items = plan.items()
 	return plan, nil
 }
@@ -183,8 +189,12 @@ func (p *ReleasePlan) readAgent(ctx context.Context, target *Target) error {
 }
 
 func (p *ReleasePlan) readActors(ctx context.Context, target *Target) error {
-	_, err := target.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx,
-		WebhookConfiguration, metav1.GetOptions{})
+	admission := target.Clientset.AdmissionregistrationV1()
+	_, err := admission.ValidatingWebhookConfigurations().Get(ctx, EvictionGate, metav1.GetOptions{})
+	if p.gatePresent, err = exists(err); err != nil {
+		return err
+	}
+	_, err = admission.MutatingWebhookConfigurations().Get(ctx, WebhookConfiguration, metav1.GetOptions{})
 	if p.webhookPresent, err = exists(err); err != nil {
 		return err
 	}
@@ -218,7 +228,9 @@ func (p *ReleasePlan) items() []ReleaseItem {
 	if p.agentPresent {
 		add(releaseStepAgent, kindDeployment, AgentNamespace, AgentWorkload, "scaled to 0, so it stops making changes")
 	}
-	told := len(items)
+	if p.gatePresent {
+		add(releaseStepGate, kindValidatingWebhookConfiguration, "", EvictionGate, "the copy-first gate: deleted")
+	}
 	if p.webhookPresent {
 		add(releaseStepWebhook, kindMutatingWebhookConfiguration, "", WebhookConfiguration,
 			"deleted, so new pods start at their own sizes")
@@ -233,7 +245,6 @@ func (p *ReleasePlan) items() []ReleaseItem {
 		add(releaseStepNodeDaemon, kindNamespace, "", NodeDaemonNamespace, "the live-migration daemon: deleted")
 	}
 	items = append(items, p.handBackItems()...)
-	items = append(items, p.poolItems()...)
 	for _, name := range p.crds {
 		add(releaseStepCRD, kindCustomResourceDefinition, "", name, "deleted with its records")
 	}
@@ -251,7 +262,7 @@ func (p *ReleasePlan) items() []ReleaseItem {
 		zoorik = ReleaseItem{Step: releaseStepZoorik, Name: "Zoorik at " + p.ControlPlaneURL,
 			Detail: "told that this cluster leaves its console"}
 	}
-	return slices.Insert(items, told, zoorik)
+	return slices.Insert(items, 0, zoorik)
 }
 
 func (p *ReleasePlan) helmItem() ReleaseItem {
@@ -260,7 +271,7 @@ func (p *ReleasePlan) helmItem() ReleaseItem {
 }
 
 func (p *ReleasePlan) Empty() bool {
-	return len(p.Items) == 0
+	return len(p.PutBack) == 0 && len(p.Pools) == 0 && len(p.Items) == 0
 }
 
 func (p *ReleasePlan) HasNamespace() bool {
@@ -273,6 +284,22 @@ func (p *ReleasePlan) Untold() string {
 		return "the agent's key is not on this cluster"
 	case p.ControlPlaneURL == "":
 		return "the agent's settings do not name Zoorik's address"
+	}
+	return ""
+}
+
+// Undeletable says why Zoorik cannot be asked to delete its node pools: only the agent passes the lock, and it may
+// delete them only with the node-manager grant, which a connect answered No removes.
+func (p *ReleasePlan) Undeletable() string {
+	switch reason := p.Untold(); {
+	case reason != "":
+		return reason
+	case !p.agentPresent:
+		return "the agent is not on this cluster"
+	case !slices.ContainsFunc(p.grants, func(grant releaseGrant) bool {
+		return grant.kind == validatingPolicyKind && grant.name == nodeManagerPolicy
+	}):
+		return "the agent no longer has the right to"
 	}
 	return ""
 }
@@ -295,17 +322,38 @@ func (p *ReleasePlan) StopAgent(ctx context.Context, target *Target, report func
 	return nil
 }
 
+func (p *ReleasePlan) Leaving(ctx context.Context) api.DisconnectAnswer {
+	return p.tell(ctx, (*api.Client).Leaving)
+}
+
+func (p *ReleasePlan) DeletePools(ctx context.Context) api.DisconnectAnswer {
+	return p.tell(ctx, (*api.Client).DeleteNodePools)
+}
+
 func (p *ReleasePlan) TellZoorik(ctx context.Context) api.DisconnectAnswer {
+	return p.tell(ctx, (*api.Client).Disconnect)
+}
+
+func (p *ReleasePlan) tell(ctx context.Context,
+	call func(*api.Client, context.Context) api.DisconnectAnswer) api.DisconnectAnswer {
 	if reason := p.Untold(); reason != "" {
 		return api.DisconnectAnswer{Reason: reason}
 	}
-	return api.New(p.ControlPlaneURL, p.agentKey).Disconnect(ctx)
+	return call(api.New(p.ControlPlaneURL, p.agentKey), ctx)
 }
 
 func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report func(ReleaseItem)) error {
+	admission := target.Clientset.AdmissionregistrationV1()
+	if p.gatePresent {
+		err := admission.ValidatingWebhookConfigurations().Delete(ctx, EvictionGate, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		report(ReleaseItem{Step: releaseStepGate, Kind: kindValidatingWebhookConfiguration, Name: EvictionGate,
+			Detail: "deleted"})
+	}
 	if p.webhookPresent {
-		err := target.Clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx,
-			WebhookConfiguration, metav1.DeleteOptions{})
+		err := admission.MutatingWebhookConfigurations().Delete(ctx, WebhookConfiguration, metav1.DeleteOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}

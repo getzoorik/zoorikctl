@@ -26,23 +26,7 @@ type grantOptions struct {
 const (
 	grantCanceled = "Grant canceled."
 
-	grantVerb = "grant-node-deletion"
-
-	prepareVerb = "prepare"
-)
-
-type consent struct {
-	scope        func(out *ui.Printer, plan cloud.Plan)
-	confirm      func(ctx context.Context, s *session, plan cloud.Plan, changes int, yes bool, canceled string) error
-	keepsEarlier bool
-}
-
-var (
-	provisionerConsent = consent{confirm: confirmCloudChanges}
-
-	deletionConsent = consent{scope: printDeletionScope, confirm: confirmNodeDeletion}
-
-	connectDeletionConsent = consent{scope: printDeletionScope, confirm: confirmNodeDeletion, keepsEarlier: true}
+	grantVerb = "grant-node-manager"
 )
 
 func parseGrant(args []string, out, errOut io.Writer) (*grantOptions, error) {
@@ -71,7 +55,7 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	}
 
 	out := s.out
-	out.Banner("Zoorik Node Deletion")
+	out.Banner("Zoorik Node Manager")
 	target, err := kube.Load(options.Kubeconfig, options.KubeContext)
 	if err != nil {
 		return err
@@ -113,7 +97,7 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	if identity.Cloud == kube.CloudLocal {
-		out.Success("A local cluster: Zoorik removes no machine there, so there is nothing to grant")
+		out.Success("A local cluster: Zoorik runs no machine there, so there is nothing to grant")
 		return nil
 	}
 	occupant, err := kube.InspectOccupant(ctx, target)
@@ -125,8 +109,8 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	}
 	if !occupant.Present {
 		return refusal.New(refusal.CodeWrongCluster, "The Zoorik agent is not installed on "+target.ContextName+".",
-			"Connect it with the command from the Connect dialog; with node optimization on, connect grants node "+
-				"deletion itself. Nothing has been changed.")
+			"Connect it with the command from the Connect dialog; connect grants this itself. Nothing has been "+
+				"changed.")
 	}
 	out.Success("Zoorik agent found" + occupantSuffix(occupant))
 	resource := clusterResourceOf(options.ClusterResourceID)
@@ -135,7 +119,7 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 
 	out.Section("Plan")
 	plan := planNodeDeletion(ctx, out, target, identity, resource, kept, occupant.CloudIdentityClientID)
-	binding, err := settleNodeDeletion(ctx, s, plan, options.Yes, options.DryRun, deletionConsent)
+	binding, err := settleNodeDeletion(ctx, s, plan, options.Yes, options.DryRun)
 	if err != nil || binding == nil {
 		return err
 	}
@@ -151,10 +135,9 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	out.Blank()
-	out.Success("Zoorik may remove spare machines and adjust node pool sizes in " + plan.Cluster + ".")
-	out.Paragraph("", "The agent reports the grant on its next capability probe, within a few minutes. From then "+
-		"on fixed-size node pools are consolidated, and a pool's minimum is lowered when it alone keeps a node "+
-		"Zoorik emptied. Running this again changes nothing.")
+	out.Success("Zoorik may now read the pools and remove machines in " + plan.Cluster + ".")
+	out.Paragraph("", "The agent reports the grant on its next capability probe, within a few minutes. Running this "+
+		"again changes nothing.")
 	return nil
 }
 
@@ -174,8 +157,8 @@ func planNodeDeletion(ctx context.Context, out *ui.Printer, target *kube.Target,
 	return plan
 }
 
-func settleNodeDeletion(ctx context.Context, s *session, plan cloud.NodeDeletion, yes, dryRun bool,
-	ask consent) (*cloud.Binding, error) {
+func settleNodeDeletion(ctx context.Context, s *session, plan cloud.NodeDeletion, yes, dryRun bool) (*cloud.Binding,
+	error) {
 	out := s.out
 	if plan.Cluster != "" {
 		out.Field("Cloud cluster", plan.Cluster)
@@ -191,9 +174,6 @@ func settleNodeDeletion(ctx context.Context, s *session, plan cloud.NodeDeletion
 		return nil, err
 	}
 	pending := plan.Pending()
-	if len(pending) > 0 && ask.scope != nil {
-		ask.scope(out, plan.Plan)
-	}
 	printSetupPlan(out, plan.Plan)
 
 	provider := providerName(plan.Cloud)
@@ -215,18 +195,10 @@ func settleNodeDeletion(ctx context.Context, s *session, plan cloud.NodeDeletion
 	}
 
 	out.Blank()
-	if err := ask.confirm(ctx, s, plan.Plan, len(pending), yes, grantCanceled); err != nil {
-		if !ask.keepsEarlier || !notAgreed(err) || ctx.Err() != nil || !plan.KeepsEarlier() {
-			return nil, err
-		}
-		out.Success(upperFirst(plan.Provisioner) + ": already set up in " + provider + "; nothing was changed there.")
-		out.Detail("Zoorik keeps removing the machines it empties under " + plan.Earlier + ", and does not lower " +
-			"node pool minimums.")
-		binding, err := bindNodeDeletion(ctx, plan)
-		if binding != nil {
-			binding.Earlier = true
-		}
-		return binding, err
+	if err := askCloudChanges(ctx, s, plan.Plan, len(pending), yes, grantCanceled, true, fmt.Sprintf(
+		"Let Zoorik read the pools and remove machines in %s, with %s? [Y/n]", text.OrText(plan.Cluster,
+			"this cluster"), plan.Credential)); err != nil {
+		return nil, err
 	}
 	if err := applySteps(ctx, out, plan.Plan, pending); err != nil {
 		return nil, err
@@ -240,16 +212,6 @@ func notAgreed(err error) bool {
 	var stopped *declined
 	var refused *refusal.Refusal
 	return errors.As(err, &stopped) || (errors.As(err, &refused) && refused.Code == refusal.CodeNotConfirmed)
-}
-
-func printDeletionScope(out *ui.Printer, plan cloud.Plan) {
-	out.Info("Zoorik can remove spare machines and adjust node pool sizes in " +
-		text.OrText(plan.Cluster, "this cluster") + ":")
-	out.Item("delete a machine it has already cordoned and emptied")
-	out.Item("lower a node pool's minimum when that minimum alone keeps such a machine, never below 1 on an AKS " +
-		"system pool or 0 elsewhere; disconnect puts it back")
-	out.Detail("It never adds a machine, never raises a minimum or maximum, and changes nothing else about your " +
-		"pools.")
 }
 
 func bindNodeDeletion(ctx context.Context, plan cloud.NodeDeletion) (*cloud.Binding, error) {
@@ -345,7 +307,7 @@ func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kub
 		injected, err := kube.AgentCredentialsInjected(ctx, target, name, value, "")
 		if err != nil {
 			out.Warn("The agent's " + binding.Via + " credentials could not be checked: " + text.OneLine(err.Error()))
-			out.Detail("If the agent does not report node deletion within a few minutes, run " + later + ".")
+			out.Detail("If the agent does not report its cloud permission within a few minutes, run " + later + ".")
 			return nil
 		}
 		restart = !injected
@@ -368,7 +330,7 @@ func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kub
 		if err != nil {
 			spinner.Warn("The agent's " + binding.Via + " credentials could not be checked: " +
 				text.OneLine(err.Error()))
-			out.Detail("If the agent does not report node deletion within a few minutes, run " + later + ".")
+			out.Detail("If the agent does not report its cloud permission within a few minutes, run " + later + ".")
 			return nil
 		}
 		if injected {
@@ -411,109 +373,6 @@ func clusterCommand(verb string, target *kube.Target, kubeconfig, clusterResourc
 		command += " --cluster-resource-id=" + kube.ShellWord(clusterResourceID)
 	}
 	return command
-}
-
-type cloudUndo struct {
-	plan    cloud.Plan
-	pending []cloud.Step
-	unread  string
-	agreed  bool
-	unasked bool
-	left    []cloud.Step
-}
-
-func (u cloudUndo) clean() bool {
-	return u.unread == "" && len(u.pending) == 0
-}
-
-func (u cloudUndo) done() bool {
-	return u.unread == "" && len(u.left) == 0
-}
-
-func (u cloudUndo) code() refusal.Code {
-	switch {
-	case u.unread != "", u.agreed && len(u.left) > 0:
-		return refusal.CodeApply
-	case len(u.left) > 0:
-		return refusal.CodeNotConfirmed
-	}
-	return 0
-}
-
-func planCloudUndo(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,
-	identifyErr error, occupant kube.Occupant) cloudUndo {
-	held := identifyErr == nil && identity.Cloud == kube.CloudLocal
-	if held {
-		identity.Cloud = heldCloudOf(occupant)
-		if identity.Cloud == kube.CloudLocal {
-			return cloudUndo{}
-		}
-	}
-	out.Section("Cloud Changes")
-	if identifyErr != nil {
-		out.Warn("The cloud changes zoorikctl made to grant node deletion were not looked for: " +
-			text.OneLine(identifyErr.Error()))
-		return cloudUndo{unread: whatOf(identifyErr)}
-	}
-	if held {
-		out.Dim("No node names a cloud now; the agent's configuration names " + providerName(identity.Cloud) +
-			", so the cloud changes zoorikctl made there are looked for")
-	}
-	runner := &cloud.Runner{OnRun: func(command cloud.Command) { out.Log("  $ " + command.String()) }}
-	input := cloud.Input{Target: target, Kept: keptResourceOf(occupant, identity), Region: identity.Region,
-		Occupant: occupant.CloudIdentityClientID}
-	var plan cloud.Plan
-	var created, lowered string
-	spinner := out.Spin("Looking for the cloud changes zoorikctl made for this cluster...")
-	switch identity.Cloud {
-	case kube.CloudAzure:
-		plan = cloud.PlanNodeDeletionCleanupAKS(ctx, runner, input)
-		created = "the \"Zoorik Node Removal v2\" or \"Zoorik Node Removal v1\" role assignments on the cluster, " +
-			"the \"Zoorik Spot Capacity Reader v1\" assignment on its subscription and the managed identity " +
-			"zoorik-agent-<cluster> in its resource group"
-		lowered = "each agent pool's minimum tagged coral.zoorik.com_original-min"
-	case kube.CloudAWS:
-		plan = cloud.PlanNodeDeletionCleanupEKS(ctx, runner, input)
-		created = "the inline policy ZoorikNodeRemoval-<cluster>-<hash> on the agent's role and the IAM role " +
-			"zoorik-agent-<cluster>"
-		lowered = "each node group's and Auto Scaling group's minimum tagged coral.zoorik.com/original-min"
-	}
-	spinner.Stop()
-	if plan.Cluster != "" {
-		out.Field("Cloud cluster", plan.Cluster)
-	}
-	for _, line := range plan.Found {
-		out.Dim(line)
-	}
-	if len(plan.Blockers) > 0 {
-		out.Warn("Not looked for: " + plan.Blockers[0].What)
-		out.Detail(plan.Blockers[0].Remedy)
-		out.Detail("If zoorikctl granted node deletion here, it created " + created + "; remove it by hand, and put " +
-			"back " + lowered + " to the value of that tag.")
-		return cloudUndo{plan: plan, unread: plan.Blockers[0].What}
-	}
-	if err := checkSteps(ctx, out, &plan); err != nil {
-		out.Warn("The cloud changes zoorikctl made could not be checked: " + whatOf(err))
-		return cloudUndo{plan: plan, unread: whatOf(err)}
-	}
-	pending := plan.Pending()
-	if len(pending) == 0 {
-		printNotes(out, plan.Notes)
-		out.Success("No cloud change zoorikctl made for this cluster is left")
-		return cloudUndo{plan: plan}
-	}
-	printSetupPlan(out, plan)
-	return cloudUndo{plan: plan, pending: pending}
-}
-
-func stillPending(ctx context.Context, steps []cloud.Step) []cloud.Step {
-	var left []cloud.Step
-	for _, step := range steps {
-		if done, err := step.Check(ctx); err != nil || !done {
-			left = append(left, step)
-		}
-	}
-	return left
 }
 
 func whatOf(err error) string {

@@ -29,8 +29,6 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
-
-	standardSpotVCPUQuota = "L-34B43A08"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
@@ -144,20 +142,9 @@ func (s trustStatement) requires(operator, key, want string) bool {
 func nodeRemovalPolicy(cluster EKSCluster, roleName string) string {
 	groups := "arn:" + cluster.Partition + ":autoscaling:" + cluster.Region + ":" + cluster.Account +
 		":autoScalingGroup:*:autoScalingGroupName/*"
-	nodegroups := "arn:" + cluster.Partition + ":eks:" + cluster.Region + ":" + cluster.Account + ":nodegroup/" +
-		cluster.Name + "/*/*"
 	role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + roleName
-	spotQuota := "arn:" + cluster.Partition + ":servicequotas:" + cluster.Region + ":" + cluster.Account + ":ec2/" +
-		standardSpotVCPUQuota
 	ownedGroup := map[string]any{"autoscaling:ResourceTag/kubernetes.io/cluster/" + cluster.Name: "owned"}
 	namedGroup := map[string]any{"autoscaling:ResourceTag/eks:cluster-name": cluster.Name}
-	minimumOnly := map[string]any{"autoscaling:MinSize": "false", "autoscaling:MaxSize": "true",
-		"autoscaling:LaunchConfigurationName": "true", "autoscaling:LaunchTemplateVersionSpecified": "true",
-		"autoscaling:VPCZoneIdentifiers": "true", "autoscaling:InstanceTypes": "true", "autoscaling:ImageId": "true",
-		"autoscaling:TargetCapacityTypes": "true", "autoscaling:CapacityReservationIds": "true",
-		"autoscaling:CapacityReservationResourceGroupArns": "true"}
-	minimumTags := map[string]any{"aws:TagKeys": []string{originalMinimumTag, loweredMinimumTag}}
-	tagKeysGiven := map[string]any{"aws:TagKeys": "false"}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{
 		map[string]any{"Sid": "DescribeGroupsAndInstances", "Effect": "Allow",
 			"Action": []string{"autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups",
@@ -171,29 +158,6 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string) string {
 		map[string]any{"Sid": "TerminateInThisClustersNodeGroups", "Effect": "Allow",
 			"Action": "autoscaling:TerminateInstanceInAutoScalingGroup", "Resource": groups,
 			"Condition": map[string]any{"StringEquals": namedGroup}},
-		map[string]any{"Sid": "LowerMinimumInThisClustersGroups", "Effect": "Allow",
-			"Action": "autoscaling:UpdateAutoScalingGroup", "Resource": groups,
-			"Condition": map[string]any{"StringEquals": ownedGroup, "Null": minimumOnly}},
-		map[string]any{"Sid": "LowerMinimumInThisClustersNodeGroups", "Effect": "Allow",
-			"Action": "autoscaling:UpdateAutoScalingGroup", "Resource": groups,
-			"Condition": map[string]any{"StringEquals": namedGroup, "Null": minimumOnly}},
-		map[string]any{"Sid": "RecordMinimumOnThisClustersGroups", "Effect": "Allow",
-			"Action": "autoscaling:CreateOrUpdateTags", "Resource": groups,
-			"Condition": map[string]any{"StringEquals": ownedGroup, "ForAllValues:StringEquals": minimumTags,
-				"Null": tagKeysGiven}},
-		map[string]any{"Sid": "RecordMinimumOnThisClustersNodeGroupsByName", "Effect": "Allow",
-			"Action": "autoscaling:CreateOrUpdateTags", "Resource": groups,
-			"Condition": map[string]any{"StringEquals": namedGroup, "ForAllValues:StringEquals": minimumTags,
-				"Null": tagKeysGiven}},
-		map[string]any{"Sid": "LowerMinimumOfThisClustersManagedNodeGroups", "Effect": "Allow",
-			"Action": []string{"eks:DescribeNodegroup", "eks:UpdateNodegroupConfig"}, "Resource": nodegroups},
-		map[string]any{"Sid": "RecordMinimumOnThisClustersManagedNodeGroups", "Effect": "Allow",
-			"Action": "eks:TagResource", "Resource": nodegroups,
-			"Condition": map[string]any{"ForAllValues:StringEquals": minimumTags, "Null": tagKeysGiven}},
-		map[string]any{"Sid": "ReadSpotQuota", "Effect": "Allow",
-			"Action": "servicequotas:GetServiceQuota", "Resource": spotQuota},
-		map[string]any{"Sid": "ReadSpotPlacementScores", "Effect": "Allow",
-			"Action": "ec2:GetSpotPlacementScores", "Resource": "*"},
 	}})
 }
 
@@ -225,7 +189,7 @@ func agentRoleNames(cluster EKSCluster) []string {
 }
 
 func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
-	plan := Plan{Cloud: kube.CloudAWS, Provisioner: NodeDeletionTitle, Credential: "your AWS CLI credentials (aws)"}
+	plan := Plan{Cloud: kube.CloudAWS, Provisioner: PermissionTitle, Credential: "your AWS CLI credentials (aws)"}
 	cluster, described, ok := signInEKS(ctx, runner, &plan, input, eksNodeDeletion)
 	if !ok {
 		return NodeDeletion{Plan: plan}
@@ -331,15 +295,8 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}
 	boundName := roleNameOf(roleARN)
 
-	plan.note("Zoorik never launches a machine itself. The role below may describe Auto Scaling groups and this " +
-		"cluster's node groups, terminate an instance in a group tagged for this cluster (always lowering its " +
-		"desired capacity), and update such a group or one of this cluster's managed node groups. AWS has no " +
-		"narrower permission for setting a minimum, so the role may also set an Auto Scaling group's desired " +
-		"capacity and health check, termination, instance protection and lifetime settings, and a managed node " +
-		"group's maximum, desired size, labels and taints, which could add machines. It can never set an Auto " +
-		"Scaling group's maximum, launch template or configuration, image, subnets, instance types or capacity " +
-		"reservations. The agent only ever lowers a minimum, only for a node it cordoned and emptied itself, and " +
-		"disconnect puts every minimum it lowered back.")
+	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, and " +
+		"terminate an instance in a group tagged for this cluster. It cannot launch a machine or change a group's sizes.")
 
 	if via == ViaPodIdentity && !autoMode {
 		plan.Steps = append(plan.Steps, podIdentityAddonStep(runner, cluster,
@@ -348,27 +305,12 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	if !reused {
 		plan.Steps = append(plan.Steps, agentRoleStep(runner, cluster, boundName, ownExists))
 	}
-	policyStep := nodeRemovalPolicyStep(runner, cluster, boundName, policy)
-	var earlier string
-	if reused || ownExists {
-		held, err := rolePolicyPresent(ctx, runner, cluster, boundName, policy)
-		if err != nil {
-			plan.block("AWS would not read the inline policy "+policy+" of "+boundName+": "+err.Error(),
-				"Check that your credentials may read IAM role policies in account "+cluster.Account+", and run "+
-					"this again. Nothing has been changed.")
-			return NodeDeletion{Plan: plan}
-		}
-		if held {
-			policyStep.Upgrade = true
-			earlier = "an earlier version of the inline policy " + policy + " on " + boundName
-		}
-	}
-	plan.Steps = append(plan.Steps, policyStep)
+	plan.Steps = append(plan.Steps, nodeRemovalPolicyStep(runner, cluster, boundName, policy))
 	if via == ViaPodIdentity {
 		plan.Steps = append(plan.Steps, agentAssociationStep(runner, cluster, roleARN, boundName, association))
 	}
 
-	return NodeDeletion{Plan: plan, Earlier: earlier, Bind: func(ctx context.Context) (Binding, error) {
+	return NodeDeletion{Plan: plan, Bind: func(ctx context.Context) (Binding, error) {
 		role, exists, err := getRole(ctx, runner, cluster, boundName)
 		if err != nil {
 			return Binding{}, err
@@ -380,20 +322,14 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}}
 }
 
-func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input) Plan {
-	plan := Plan{Cloud: kube.CloudAWS, Provisioner: NodeDeletionTitle, Credential: "your AWS CLI credentials (aws)"}
-	cluster, _, ok := signInEKS(ctx, runner, &plan, input, eksRemoval)
-	if !ok {
-		return plan
-	}
-	planMinimumRestoreEKS(ctx, runner, &plan, cluster)
+func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, occupant string) {
 	policy := nodeRemovalPolicyOf(cluster)
 	own, _, err := agentOwnRole(ctx, runner, cluster)
 	if err != nil {
 		plan.block("AWS would not read the role "+strings.Join(agentRoleNames(cluster), " or ")+": "+err.Error(),
 			"Check that your credentials may read IAM roles in account "+cluster.Account+", and run this disconnect "+
 				"again. Nothing has been changed.")
-		return plan
+		return
 	}
 	association, err := agentAssociation(ctx, runner, cluster)
 	if err != nil {
@@ -401,7 +337,7 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 			kube.AgentServiceAccount+": "+err.Error(),
 			"Check that your credentials may list and describe the pod identity associations of "+cluster.ARN()+
 				", and run this disconnect again. Nothing has been changed.")
-		return plan
+		return
 	}
 
 	var holders []string
@@ -414,7 +350,7 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 			"cluster")
 	}
 	var others []string
-	if name, ok := roleOfAccount(input.Occupant, cluster.Account); ok {
+	if name, ok := roleOfAccount(occupant, cluster.Account); ok {
 		others = append(others, name)
 	}
 	if association != nil {
@@ -444,7 +380,6 @@ func PlanNodeDeletionCleanupEKS(ctx context.Context, runner *Runner, input Input
 	}
 	plan.note("The EKS Pod Identity Agent add-on and the cluster's IAM OIDC provider stay; other workloads may use " +
 		"them. A role zoorikctl did not create keeps everything else it holds.")
-	return plan
 }
 
 func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy string) Step {
@@ -456,7 +391,7 @@ func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy stri
 	}
 	return Step{
 		Title:    "Remove the inline policy " + policy + " from " + roleName,
-		Why:      "It let the role terminate instances in this cluster's Auto Scaling groups and lower their minimums.",
+		Why:      "It let the role terminate instances in this cluster's Auto Scaling groups.",
 		Commands: []string{deletePolicy.String()},
 		Check:    policyGone,
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -723,19 +658,6 @@ func agentRoleStep(runner *Runner, cluster EKSCluster, roleName string, exists b
 	}
 }
 
-func rolePolicyPresent(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
-	bool, error) {
-	var got struct {
-		PolicyDocument json.RawMessage `json:"PolicyDocument"`
-	}
-	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
-		"--policy-name", policyName)...), &got)
-	if NotFound(err) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName string) Step {
 	policy := nodeRemovalPolicy(cluster, roleName)
 	put := Cmd(awsCLI, awsArgs(cluster, "iam", "put-role-policy", "--role-name", roleName, "--policy-name",
@@ -755,23 +677,13 @@ func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyN
 		return sameDocument(got.PolicyDocument, policy), nil
 	}
 	return Step{
-		Title: "Allow " + roleName + " to remove drained nodes and lower node group minimums of " + cluster.Name +
-			" only",
+		Title: "Allow " + roleName + " to remove drained machines of " + cluster.Name + " only",
 		Why: "The inline policy " + policyName + " lets it describe Auto Scaling groups, EC2 instances and " +
 			"their EBS volumes, confirm its own grant with a policy simulation, and terminate an instance " +
 			"only in a group of this region tagged kubernetes.io/cluster/" + cluster.Name + "=owned or " +
-			"eks:cluster-name=" + cluster.Name + ". On such a group it may also update the minimum size; IAM has no " +
-			"narrower key, so that request may also carry the desired capacity and other group settings, but IAM " +
-			"refuses one that carries a maximum, a launch configuration or template, an image, subnets, instance " +
-			"types or capacity reservations. On this cluster's managed node groups it may describe them and update " +
-			"their configuration (minimum, maximum, desired size, labels and taints), which AWS cannot narrow " +
-			"further; the agent sends only a lower minSize. It may write " +
-			"only the tags " + originalMinimumTag + " and " + loweredMinimumTag + ", which record the minimum " +
-			"before Zoorik lowered it so disconnect can put it back. It cannot launch or delete a group, and " +
-			"the agent never raises a size. IAM cannot require ShouldDecrementDesiredCapacity; the agent always " +
-			"sends it as true. It may also read the account's spot vCPU quota in this region and ask EC2 how " +
-			"likely spot capacity is for given instance types; both are reads. The policy is named for this " +
-			"cluster, so it never replaces another cluster's.",
+			"eks:cluster-name=" + cluster.Name + ". It cannot launch a machine or change a group's sizes. IAM " +
+			"cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is " +
+			"named for this cluster, so it never replaces another cluster's.",
 		Commands: []string{put.String()},
 		Check:    current,
 		Apply: func(ctx context.Context, note func(string)) error {

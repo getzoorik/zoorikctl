@@ -21,6 +21,8 @@ const (
 
 	AgentServiceAccount = "zoorik-agent"
 
+	AgentUser = "system:serviceaccount:" + AgentNamespace + ":" + AgentServiceAccount
+
 	AzureWorkloadIdentityClientIDAnnotation = "azure.workload.identity/client-id"
 	EKSRoleARNAnnotation                    = "eks.amazonaws.com/role-arn"
 

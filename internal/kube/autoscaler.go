@@ -29,8 +29,8 @@ const (
 
 	ManagedByLabelKey = "app.kubernetes.io/managed-by"
 
-	autoscalerPolicyMessage = "Zoorik switched this cluster to Karpenter. The cluster autoscaler can't run beside " +
-		"it. Remove it from your Terraform or Helm, or run zoorikctl cluster disconnect first."
+	autoscalerPolicyMessage = "Zoorik runs this cluster's machines. The cluster autoscaler can't run beside it. " +
+		"Remove it from your Terraform or Helm, or run zoorikctl cluster disconnect first."
 
 	autoscalerPolicyWait = 30 * time.Second
 
@@ -299,7 +299,7 @@ func unreadableReplicas(recorded string) string {
 	return "left as it is: its recorded count \"" + recorded + "\" is not a whole number; Zoorik's note is removed"
 }
 
-func (p *ReleasePlan) handBackAutoscalerSwitch(ctx context.Context, target *Target, report func(ReleaseItem)) error {
+func (p *ReleasePlan) HandBackAutoscaler(ctx context.Context, target *Target, report func(ReleaseItem)) error {
 	if p.autoscalerPolicy {
 		for _, kind := range []string{validatingPolicyBindingKind, validatingPolicyKind} {
 			err := target.Dynamic.Resource(policyResources[kind]).Delete(ctx, AutoscalerPolicyName,

@@ -14,7 +14,7 @@ func switchableAutoscalers(ctx context.Context, target *kube.Target, status stri
 	string, error) {
 	if !kube.AdmissionPoliciesServed(target) {
 		return nil, "This cluster does not serve ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, " +
-			"Kubernetes 1.30 or later), which keeps the cluster autoscaler from coming back beside Karpenter.", nil
+			"Kubernetes 1.30 or later), which keeps the cluster autoscaler from coming back.", nil
 	}
 	deployments, err := kube.ClusterAutoscalerDeployments(ctx, target)
 	if err != nil {
@@ -25,7 +25,7 @@ func switchableAutoscalers(ctx context.Context, target *kube.Target, status stri
 		return nil, "No Deployment in the cluster runs the cluster autoscaler's image (" + kube.ClusterAutoscalerImage +
 			", from any registry), so zoorikctl cannot stop it. If it is no longer installed, delete the ConfigMap " +
 			status + " it left (`" + target.Kubectl("-n "+namespace+" delete configmap "+
-			kube.ClusterAutoscalerStatus) + "`) and run " + prepareCommand + " again.", nil
+			kube.ClusterAutoscalerStatus) + "`) and run " + connectCommand + " again.", nil
 	}
 	return deployments, "", nil
 }
@@ -36,7 +36,7 @@ func blockRefused(plan *Plan, err error) {
 		plan.block(refused.What, refused.Next)
 		return
 	}
-	plan.block(err.Error(), "Run "+prepareCommand+" again. Nothing has been changed.")
+	plan.block(err.Error(), "Run "+connectCommand+" again. Nothing has been changed.")
 }
 
 func autoscalerFound(deployments []kube.AutoscalerDeployment, groups []string) []string {
@@ -94,15 +94,15 @@ func autoscalerStopStep(target *kube.Target, deployment kube.AutoscalerDeploymen
 	}
 	return Step{
 		Title: "Stop the cluster autoscaler " + subject,
-		Why: "Karpenter now adds nodes for Pending pods; two autoscalers would both add nodes for the same pods. It " +
-			"goes from " + replicas + " replica(s) to 0, and the " + replicas + " is kept in its annotation " +
+		Why: "Karpenter or EKS Auto Mode now adds nodes for Pending pods; two autoscalers would both add nodes for " +
+			"the same pods. It goes from " + replicas + " replica(s) to 0, and the " + replicas + " is kept in its annotation " +
 			kube.AnnotationReplicasBeforeKarpenter + " so zoorikctl cluster disconnect can put it back. Its node " +
 			"groups keep the nodes they have.",
 		Commands: []string{target.Kubectl("-n " + deployment.Namespace + " patch deployment " + deployment.Name +
 			" --type=merge -p '" + patch + "'")},
 		NotInPlace: "The cluster autoscaler " + subject + " still runs pods a minute after it was scaled to 0. " +
 			"Check `" + target.Kubectl("-n "+deployment.Namespace+" get deployment "+deployment.Name) + "`, then " +
-			"run " + prepareCommand + " again.",
+			"run " + connectCommand + " again.",
 		Check: func(ctx context.Context) (bool, error) {
 			return kube.ClusterAutoscalerStopped(ctx, target, deployment.Namespace, deployment.Name)
 		},
@@ -121,7 +121,7 @@ func autoscalerStatusStep(target *kube.Target, namespace string) Step {
 			"cluster autoscaler writes it again.",
 		Commands: []string{target.Kubectl("-n " + namespace + " delete configmap " + kube.ClusterAutoscalerStatus)},
 		NotInPlace: status + " was written again after it was deleted, so a cluster autoscaler still runs and " +
-			"manages node groups. Stop it, then run " + prepareCommand + " again.",
+			"manages node groups. Stop it, then run " + connectCommand + " again.",
 		Check: func(ctx context.Context) (bool, error) {
 			return kube.AutoscalerStatusSettled(ctx, target, namespace)
 		},

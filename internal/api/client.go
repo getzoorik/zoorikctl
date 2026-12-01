@@ -23,6 +23,10 @@ const RegisterPath = "/install/v1/register"
 
 const AgentDisconnectPath = "/agent/v1/disconnect"
 
+const AgentLeavingPath = "/agent/v1/leaving"
+
+const AgentNodePoolsPath = "/agent/v1/node-pools"
+
 const RequestIDHeader = "Zoorik-Request-Id"
 
 const clusterNotRegistered = "cluster-not-registered"
@@ -123,7 +127,20 @@ func (c *Client) FetchConnectTokenStatus(ctx context.Context) (*ConnectTokenStat
 }
 
 func (c *Client) Disconnect(ctx context.Context) DisconnectAnswer {
-	status, body, _, err := c.post(ctx, AgentDisconnectPath, nil)
+	return c.tell(ctx, http.MethodPost, AgentDisconnectPath)
+}
+
+func (c *Client) Leaving(ctx context.Context) DisconnectAnswer {
+	return c.tell(ctx, http.MethodPost, AgentLeavingPath)
+}
+
+func (c *Client) DeleteNodePools(ctx context.Context) DisconnectAnswer {
+	return c.tell(ctx, http.MethodDelete, AgentNodePoolsPath)
+}
+
+// tell counts a cluster Zoorik no longer knows as told: Zoorik holds nothing more for it.
+func (c *Client) tell(ctx context.Context, method, path string) DisconnectAnswer {
+	status, body, _, err := c.do(ctx, method, path, nil)
 	if err != nil {
 		cause := err
 		var failed *url.Error

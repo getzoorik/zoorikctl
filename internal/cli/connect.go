@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -237,28 +236,35 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	} else if occupantErr == nil {
 		out.Success("No existing Zoorik agent found")
 	}
-	grant := grantAtConnect(ctx, s, target, identity, occupant, options)
+	manager, err := askNodeManager(ctx, s, target, identity, occupant, options)
+	if err != nil {
+		return err
+	}
+	if !manager.grantKept {
+		docs = kube.WithoutNodeManagerGrant(docs)
+		summary = setup.Summarize(docs)
+	}
 	switch {
-	case grant.Binding != nil && grant.Binding.Annotate:
-		bindCloudIdentity(docs, grant.Binding.Identity)
-		options.CloudIdentity = grant.Binding.Identity
-	case grant.Binding == nil && occupant.Present:
+	case manager.binding != nil && manager.binding.Annotate:
+		bindCloudIdentity(docs, manager.binding.Identity)
+		options.CloudIdentity = manager.binding.Identity
+	case manager.binding == nil && occupant.Present:
 		if kept := keptCloudIdentity(options, occupant); kept != "" {
 			bindCloudIdentity(docs, kept)
 			options.CloudIdentity = kept
 			out.Detail("Cloud identity kept from the existing install: " + kept + ".")
 		}
 	}
-	if grant.Cluster != "" && !options.ClusterResourceGiven &&
-		!strings.EqualFold(options.ClusterResourceID, grant.Cluster) {
-		setAgentConfig(docs, kube.AgentClusterResourceIDKey, grant.Cluster)
+	if cluster := manager.cluster(); cluster != "" && !options.ClusterResourceGiven &&
+		!strings.EqualFold(options.ClusterResourceID, cluster) {
+		setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
 		matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
 		if options.ClusterResourceID != "" {
-			out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + grant.Cluster + matched)
+			out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
 		} else {
-			out.Detail("Cluster resource set to " + grant.Cluster + matched)
+			out.Detail("Cluster resource set to " + cluster + matched)
 		}
-		options.ClusterResourceID = grant.Cluster
+		options.ClusterResourceID = cluster
 	}
 	if options.DryRun {
 		warnings.flush()
@@ -279,7 +285,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		out.Raw(strings.TrimRight(rendered, "\n"))
 		return nil
 	}
-	if grant.Binding != nil && !grant.Binding.Annotate && occupant.CloudIdentityClientID != "" {
+	if manager.binding != nil && !manager.binding.Annotate && occupant.CloudIdentityClientID != "" {
 		if err := kube.RemoveCloudIdentityAnnotations(ctx, target); err != nil {
 			return refusal.Wrap(refusal.CodeApply, err,
 				"The existing install's cloud identity could not be removed from its service account.",
@@ -320,6 +326,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	created := createdCount(results)
 	spinner.Success(fmt.Sprintf("Installed the Zoorik agent: %d object(s), %d created, %d updated",
 		len(results), created, len(results)-created))
+	if err := manager.record(ctx, target); err != nil {
+		return err
+	}
 	pruned := pruneStaleGrants(ctx, out, target, docs)
 	pruneStaleObjects(ctx, out, target, docs)
 	if !liveMigration {
@@ -332,6 +341,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		}
 	}
 	warnings.flush()
+	manager.provision(ctx, out)
 
 	out.Section("Wait For Cluster")
 	spinner = out.Spin("Waiting for the agent to start...")
@@ -342,8 +352,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
-	if grant.Binding != nil {
-		if err := ensureCredentialsInjected(ctx, out, target, *grant.Binding, false, agentWait,
+	if manager.binding != nil {
+		if err := ensureCredentialsInjected(ctx, out, target, *manager.binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
 		}
@@ -371,190 +381,20 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	spinner.Success("Cluster registered: " + status.ClusterID)
 	out.Success("Cluster is ready in the Zoorik console")
+	manager.finish(ctx, out, target, install.ExpiresAt)
 	warnings.flush()
 
-	printComplete(out, options, target, summary, status, grant.Unfinished)
-	printGrantLater(out, grant)
+	printComplete(out, options, target, summary, status, manager.unfinished)
 	return nil
 }
 
-type connectGrant struct {
-	Binding    *cloud.Binding
-	Cluster    string
-	Later      []string
-	Unfinished bool
-}
-
-func grantAtConnect(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
-	occupant kube.Occupant, options *connectOptions) connectGrant {
-	if identity.Cloud == kube.CloudLocal {
-		return connectGrant{}
-	}
-	out := s.out
-	out.Section("Cloud Setup")
-	out.Paragraph("", "Zoorik only removes nodes: the cluster's own provisioner or cluster autoscaler adds them "+
-		"for Pending pods. A cluster with no provisioner gets its cloud's own one now, and a cluster with only the "+
-		"cluster autoscaler gets it in the autoscaler's place where that can work; a provisioner with no NodePool "+
-		"of the cluster's own gets its default NodePools. Node optimization removes a node only after it "+
-		"has cordoned and emptied it, and on many node pools that last step, or the pool's minimum, needs a cloud "+
-		"permission the agent cannot grant itself. Each is set up now with your own cloud sign-in and asked for on "+
-		"its own; Zoorik never creates a machine or raises a pool's size.")
-	var resource, kept *kube.ClusterResource
-	if options.ClusterResourceGiven {
-		resource = clusterResourceOf(options.ClusterResourceID)
-	} else {
-		kept = clusterResourceOf(options.ClusterResourceID)
-	}
-	prepareLater := clusterCommand(prepareVerb, target, options.Kubeconfig, options.ClusterResourceID)
-	grantLater := clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)
-	provisionerLeft := "Until the cluster has a provisioner or a cluster autoscaler, nothing adds a node for a " +
-		"Pending pod."
-	switchLeft := "Rebalancing is not available until the switch is finished; the cluster autoscaler adds nodes " +
-		"for Pending pods on each node pool it still manages."
-	additionsLeft := "The cluster's provisioner adds nodes for Pending pods as before; what Zoorik adds to it for " +
-		"live migration and rebalancing is not there yet."
-	poollessLeft := "The cluster's provisioner has no NodePool of the cluster's own, so nothing adds a node for a " +
-		"Pending pod yet; what Zoorik adds to it for live migration and rebalancing is not there yet either."
-	deletionLeft := "Node pools a provisioner or the cluster autoscaler manages are consolidated as before; a " +
-		"fixed-size node pool is not, and the planner refuses it with NO_REMOVER rather than leave a node cordoned."
-
-	var grant connectGrant
-	found, err := kube.DetectAutoprovisioner(ctx, target)
-	var provisioner cloud.Plan
-	if err == nil {
-		provisioner = planProvisioner(ctx, out, target, identity, found, resource, kept)
-		grant.pin(provisioner)
-		if provisioner.Switch {
-			provisionerLeft = switchLeft
+func (m *nodeManager) cluster() string {
+	for _, plan := range []cloud.Plan{m.plan, m.grant.Plan} {
+		if plan.Matched {
+			return plan.Cluster
 		}
 	}
-	switch {
-	case err != nil:
-		grant.notDone(out, "The node provisioner was not set up", err, provisionerLeft, prepareLater)
-	case provisioner.Present && len(provisioner.Steps) == 0 && len(provisioner.Blockers) == 0:
-		out.Success(provisioner.Provisioner + " is already on this cluster; connect leaves it as it is")
-		warnRebalancingUnavailable(out, provisioner)
-		printNotes(out, provisioner.Notes)
-	case provisioner.Present:
-		left := additionsLeft
-		if provisioner.Poolless {
-			out.Warn(provisioner.Provisioner + " is on, but the cluster has no NodePool of its own")
-			left = poollessLeft
-		} else {
-			out.Success(provisioner.Provisioner + " is already on this cluster")
-		}
-		grant.settle(ctx, s, cloud.NodeDeletion{Plan: provisioner}, options, provisionerConsent, left, prepareLater)
-	case len(provisioner.Blockers) > 0:
-		printFound(out, provisioner)
-		grant.notDone(out, provisioner.Provisioner+" was not set up", planBlocked(provisioner), provisionerLeft,
-			prepareLater)
-	default:
-		grant.settle(ctx, s, cloud.NodeDeletion{Plan: provisioner}, options, provisionerConsent, provisionerLeft,
-			prepareLater)
-	}
-	if options.CloudIdentity == "" && ctx.Err() == nil {
-		deletion := planNodeDeletion(ctx, out, target, identity, resource, kept, occupant.CloudIdentityClientID)
-		grant.pin(deletion.Plan)
-		if len(deletion.Blockers) > 0 {
-			printFound(out, deletion.Plan)
-			grant.notDone(out, "Node deletion was not granted", planBlocked(deletion.Plan), deletionLeft, grantLater)
-		} else {
-			grant.settle(ctx, s, deletion, options, connectDeletionConsent, deletionLeft, grantLater)
-		}
-	}
-	if provisioner.Provisioner == cloud.ProvisionerKarpenter {
-		reportStaticCapacity(ctx, out, target, prepareLater)
-	}
-	grant.Unfinished = slices.Contains(grant.Later, prepareLater)
-	return grant
-}
-
-func (g *connectGrant) settle(ctx context.Context, s *session, plan cloud.NodeDeletion, options *connectOptions,
-	ask consent, left, later string) {
-	binding, err := settleNodeDeletion(ctx, s, plan, options.Yes, options.DryRun, ask)
-	if err != nil {
-		g.notDone(s.out, upperFirst(plan.Provisioner)+" not set up", err, left, later)
-		return
-	}
-	switch {
-	case binding != nil && binding.Earlier:
-		s.out.Success("Node deletion granted through " + binding.Via + ": " + binding.Identity)
-		s.out.Detail("To let Zoorik lower node pool minimums too, run:")
-		s.out.Dim("$ " + later)
-	case binding != nil:
-		s.out.Success("Zoorik may now remove spare machines and adjust node pool sizes in " +
-			text.OrText(plan.Cluster, "this cluster") + " (through " + binding.Via + ": " + binding.Identity + ")")
-	}
-	if binding != nil {
-		g.Binding = binding
-	}
-}
-
-func (g *connectGrant) pin(plan cloud.Plan) {
-	if plan.Matched && g.Cluster == "" {
-		g.Cluster = plan.Cluster
-	}
-}
-
-func reportStaticCapacity(ctx context.Context, out *ui.Printer, target *kube.Target, prepareLater string) {
-	state, err := kube.ReadKarpenterStaticCapacity(ctx, target)
-	if err == nil && state.Ready() {
-		out.Success("Karpenter runs with static capacity on and its NodePools serve spec.replicas, so Coral's " +
-			"rebalancing can create its new nodes")
-		return
-	}
-	var found kube.Autoprovisioner
-	if err == nil {
-		found, err = kube.DetectAutoprovisioner(ctx, target)
-	}
-	if err != nil {
-		out.Warn("Whether Karpenter runs with static capacity could not be read: " + whatOf(err))
-		out.Detail("Coral's rebalancing creates its new nodes only with static capacity on. Check that the " +
-			"context's credential may run `" + target.Kubectl("get deployments -A") + "` and `" +
-			target.Kubectl("get --raw "+kube.KarpenterOpenAPIPath) + "`, then run:")
-		out.Dim("$ " + prepareLater)
-		return
-	}
-	remedy, missing := cloud.StaticCapacityRemedy(target, found, state)
-	if !missing {
-		return
-	}
-	out.Warn(cloud.StaticCapacityNotInPlace)
-	out.Detail(remedy + " Node optimization and workload optimization work as before.")
-}
-
-func printFound(out *ui.Printer, plan cloud.Plan) {
-	for _, line := range plan.Found {
-		out.Dim(line)
-	}
-	printNotes(out, plan.Notes)
-}
-
-func (g *connectGrant) notDone(out *ui.Printer, what string, err error, left string, later ...string) {
-	reason := whatOf(err)
-	var stopped *declined
-	if errors.As(err, &stopped) {
-		reason = "you did not agree to the cloud changes"
-	}
-	out.Warn(what + ": " + reason)
-	if cause := causeOf(err); !strings.Contains(reason, cause) {
-		out.Dim(cause)
-	}
-	out.Detail("The install goes ahead. " + left + " To finish this later, run:")
-	for _, command := range later {
-		out.Dim("$ " + command)
-	}
-	g.Later = append(g.Later, later...)
-}
-
-func printGrantLater(out *ui.Printer, grant connectGrant) {
-	if len(grant.Later) == 0 {
-		return
-	}
-	out.Warn("The cloud setup is not finished yet")
-	for _, command := range grant.Later {
-		out.Dim("$ " + command)
-	}
+	return ""
 }
 
 func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
@@ -786,8 +626,7 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 		"the target as a local image in containerd's image store, which is on disk. Every copy is removed " +
 		"when the move ends, whether it succeeds or fails, and the daemon removes any it finds orphaned " +
 		"when it starts. Clients of a moved pod see a pause of seconds and reconnect. It moves a pod only " +
-		"when node optimization, a rebalancing run or the Evictor moves it off its node and a warm handover " +
-		"did not. Disconnect removes the daemon, its " +
+		"when Zoorik moves it off its node and a warm handover did not. Disconnect removes the daemon, its " +
 		"namespace and its node annotations; the criu binary, /etc/criu/runc.conf and the " +
 		"/var/lib/zoorik/checkpoints directory stay on the nodes, with any checkpoint a move the disconnect " +
 		"cut off left there.")
