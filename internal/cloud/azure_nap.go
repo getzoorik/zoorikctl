@@ -293,9 +293,9 @@ var aksBuiltInPools = []string{"default", kube.SystemSurgeNodePool}
 
 const aksSummary = "Zoorik sets up its own node pool, zoorik, and decides its machine types, spot and when idle " +
 	"machines go. Node auto provisioning starts, replaces and removes its machines. Zoorik switches off node auto " +
-	"provisioning's built-in pools and empties every other pool onto zoorik, one machine at a time, each app's new " +
-	"copy first. The system pool keeps one machine. No pool is deleted, and zoorikctl disconnect puts every pool " +
-	"back."
+	"provisioning's built-in pools, unless an app needs one, and empties every other pool onto zoorik, one machine at " +
+	"a time, each app's new copy first. The system pool keeps one machine. No pool is deleted, and zoorikctl " +
+	"disconnect puts every pool back."
 
 func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
 	plan := Plan{Cloud: kube.CloudAzure, Provisioner: ProvisionerNAP, Credential: azureCredential, Summary: aksSummary}
@@ -408,7 +408,8 @@ func napBuiltInPoolsOffStep(runner *Runner, cluster AzureCluster, showCommand Co
 		Title: "Switch off node auto provisioning's built-in pools " + strings.Join(aksBuiltInPools, " and "),
 		Why: "AKS deletes the two NodePools and their node classes, and node auto provisioning drains their " +
 			"machines onto zoorik and zoorik-system; the gate holds each eviction until the app's new copy is " +
-			"Ready. zoorikctl disconnect switches them back on.",
+			"Ready. zoorikctl checks the apps once more just before: while one is pinned to either pool, or can't " +
+			"move off its machines without stopping, both stay on. zoorikctl disconnect switches them back on.",
 		Commands: []string{update.String()},
 		Check:    off,
 		Apply: func(ctx context.Context, note func(string)) error {

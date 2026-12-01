@@ -227,16 +227,18 @@ func (m *nodeManager) finish(ctx context.Context, out *ui.Printer, target *kube.
 	if len(pools) > 1 {
 		what, is = "NodePools "+strings.Join(pools, " and "), "are"
 	}
-	spinner := out.Spin("Waiting for " + what + " to be Ready and the copy-first gate to hold...")
+	spinner := out.Spin("Waiting for " + what + " to be Ready, the copy-first gate to hold and the agent to check the " +
+		"apps...")
 	ready, err := kube.AwaitSwitchOff(ctx, target, pools, deadline)
 	switch {
 	case err != nil:
-		spinner.Warn("Whether " + what + " " + is + " Ready and the copy-first gate holds could not be read: " +
-			text.OneLine(err.Error()))
+		spinner.Warn("Whether " + what + " " + is + " Ready, the copy-first gate holds and the agent has checked the " +
+			"apps could not be read: " + text.OneLine(err.Error()))
 	case !ready:
-		spinner.Warn(what + " " + is + " not Ready, or the copy-first gate does not hold yet")
+		spinner.Warn(what + " " + is + " not Ready, the copy-first gate does not hold yet, or the agent has not checked " +
+			"the apps")
 	default:
-		spinner.Success(what + " " + is + " Ready, and the copy-first gate holds")
+		spinner.Success(what + " " + is + " Ready, the copy-first gate holds, and the agent has checked the apps")
 	}
 	if err != nil || !ready {
 		out.Detail("The built-in pools " + strings.Join(m.plan.BuiltIn, " and ") + " stay on. Running zoorikctl " +
@@ -246,7 +248,7 @@ func (m *nodeManager) finish(ctx context.Context, out *ui.Printer, target *kube.
 	}
 	pinned, err := m.pinnedPods(ctx, target)
 	if err != nil {
-		out.Warn("Which apps are pinned to the built-in pools could not be read: " + text.OneLine(err.Error()))
+		out.Warn("Which apps need the built-in pools could not be read: " + text.OneLine(err.Error()))
 		out.Detail("The built-in pools stay on. " + connectAgain)
 		m.unfinished = true
 		return
@@ -298,10 +300,10 @@ func pinnedPools(pinned map[string][]string) []string {
 
 func (m *nodeManager) printPinned(out *ui.Printer, pinned map[string][]string) {
 	for _, pool := range pinnedPools(pinned) {
-		out.Detail("The built-in pool " + pool + " stays on for the apps pinned to it: " +
+		out.Detail("The built-in pool " + pool + " stays on while apps are pinned to it or can't move without stopping: " +
 			strings.Join(pinned[pool], ", ") + ".")
 	}
 	if len(pinned) > 0 && m.plan.Cloud == kube.CloudAzure {
-		out.Detail("AKS switches " + strings.Join(m.plan.BuiltIn, " and ") + " off only together, so both stay on.")
+		out.Detail("AKS switches " + strings.Join(m.plan.BuiltIn, " and ") + " off only together, so one keeps both on.")
 	}
 }

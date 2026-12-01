@@ -107,9 +107,11 @@ func TestSwitchOffWaitsForThePoolsAndTheGate(t *testing.T) {
 		gate  map[string]string
 		want  bool
 	}{
-		{"ready, held", "True", map[string]string{"hold": "true"}, true},
+		{"ready, held, marked", "True", map[string]string{"hold": "true", "marked": "true"}, true},
+		{"ready, held, not marked yet", "True", map[string]string{"hold": "true"}, false},
+		{"ready, marked, not held", "True", map[string]string{"marked": "true"}, false},
 		{"ready, not held yet", "True", nil, false},
-		{"not ready, held", "False", map[string]string{"hold": "true"}, false},
+		{"not ready, held, marked", "False", map[string]string{"hold": "true", "marked": "true"}, false},
 	} {
 		pool := &unstructured.Unstructured{Object: map[string]any{"apiVersion": KarpenterGroup + "/v1",
 			"kind": KindNodePool, "metadata": map[string]any{"name": CoralNodePool}, "status": map[string]any{
@@ -121,6 +123,25 @@ func TestSwitchOffWaitsForThePoolsAndTheGate(t *testing.T) {
 		if err != nil || got != test.want {
 			t.Errorf("%s: %v, %v, want %v", test.name, got, err, test.want)
 		}
+	}
+}
+
+func TestForgetMarked(t *testing.T) {
+	const entry = `{"pod":"only-1"}`
+	for _, before := range []map[string]string{{"hold": "true", "marked": "true", "apps.only-1": entry},
+		{"hold": "true", "apps.only-1": entry}} {
+		target := &Target{Clientset: fake.NewSimpleClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: EvictionGate, Namespace: AgentNamespace}, Data: before})}
+		if err := forgetMarked(context.Background(), target); err != nil {
+			t.Fatal(err)
+		}
+		after, err := gateRecord(context.Background(), target)
+		if want := map[string]string{"hold": "true", "apps.only-1": entry}; err != nil || !reflect.DeepEqual(after, want) {
+			t.Errorf("%v became %v, %v", before, after, err)
+		}
+	}
+	if err := forgetMarked(context.Background(), &Target{Clientset: fake.NewSimpleClientset()}); err != nil {
+		t.Errorf("without a record: %v", err)
 	}
 }
 
@@ -246,7 +267,25 @@ func poolTerm(operator corev1.NodeSelectorOperator, values ...string) corev1.Nod
 }
 
 func TestPinnedPods(t *testing.T) {
+	by := func(holder, machine string, item *corev1.Pod) *corev1.Pod {
+		item.Annotations, item.Spec.NodeName = map[string]string{AnnotationDoNotDisruptBy: holder}, machine
+		return item
+	}
+	machine := func(name, pool string) *corev1.Node {
+		return node(name, "azure:///"+name, true, map[string]string{karpenterNodePoolLabel: pool})
+	}
+	const only = "only-ready-copy"
 	target := &Target{Clientset: fake.NewSimpleClientset(
+		machine("default-1", "default"), machine("surge-1", "system-surge"), machine("zoorik-1", "zoorik"),
+		node("nodepool1-1", "azure:///nodepool1-1", true, nil),
+		by(only, "default-1", pod("marked", corev1.PodRunning, nil)),
+		by(only, "surge-1", pod("marked-surge", corev1.PodRunning, nil)),
+		by(only, "default-1", pod("marked-selector", corev1.PodRunning, map[string]string{karpenterNodePoolLabel: "default"})),
+		by(only, "default-1", pod("marked-finished", corev1.PodSucceeded, nil)),
+		by(only, "zoorik-1", pod("marked-zoorik", corev1.PodRunning, nil)),
+		by(only, "nodepool1-1", pod("marked-elsewhere", corev1.PodRunning, nil)),
+		by(only, "", pod("marked-waiting", corev1.PodPending, nil)),
+		by("someone", "default-1", pod("other-mark", corev1.PodRunning, nil)),
 		pod("free", corev1.PodRunning, nil),
 		pod("system-label", corev1.PodRunning, map[string]string{"kubernetes.azure.com/mode": "system"}),
 		pod("selector", corev1.PodRunning, map[string]string{karpenterNodePoolLabel: "default"}),
@@ -261,8 +300,8 @@ func TestPinnedPods(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string][]string{
-		"default":      {"apps/in-both", "apps/not-coral", "apps/selector"},
-		"system-surge": {"apps/in-both", "apps/not-coral"},
+		"default":      {"apps/in-both", "apps/marked", "apps/marked-selector", "apps/not-coral", "apps/selector"},
+		"system-surge": {"apps/in-both", "apps/marked-surge", "apps/not-coral"},
 	}
 	for pool := range pinned {
 		slices.Sort(pinned[pool])

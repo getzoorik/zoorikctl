@@ -30,6 +30,19 @@ func patchGateRecord(ctx context.Context, target *Target, patch jsonPatch) error
 	return err
 }
 
+// forgetMarked makes the agent say again that it has marked the pods. An agent that was down until this connect has
+// marked none of the pods started since, and the key it wrote before that is still there.
+func forgetMarked(ctx context.Context, target *Target) error {
+	record, err := gateRecord(ctx, target)
+	written, marked := record[gateMarkedKey]
+	if err != nil || !marked {
+		return err
+	}
+	var patch jsonPatch
+	patch.drop(pointer("data", gateMarkedKey), written)
+	return patchGateRecord(ctx, target, patch)
+}
+
 // DeleteGateRecord ends the gate's hold with the gate: the next agent installed here holds pods only once it runs the
 // machines.
 func DeleteGateRecord(ctx context.Context, target *Target) error {

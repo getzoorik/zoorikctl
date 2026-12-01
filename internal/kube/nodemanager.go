@@ -51,6 +51,10 @@ const (
 
 	gateHoldKey = "hold"
 
+	gateMarkedKey = "marked"
+
+	onlyReadyCopy = "only-ready-copy"
+
 	EKSNodeGroupLabel = "eks.amazonaws.com/nodegroup"
 
 	AKSPoolLabel = "kubernetes.azure.com/agentpool"
@@ -222,22 +226,30 @@ func ConnectRecordAnswer(ctx context.Context, target *Target) (string, error) {
 }
 
 // PinnedPods lists, for each built-in pool, the pods that can run on it and on none of Coral's pools, judged only
-// by the karpenter.sh/nodepool label in their node selector and required node affinity.
+// by the karpenter.sh/nodepool label in their node selector and required node affinity, and the pods on its machines
+// that the agent marked: the only Ready copy of an app it cannot copy.
 func PinnedPods(ctx context.Context, target *Target, builtIn, coral []string) (map[string][]string, error) {
 	pods, err := target.Clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
+	}
+	nodes, err := target.Clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: karpenterNodePoolLabel})
+	if err != nil {
+		return nil, err
+	}
+	poolOfNode := map[string]string{}
+	for _, node := range nodes.Items {
+		poolOfNode[node.Name] = node.Labels[karpenterNodePoolLabel]
 	}
 	pinned := map[string][]string{}
 	for _, pod := range pods.Items {
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if slices.ContainsFunc(coral, func(pool string) bool { return runsOnPool(pod, pool) }) {
-			continue
-		}
+		onCoral := slices.ContainsFunc(coral, func(pool string) bool { return runsOnPool(pod, pool) })
+		marked := pod.Annotations[AnnotationDoNotDisruptBy] == onlyReadyCopy
 		for _, pool := range builtIn {
-			if runsOnPool(pod, pool) {
+			if (marked && poolOfNode[pod.Spec.NodeName] == pool) || (!onCoral && runsOnPool(pod, pool)) {
 				pinned[pool] = append(pinned[pool], pod.Namespace+"/"+pod.Name)
 			}
 		}
@@ -288,9 +300,14 @@ func poolTermAllows(term corev1.NodeSelectorTerm, pool string) bool {
 	return true
 }
 
-// AwaitSwitchOff waits until Coral's pools are Ready and the gate holds. The switch-off drains the built-in pools'
-// machines at once, and a gate that does not hold lets every eviction through before the new copy is Ready.
+// AwaitSwitchOff waits until Coral's pools are Ready, the gate holds and the agent has marked the only Ready copies it
+// cannot copy. The switch-off drains the built-in pools' machines at once: a gate that does not hold lets every
+// eviction through before the new copy is Ready, and the machine of a copy that is not marked yet stays draining, or on
+// EKS Auto Mode takes the copy with it after 24 hours.
 func AwaitSwitchOff(ctx context.Context, target *Target, names []string, deadline time.Time) (bool, error) {
+	if err := forgetMarked(ctx, target); err != nil {
+		return false, err
+	}
 	for {
 		ready, err := false, target.Rediscover()
 		if err == nil {
@@ -315,7 +332,8 @@ func switchOffReady(ctx context.Context, target *Target, names []string) (bool, 
 	}
 	record, err := gateRecord(ctx, target)
 	_, holds := record[gateHoldKey]
-	return holds, err
+	_, marked := record[gateMarkedKey]
+	return holds && marked, err
 }
 
 func NodePoolReady(ctx context.Context, target *Target, name string) (bool, error) {

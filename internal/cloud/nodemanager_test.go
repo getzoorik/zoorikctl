@@ -303,9 +303,26 @@ func TestEKSSummary(t *testing.T) {
 		t.Fatalf("held summary: %s", held)
 	}
 	auto := eksSummary(ProvisionerAutoMode, false)
-	if !strings.Contains(auto, "EKS Auto Mode's built-in pools") || strings.Contains(auto, "Karpenter needs") ||
-		strings.Contains(auto, "system pool") {
+	if !strings.Contains(auto, "EKS Auto Mode's built-in pools, except one that an app needs, and") ||
+		strings.Contains(auto, "Karpenter needs") || strings.Contains(auto, "system pool") {
 		t.Fatalf("auto mode summary: %s", auto)
+	}
+}
+
+func TestSwitchOffSaysThePoolsAreDecidedJustBefore(t *testing.T) {
+	stay := ", or can't move off its machines without stopping"
+	for what, test := range map[string]struct{ why, want string }{
+		"AKS": {napBuiltInPoolsOffStep(&Runner{}, testAKS, Cmd(azureCLI)).Why, "zoorikctl checks the apps once more just " +
+			"before: while one is pinned to either pool" + stay + ", both stay on."},
+		"EKS Auto Mode": {autoModeBuiltInPoolsOffStep(&Runner{}, testEKS, "role", nil).Why, "zoorikctl checks the apps " +
+			"once more just before: a pool stays on while one is pinned to it" + stay + "."},
+		"the AKS summary": {aksSummary, "built-in pools, unless an app needs one, and"},
+		"a pool kept on": {autoModeBuiltInPoolsOffStep(&Runner{}, testEKS, "role", []string{"system"}).Title,
+			"Switch off EKS Auto Mode's built-in pools, keeping system for its apps"},
+	} {
+		if !strings.Contains(test.why, test.want) {
+			t.Errorf("%s: %q does not say %q", what, test.why, test.want)
+		}
 	}
 }
 

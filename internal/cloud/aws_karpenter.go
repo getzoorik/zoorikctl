@@ -293,8 +293,8 @@ func installsKarpenter(ctx context.Context, runner *Runner, cluster EKSCluster, 
 }
 
 func eksSummary(provisioner string, held bool) string {
-	builtIn := " Zoorik switches off EKS Auto Mode's built-in pools and empties every other pool and node group " +
-		"onto zoorik"
+	builtIn := " Zoorik switches off EKS Auto Mode's built-in pools, except one that an app needs, and empties every " +
+		"other pool and node group onto zoorik"
 	if provisioner == ProvisionerKarpenter {
 		builtIn = " Zoorik empties every other pool and node group onto zoorik"
 	}
@@ -560,7 +560,7 @@ func autoModeBuiltInPoolsOffStep(runner *Runner, cluster EKSCluster, role string
 	title := "Switch off EKS Auto Mode's built-in pools"
 	if len(kept) > 0 {
 		update = autoModeBuiltInPoolsCommand(cluster, role, kept)
-		title += ", keeping " + strings.Join(kept, " and ") + " for its pinned apps"
+		title += ", keeping " + strings.Join(kept, " and ") + " for its apps"
 	}
 	switched := autoModeRuns(runner, cluster, kept)
 	entry := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-access-entry", "--cluster-name", cluster.Name,
@@ -580,11 +580,12 @@ func autoModeBuiltInPoolsOffStep(runner *Runner, cluster EKSCluster, role string
 	return Step{
 		Title: title,
 		Why: "EKS deletes the built-in NodePools and their node class default, and drains their machines onto " +
-			"zoorik; the gate holds each eviction until the app's new copy is Ready. EKS takes compute, load " +
-			"balancing and block storage together, so the last two are stated on, as they are. zoorik's node " +
-			"class uses the node role " + role + ", so zoorikctl checks its EC2 access entry before and after, and " +
-			"creates it again with " + autoNodePolicy + " if the switch-off removed it. zoorikctl disconnect " +
-			"switches the pools back on.",
+			"zoorik; the gate holds each eviction until the app's new copy is Ready. zoorikctl checks the apps once " +
+			"more just before: a pool stays on while one is pinned to it, or can't move off its machines without " +
+			"stopping. EKS takes compute, load balancing and block storage together, so the last two are stated on, " +
+			"as they are. zoorik's node class uses the node role " + role + ", so zoorikctl checks its EC2 access " +
+			"entry before and after, and creates it again with " + autoNodePolicy + " if the switch-off removed it. " +
+			"zoorikctl disconnect switches the pools back on.",
 		Commands: []string{update.String(), entry.String(), create.String(), associate.String()},
 		Check:    switched,
 		Apply: func(ctx context.Context, note func(string)) error {

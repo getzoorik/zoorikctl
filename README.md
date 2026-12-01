@@ -111,10 +111,11 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   Provisioning without its built-in pools. On EKS, it installs Karpenter where neither Karpenter nor
   EKS Auto Mode runs, with its controller on Fargate signed in through IRSA; stops the cluster
   autoscaler with an admission policy that refuses it coming back; and sets each node group's minimum
-  to 0, except the group that runs Karpenter. Once `zoorik` is Ready, it switches off the built-in
-  pools, unless an app is pinned to one. It writes how every pool was to the ConfigMap
-  `zoorik-connect-record`, which `disconnect` uses to put them back. Where Node Auto Provisioning
-  cannot run (for example kubenet or Calico on AKS), `connect` says why and changes nothing.
+  to 0, except the group that runs Karpenter. Once `zoorik` is Ready and the agent has checked the
+  apps, it switches off the built-in pools, unless an app is pinned to one or can't move off its
+  machines without stopping. It writes how every pool was to the ConfigMap `zoorik-connect-record`,
+  which `disconnect` uses to put them back. Where Node Auto Provisioning cannot run (for example
+  kubenet or Calico on AKS), `connect` says why and changes nothing.
 - **The cloud permission** (`connect` on a yes, or `grant-node-manager`): read the pools and remove
   machines. On AKS: it turns on workload identity and the OIDC issuer if they are off, and creates a
   managed identity `zoorik-agent-<cluster>` with the custom role "Zoorik Node Manager v1" on this

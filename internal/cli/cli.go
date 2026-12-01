@@ -288,10 +288,12 @@ CONNECT
              replicas, the old count in coral.zoorik.com/replicas-before-karpenter) and sets each
              node group's and Auto Scaling group's minimum to 0. The node group that runs Karpenter
              keeps its minimum.
-    4. waits until NodePool zoorik (and zoorik-system on AKS) is Ready and the copy-first gate
-       holds, then switches off the built-in pools: --node-provisioning-default-pools None on AKS,
-       an empty compute config on EKS Auto Mode. A built-in pool that runs a pinned app stays on;
-       on AKS both stay on, as AKS switches them off only together.
+    4. waits until NodePool zoorik (and zoorik-system on AKS) is Ready, the copy-first gate holds
+       and the agent has checked the apps, then switches off the built-in pools:
+       --node-provisioning-default-pools None on AKS, an empty compute config on EKS Auto Mode. A
+       built-in pool stays on while an app is pinned to it, or can't move off its machines without
+       stopping (one copy that Zoorik can't add a second to); on AKS both stay on, as AKS switches
+       them off only together. Once there is no such app, the next connect switches it off.
   A later connect, once Zoorik has sized the pods, offers a smaller system machine when everything
   on the pool fits on it by its requests. A size someone else set is left as it is. If Azure cannot
   make the change, the pool keeps its old size, and connect says so and goes on.
