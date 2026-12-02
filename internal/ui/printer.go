@@ -55,6 +55,9 @@ type Printer struct {
 	restore func()
 	active  *Spinner
 	mu      sync.Mutex
+	// quiet keeps Extra output out of the terminal; it still goes to the log.
+	quiet bool
+	muted bool
 }
 
 func New(out io.Writer) *Printer {
@@ -72,6 +75,26 @@ func New(out io.Writer) *Printer {
 func (p *Printer) Tee(log io.Writer) *Printer {
 	p.log = log
 	return p
+}
+
+// SetQuiet makes the printer show only what a person needs to act on: what Extra prints goes to the log only.
+func (p *Printer) SetQuiet(quiet bool) *Printer {
+	p.quiet = quiet
+	return p
+}
+
+// Quiet reports whether Extra output is kept out of the terminal.
+func (p *Printer) Quiet() bool { return p.quiet }
+
+// Extra prints the detail a person may want but does not need: in quiet mode it reaches the log only.
+func (p *Printer) Extra(print func()) {
+	if !p.quiet || p.muted {
+		print()
+		return
+	}
+	p.muted = true
+	defer func() { p.muted = false }()
+	print()
 }
 
 func (p *Printer) Halt() {
@@ -102,7 +125,9 @@ func (p *Printer) paint(code, text string) string {
 func (p *Printer) emit(styled, plain string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Fprintln(p.out, styled)
+	if !p.muted {
+		fmt.Fprintln(p.out, styled)
+	}
 	if p.log != nil {
 		fmt.Fprintln(p.log, plain)
 	}
@@ -191,6 +216,12 @@ func (p *Printer) Prompt(text string) {
 func (p *Printer) Raw(text string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.muted {
+		if p.log != nil {
+			fmt.Fprintln(p.log, text)
+		}
+		return
+	}
 	fmt.Fprintln(p.out, text)
 }
 
@@ -228,6 +259,8 @@ type BoxLine struct {
 	Text   string
 	Indent int
 	Bullet bool
+	// Command paints the line as a command to copy and run.
+	Command bool
 }
 
 type boxRow struct {
@@ -294,6 +327,10 @@ func (p *Printer) boxRows(line BoxLine, limit int) ([]boxRow, bool) {
 	}
 	hanging := strings.Repeat(" ", displayWidth(lead))
 
+	style := func(text string) string { return text }
+	if line.Command {
+		style = func(text string) string { return p.paint(bold+blue, text) }
+	}
 	var rows []boxRow
 	text := words[0]
 	for _, word := range words[1:] {
@@ -301,10 +338,10 @@ func (p *Printer) boxRows(line BoxLine, limit int) ([]boxRow, bool) {
 			text += " " + word
 			continue
 		}
-		rows = append(rows, boxRow{plain: lead + text, styled: styledLead + text})
+		rows = append(rows, boxRow{plain: lead + text, styled: styledLead + style(text)})
 		lead, styledLead, text = hanging, hanging, word
 	}
-	rows = append(rows, boxRow{plain: lead + text, styled: styledLead + text})
+	rows = append(rows, boxRow{plain: lead + text, styled: styledLead + style(text)})
 
 	for _, row := range rows {
 		if displayWidth(row.plain) > limit {

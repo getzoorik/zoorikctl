@@ -32,6 +32,7 @@ type connectOptions struct {
 	ClusterResourceGiven bool
 	CloudIdentity        string
 	WebhookHostNetwork   bool
+	Verbose              bool
 }
 
 const agentWait = 3 * time.Minute
@@ -60,6 +61,8 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 			"removes nodes with")
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
 		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
+	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
+	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
 		return nil, err
 	}
@@ -93,6 +96,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 
 	out := s.out
+	quiet := !options.Verbose && !options.DryRun
+	out.SetQuiet(quiet)
+	s.errs.SetQuiet(quiet)
 	out.Banner("Zoorik Onboarding")
 
 	baseURL, err := api.ResolveBaseURL(options.APIRegion, options.APIURL)
@@ -107,24 +113,25 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	target.OnWarning = warnings.add
 
 	out.Section("Configuration")
-	out.Success("Kubeconfig loaded.")
-	out.Field("Zoorik Region", regionLabel(options))
-	out.Field("Control plane", baseURL)
 	out.Field("Kube context", target.ContextName)
 	out.Field("Cluster", text.OrNone(clusterNameFor(options, target)))
-	if strings.TrimSpace(options.ClusterName) != "" && target.ClusterName != "" &&
-		strings.TrimSpace(options.ClusterName) != target.ClusterName {
-		out.Field("Kubeconfig cluster", target.ClusterName)
-	}
-	if options.ClusterResourceID != "" {
-		out.Field("Cluster resource", options.ClusterResourceID)
-	}
-	if options.CloudIdentity != "" {
-		out.Field("Cloud identity", options.CloudIdentity)
-	}
-	out.Field("API server", target.ServerURL)
-	out.Field("User", text.OrNone(target.UserName))
-	out.Field("Kubeconfig", text.OrNone(target.Origin))
+	out.Extra(func() {
+		out.Field("Zoorik Region", regionLabel(options))
+		out.Field("Control plane", baseURL)
+		if strings.TrimSpace(options.ClusterName) != "" && target.ClusterName != "" &&
+			strings.TrimSpace(options.ClusterName) != target.ClusterName {
+			out.Field("Kubeconfig cluster", target.ClusterName)
+		}
+		if options.ClusterResourceID != "" {
+			out.Field("Cluster resource", options.ClusterResourceID)
+		}
+		if options.CloudIdentity != "" {
+			out.Field("Cloud identity", options.CloudIdentity)
+		}
+		out.Field("API server", target.ServerURL)
+		out.Field("User", text.OrNone(target.UserName))
+		out.Field("Kubeconfig", text.OrNone(target.Origin))
+	})
 
 	out.Section("API Verification")
 	spinner := out.Spin("Verifying the connect token...")
@@ -135,9 +142,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Connect token verified")
-	out.Field("Organization ID", text.OrText(install.OrganizationID,
-		"none yet; one is created when the agent registers"))
-	out.Field("Agent image", install.ImageRef)
+	out.Extra(func() {
+		out.Field("Organization ID", text.OrText(install.OrganizationID,
+			"none yet; one is created when the agent registers"))
+		out.Field("Agent image", install.ImageRef)
+	})
 
 	docs, err := setup.Split(install.Setup)
 	if err != nil {
@@ -156,7 +165,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		setReleaseParam(docs, kube.NodeRegistryKey, registry)
 	}
 	liveMigration := kube.SetupHasLiveMigration(docs)
-	out.Field("Live migration", liveMigrationLabel(liveMigration))
+	out.Extra(func() { out.Field("Live migration", liveMigrationLabel(liveMigration)) })
 	if options.ClusterResourceID != "" {
 		setAgentConfig(docs, kube.AgentClusterResourceIDKey, options.ClusterResourceID)
 	}
@@ -170,9 +179,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		}
 	}
 	summary := setup.Summarize(docs)
-	printPlan(out, target, summary, options.DryRun)
-	printWebhookPlan(out, summary, hostNetwork)
-	printLiveMigrationPlan(out, liveMigration)
+	out.Extra(func() {
+		printPlan(out, target, summary, options.DryRun)
+		printWebhookPlan(out, summary, hostNetwork)
+		printLiveMigrationPlan(out, liveMigration)
+	})
+	if out.Quiet() {
+		printShortPlan(out, target, summary, liveMigration)
+	}
 
 	out.Section("Cluster Access")
 	connecting := "Connecting to " + target.ServerURL + "..."
@@ -195,15 +209,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		spinner.Fail("Cluster could not be identified")
 		return err
 	}
-	spinner.Success("Cluster identified")
-	out.Field("Provider", providerName(identity.Cloud))
-	if identity.Region != "" {
-		out.Field("Region", identity.Region)
-	}
+	spinner.Success("Cluster identified: " + strings.Join(nonEmpty(providerName(identity.Cloud), identity.Region), ", "))
 	if err := requirePinMatches(options.ClusterResourceID, identity); err != nil {
 		return err
 	}
-	out.Detail(upperFirst(identity.Evidence) + ".")
+	out.Extra(func() { out.Detail(upperFirst(identity.Evidence) + ".") })
 	warnings.flush()
 
 	out.Section("Preflight Checks")
@@ -220,9 +230,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	dropped := ""
 	if occupant.Present {
-		out.Warn("Existing Zoorik agent found" + occupantSuffix(occupant))
-		out.Detail("Applying re-enrols it under this connect token and restarts it with the new " +
-			"one; nothing is removed.")
+		out.Info("Zoorik agent already here" + occupantSuffix(occupant) + ": it is updated in place, and nothing is removed")
 		if kept := keptClusterResource(options, occupant); kept != "" {
 			if reason := unkeptReason(kept, identity); reason != "" {
 				out.Warn("The existing install's cluster resource " + reason)
@@ -230,7 +238,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 			} else {
 				setAgentConfig(docs, kube.AgentClusterResourceIDKey, kept)
 				options.ClusterResourceID = kept
-				out.Detail("Cluster resource kept from the existing install: " + kept + ".")
+				out.Extra(func() { out.Detail("Cluster resource kept from the existing install: " + kept + ".") })
 			}
 		}
 	} else if occupantErr == nil {
@@ -252,18 +260,20 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		if kept := keptCloudIdentity(options, occupant); kept != "" {
 			bindCloudIdentity(docs, kept)
 			options.CloudIdentity = kept
-			out.Detail("Cloud identity kept from the existing install: " + kept + ".")
+			out.Extra(func() { out.Detail("Cloud identity kept from the existing install: " + kept + ".") })
 		}
 	}
 	if cluster := manager.cluster(); cluster != "" && !options.ClusterResourceGiven &&
 		!strings.EqualFold(options.ClusterResourceID, cluster) {
 		setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
 		matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
-		if options.ClusterResourceID != "" {
-			out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
-		} else {
-			out.Detail("Cluster resource set to " + cluster + matched)
-		}
+		out.Extra(func() {
+			if options.ClusterResourceID != "" {
+				out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
+			} else {
+				out.Detail("Cluster resource set to " + cluster + matched)
+			}
+		})
 		options.ClusterResourceID = cluster
 	}
 	if options.DryRun {
@@ -385,6 +395,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	printComplete(out, options, target, summary, status, manager.unfinished)
+	printLeftovers(out, manager.leftovers())
 	return nil
 }
 
@@ -437,7 +448,7 @@ func removeStale(ctx context.Context, out *ui.Printer, target *kube.Target, stal
 		return true
 	}
 	removed, err := kube.DeleteStale(ctx, target, stale, func(grant setup.Object) {
-		out.Item("deleted " + grant.String())
+		out.Extra(func() { out.Item("deleted " + grant.String()) })
 	})
 	if err != nil {
 		out.Warn(fmt.Sprintf("%d %s from an earlier install could not be removed", len(stale)-len(removed),
@@ -697,25 +708,90 @@ func printPlan(out *ui.Printer, target *kube.Target, summary setup.Summary, dryR
 	}
 }
 
+// printShortPlan says in one or two lines what connect installs; --verbose and --dry-run print the full plan.
+func printShortPlan(out *ui.Printer, target *kube.Target, summary setup.Summary, liveMigration bool) {
+	out.Section("Agent Setup")
+	adds := "the agent and its pod webhook"
+	if liveMigration {
+		adds = "the agent, its pod webhook and the live-migration daemon (a privileged pod on every node)"
+	}
+	out.Info(fmt.Sprintf("Installs %s into %s: %d objects, needs cluster-admin", adds, target.ContextName,
+		len(summary.Objects)))
+	out.Detail("--dry-run prints every object and command without changing anything.")
+}
+
+func nonEmpty(values ...string) []string {
+	kept := make([]string, 0, len(values))
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			kept = append(kept, value)
+		}
+	}
+	return kept
+}
+
+// printLeftovers tells the cloud admin, once the connect is done, which old Zoorik access a delete lock kept in
+// place and the exact command that removes it.
+func printLeftovers(out *ui.Printer, leftovers []cloud.Leftover) {
+	if len(leftovers) == 0 {
+		return
+	}
+	locks := []string{}
+	for _, item := range leftovers {
+		if !containsString(locks, item.Lock) {
+			locks = append(locks, item.Lock)
+		}
+	}
+	lines := []ui.BoxLine{
+		{Text: "A delete lock on " + strings.Join(locks, " and ") + " kept zoorikctl from removing Zoorik's old " +
+			"access. Zoorik works as it is: the new role replaces it. Remove it once, to keep the access tidy:",
+			Indent: 2},
+		{},
+	}
+	for _, item := range leftovers {
+		lines = append(lines, ui.BoxLine{Text: item.What, Indent: 2, Bullet: true})
+	}
+	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Ask an admin who may lift the lock to run:", Indent: 2})
+	for _, item := range leftovers {
+		lines = append(lines, ui.BoxLine{Text: item.Command, Indent: 4, Command: true})
+	}
+	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Lift the lock just for this, and put it back after.",
+		Indent: 2})
+	out.WarnBox("For your cloud admin: remove Zoorik's old access", lines)
+}
+
+func containsString(values []string, value string) bool {
+	for _, existing := range values {
+		if existing == value {
+			return true
+		}
+	}
+	return false
+}
+
 func printComplete(out *ui.Printer, options *connectOptions, target *kube.Target,
 	summary setup.Summary, status *api.ConnectTokenStatus, unfinished bool) {
 	lines := []ui.BoxLine{
 		{Text: "Cluster: " + text.OrNone(clusterNameFor(options, target)), Indent: 2},
 		{Text: "Cluster ID: " + status.ClusterID, Indent: 2},
 	}
-	if options.ClusterResourceID != "" {
-		lines = append(lines, ui.BoxLine{Text: "Cluster resource: " + options.ClusterResourceID,
-			Indent: 2})
+	if !out.Quiet() {
+		if options.ClusterResourceID != "" {
+			lines = append(lines, ui.BoxLine{Text: "Cluster resource: " + options.ClusterResourceID,
+				Indent: 2})
+		}
+		lines = append(lines, []ui.BoxLine{
+			{Text: "Organization ID: " + status.OrganizationID, Indent: 2},
+			{Text: "Region: " + regionLabel(options), Indent: 2},
+		}...)
 	}
-	lines = append(lines, []ui.BoxLine{
-		{Text: "Organization ID: " + status.OrganizationID, Indent: 2},
-		{Text: "Region: " + regionLabel(options), Indent: 2},
-	}...)
 	if console := api.ConsoleURL(options.APIRegion, options.APIURL); console != "" {
 		lines = append(lines, ui.BoxLine{Text: "Console: " + console + "/clusters/" + status.ClusterID,
 			Indent: 2})
 	}
-	lines = append(lines, resourceLines(summary)...)
+	if !out.Quiet() {
+		lines = append(lines, resourceLines(summary)...)
+	}
 	if unfinished {
 		out.WarnBox("Zoorik is connected, but the cloud setup is not finished", lines)
 		return

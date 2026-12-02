@@ -72,6 +72,30 @@ type Step struct {
 	Check      func(ctx context.Context) (bool, error)
 	Apply      func(ctx context.Context, note func(string)) error
 	Kept       func() string
+	// Leftover is the old Zoorik access a lock kept this step from removing; nil when there is none.
+	Leftover func() *Leftover
+}
+
+// Leftover is old Zoorik access that a delete lock kept zoorikctl from removing. Zoorik works without removing
+// it; an admin removes it by hand with Command once the lock is lifted.
+type Leftover struct {
+	What    string
+	Lock    string
+	Command string
+}
+
+// Leftovers lists what the plan's steps left in place behind a lock.
+func (p Plan) Leftovers() []Leftover {
+	var left []Leftover
+	for _, step := range p.Steps {
+		if step.Leftover == nil {
+			continue
+		}
+		if item := step.Leftover(); item != nil {
+			left = append(left, *item)
+		}
+	}
+	return left
 }
 
 type Blocker struct {
