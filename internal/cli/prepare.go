@@ -344,16 +344,23 @@ func printSetupPlan(out *ui.Printer, plan cloud.Plan) {
 
 func printSteps(out *ui.Printer, steps []cloud.Step) {
 	for index, step := range steps {
-		out.Blank()
-		out.Info(fmt.Sprintf("%d. %s", index+1, step.Title))
-		out.Detail(step.Why)
-		for _, command := range step.Commands {
-			if strings.HasPrefix(command, "{") || command == "EOF" {
-				out.Raw(indentBlock(command, "      "))
-				continue
-			}
-			out.Dim("$ " + command)
+		if !out.Quiet() {
+			out.Blank()
 		}
+		out.Info(fmt.Sprintf("%d. %s", index+1, step.Title))
+		out.Extra(func() {
+			out.Detail(step.Why)
+			for _, command := range step.Commands {
+				if strings.HasPrefix(command, "{") || command == "EOF" {
+					out.Raw(indentBlock(command, "      "))
+					continue
+				}
+				out.Dim("$ " + command)
+			}
+		})
+	}
+	if out.Quiet() {
+		out.Detail("--verbose shows why each change is needed and its exact command.")
 	}
 }
 

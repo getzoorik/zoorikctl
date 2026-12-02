@@ -325,6 +325,10 @@ CONNECT
                      is changed. The grants a connect would delete are not listed; it prints the
                      commands that list them.
 
+  --verbose, -v      Print everything connect reads and does: the configuration, each Azure or AWS
+                     command, the objects it removes and the apps that keep a built-in pool on.
+                     Without it, connect prints only what you need to read or act on.
+
 DISCONNECT
   Takes the cluster off Zoorik and hands back what Zoorik changed, with your own credentials. It
   first reads the cluster and the cloud, changing nothing, and prints its three steps. It asks one

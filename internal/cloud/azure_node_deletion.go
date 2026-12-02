@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -368,6 +369,8 @@ func spotCapacityRemovalStep(runner *Runner, subscription string, holders, idsAt
 	assigned := func(ctx context.Context) ([]string, error) {
 		return spotCapacityAssignments(ctx, runner, subscription, holders)
 	}
+	cleanup := &lockedCleanup{what: "The \"" + spotCapacityRole + "\" role assignment of the agent's identity on " +
+		"subscription " + subscription}
 	return Step{
 		Title: "Remove the \"" + spotCapacityRole + "\" assignment of the agent's identity on subscription " +
 			subscription,
@@ -383,8 +386,10 @@ func spotCapacityRemovalStep(runner *Runner, subscription string, holders, idsAt
 			if err != nil || len(ids) == 0 {
 				return err
 			}
-			return runner.Run(ctx, unassignCommand(subscription, ids))
+			return cleanup.run(ctx, runner, unassignCommand(subscription, ids))
 		},
+		Kept:     cleanup.kept,
+		Leftover: cleanup.leftover,
 	}
 }
 
@@ -414,6 +419,7 @@ func spotRoleRemoval(ctx context.Context, runner *Runner, plan *Plan, cluster Az
 
 func roleRemovalStep(runner *Runner, subscription, role string) Step {
 	kept := ""
+	var left *Leftover
 	remove := Cmd(azureCLI, "role", "definition", "delete", "--subscription", subscription, "--name", role,
 		"--scope", "/subscriptions/"+subscription)
 	defined := func(ctx context.Context) (bool, error) {
@@ -444,10 +450,16 @@ func roleRemovalStep(runner *Runner, subscription, role string) Step {
 			case stderrHas(err, "AuthorizationFailed"):
 				kept = "it stays, as your sign-in may not delete it in every scope it can be assigned in"
 				return nil
+			case stderrHas(err, lockMarker):
+				left = &Leftover{What: "The role definition \"" + role + "\" in subscription " + subscription,
+					Lock: lockedScope(err), Command: remove.String()}
+				kept = "left in place: " + left.Lock + " has a delete lock (see the end of this run)"
+				return nil
 			}
 			return err
 		},
-		Kept: func() string { return kept },
+		Kept:     func() string { return kept },
+		Leftover: func() *Leftover { return left },
 	}
 }
 
@@ -463,6 +475,7 @@ func assignmentRemovalStep(runner *Runner, cluster AzureCluster, role string, id
 	if role == legacyNodeRemovalRoles[1] {
 		allows += " and change those pools"
 	}
+	cleanup := &lockedCleanup{what: "The \"" + role + "\" role assignments on " + cluster.Name}
 	return Step{
 		Title: "Remove the \"" + role + "\" assignments on " + cluster.Name,
 		Why: "Each lets an identity " + allows + "; they were made for the agent. An identity zoorikctl reused " +
@@ -477,8 +490,10 @@ func assignmentRemovalStep(runner *Runner, cluster AzureCluster, role string, id
 			if err != nil || len(ids) == 0 {
 				return err
 			}
-			return runner.Run(ctx, unassignCommand(cluster.Subscription, ids))
+			return cleanup.run(ctx, runner, unassignCommand(cluster.Subscription, ids))
 		},
+		Kept:     cleanup.kept,
+		Leftover: cleanup.leftover,
 	}
 }
 
@@ -922,6 +937,7 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 		}
 		return roleAssignmentsOn(ctx, runner, cluster, role, id)
 	}
+	cleanup := &lockedCleanup{what: "The \"" + role + "\" role assignment of " + chosen.Name + " on " + cluster.Name}
 	return Step{
 		Title: "Remove the \"" + role + "\" assignment of " + chosen.Name + " on " + cluster.Name,
 		Why: "\"" + nodeManagerRole + "\", assigned above, replaces it. The role \"" + role + "\" itself stays " +
@@ -936,8 +952,10 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 			if err != nil || len(ids) == 0 {
 				return err
 			}
-			return runner.Run(ctx, unassignCommand(cluster.Subscription, ids))
+			return cleanup.run(ctx, runner, unassignCommand(cluster.Subscription, ids))
 		},
+		Kept:     cleanup.kept,
+		Leftover: cleanup.leftover,
 	}
 }
 
@@ -1246,6 +1264,58 @@ func sameSet(got, want []string) bool {
 	}
 	return true
 }
+
+// lockMarker is how Azure answers a delete under a CanNotDelete or ReadOnly management lock.
+const lockMarker = "ScopeLocked"
+
+var lockedScopePattern = regexp.MustCompile(`(?i)following scope\(s\) are locked: '([^']+)'`)
+
+// lockedScope names the locked scope Azure reports: "resource group <name>", "subscription <id>", or the path.
+func lockedScope(err error) string {
+	var failed *CommandError
+	if !errors.As(err, &failed) {
+		return "its scope"
+	}
+	match := lockedScopePattern.FindStringSubmatch(failed.Stderr)
+	if match == nil {
+		return "its scope"
+	}
+	parts := strings.Split(strings.Trim(match[1], "/"), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "resourcegroups") {
+			return "resource group " + parts[i+1]
+		}
+	}
+	if len(parts) == 2 && strings.EqualFold(parts[0], "subscriptions") {
+		return "subscription " + parts[1]
+	}
+	return match[1]
+}
+
+// lockedCleanup removes old Zoorik access, and leaves it in place when a management lock refuses the delete:
+// the new access already covers it, so the connect carries on and an admin removes it later.
+type lockedCleanup struct {
+	what string
+	left *Leftover
+}
+
+func (l *lockedCleanup) run(ctx context.Context, runner *Runner, command Command) error {
+	err := runner.Run(ctx, command)
+	if err != nil && stderrHas(err, lockMarker) {
+		l.left = &Leftover{What: l.what, Lock: lockedScope(err), Command: command.String()}
+		return nil
+	}
+	return err
+}
+
+func (l *lockedCleanup) kept() string {
+	if l.left == nil {
+		return ""
+	}
+	return "left in place: " + l.left.Lock + " has a delete lock (see the end of this run)"
+}
+
+func (l *lockedCleanup) leftover() *Leftover { return l.left }
 
 func stderrHas(err error, markers ...string) bool {
 	var failed *CommandError

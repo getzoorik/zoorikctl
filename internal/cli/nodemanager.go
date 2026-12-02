@@ -54,12 +54,14 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	}
 	manager.plan = planProvisioner(ctx, out, target, identity, found, resource, kept)
 	plan := &manager.plan
-	if plan.Cluster != "" {
-		out.Field("Cloud cluster", plan.Cluster)
-	}
-	for _, line := range plan.Found {
-		out.Dim(line)
-	}
+	out.Extra(func() {
+		if plan.Cluster != "" {
+			out.Field("Cloud cluster", plan.Cluster)
+		}
+		for _, line := range plan.Found {
+			out.Dim(line)
+		}
+	})
 	if blocker := plan.CannotRun; blocker != nil {
 		out.Warn(blocker.What + " doesn't support node auto provisioning, so Zoorik does not run the machines")
 		out.Detail("Fix: " + blocker.Remedy)
@@ -73,9 +75,11 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	}
 	if options.CloudIdentity == "" {
 		manager.grant = planNodeDeletion(ctx, out, target, identity, resource, kept, occupant.CloudIdentityClientID)
-		for _, line := range manager.grant.Found {
-			out.Dim(line)
-		}
+		out.Extra(func() {
+			for _, line := range manager.grant.Found {
+				out.Dim(line)
+			}
+		})
 		if len(manager.grant.Blockers) > 0 {
 			printNotes(out, manager.grant.Notes)
 			return manager, manager.unread(ctx, out, target, planBlocked(manager.grant.Plan))
@@ -96,8 +100,10 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	out.Blank()
 	out.Info("Let Zoorik run the machines of " + name)
 	out.Detail(plan.Summary)
-	printNotes(out, plan.Notes)
-	printNotes(out, manager.grant.Notes)
+	out.Extra(func() {
+		printNotes(out, plan.Notes)
+		printNotes(out, manager.grant.Notes)
+	})
 	steps := append(append([]cloud.Step{}, manager.grant.Steps...), plan.Steps...)
 	if plan.SwitchOff != nil {
 		steps = append(steps, plan.SwitchOff(pinnedPools(pinned))...)
@@ -138,9 +144,14 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	}
 	out.Success("Zoorik may now run the machines in " + name + ".")
 	if manager.binding != nil {
-		out.Detail("Through " + manager.binding.Via + ": " + manager.binding.Identity + ".")
+		out.Extra(func() { out.Detail("Through " + manager.binding.Via + ": " + manager.binding.Identity + ".") })
 	}
 	return manager, nil
+}
+
+// leftovers lists the old Zoorik access that a delete lock kept connect from removing.
+func (m *nodeManager) leftovers() []cloud.Leftover {
+	return append(m.grant.Plan.Leftovers(), m.plan.Leftovers()...)
 }
 
 // openSystemPools opens the pools that a connect which died during a machine-size change left closed.
@@ -300,10 +311,19 @@ func pinnedPools(pinned map[string][]string) []string {
 
 func (m *nodeManager) printPinned(out *ui.Printer, pinned map[string][]string) {
 	for _, pool := range pinnedPools(pinned) {
-		out.Detail("The built-in pool " + pool + " stays on while apps are pinned to it or can't move without stopping: " +
-			strings.Join(pinned[pool], ", ") + ".")
+		if out.Quiet() {
+			out.Detail(fmt.Sprintf("The built-in pool %s stays on: %d app(s) are pinned to it or can't move without "+
+				"stopping. --verbose lists them.", pool, len(pinned[pool])))
+		}
+		out.Extra(func() {
+			out.Detail("The built-in pool " + pool + " stays on while apps are pinned to it or can't move without " +
+				"stopping: " + strings.Join(pinned[pool], ", ") + ".")
+		})
 	}
 	if len(pinned) > 0 && m.plan.Cloud == kube.CloudAzure {
-		out.Detail("AKS switches " + strings.Join(m.plan.BuiltIn, " and ") + " off only together, so one keeps both on.")
+		out.Extra(func() {
+			out.Detail("AKS switches " + strings.Join(m.plan.BuiltIn, " and ") + " off only together, so one keeps " +
+				"both on.")
+		})
 	}
 }
