@@ -339,6 +339,13 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := manager.record(ctx, target); err != nil {
 		return err
 	}
+	if cleared, err := kube.ClearLeaving(ctx, target); err != nil {
+		out.Warn("The leaving mark an earlier disconnect left could not be removed, so Hibernation stays off")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + kube.ClearLeavingCommand(target) +
+			"` removes it.")
+	} else if cleared {
+		out.Detail("Removed the leaving mark an earlier disconnect left, so Hibernation can run again.")
+	}
 	pruned := pruneStaleGrants(ctx, out, target, docs)
 	pruneStaleObjects(ctx, out, target, docs)
 	if !liveMigration {

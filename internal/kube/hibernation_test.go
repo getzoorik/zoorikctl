@@ -158,3 +158,24 @@ func TestNothingToWakeWithoutTheRecordOrAHold(t *testing.T) {
 		t.Fatalf("plan = %#v", plan.Wake)
 	}
 }
+
+func TestClearLeaving(t *testing.T) {
+	ctx := context.Background()
+	target := &Target{Clientset: fake.NewSimpleClientset(hibernationRecord(map[string]string{
+		hibernationLeaving: "2026-12-04T21:30:00Z", "times": "{}"}))}
+	if cleared, err := ClearLeaving(ctx, target); err != nil || !cleared {
+		t.Fatalf("cleared = %v, %v", cleared, err)
+	}
+	record, _ := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, HibernationConfigMap,
+		metav1.GetOptions{})
+	if !reflect.DeepEqual(record.Data, map[string]string{"times": "{}"}) {
+		t.Fatalf("record = %v", record.Data)
+	}
+	if cleared, err := ClearLeaving(ctx, target); err != nil || cleared {
+		t.Fatalf("second clear = %v, %v", cleared, err)
+	}
+	absent := &Target{Clientset: fake.NewSimpleClientset()}
+	if cleared, err := ClearLeaving(ctx, absent); err != nil || cleared {
+		t.Fatalf("no record = %v, %v", cleared, err)
+	}
+}

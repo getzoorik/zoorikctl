@@ -129,6 +129,36 @@ func (p *ReleasePlan) WakeCluster(ctx context.Context, target *Target, now time.
 	return nil
 }
 
+// ClearLeaving takes off the mark an earlier disconnect left, so the agent this connect installs may sleep the
+// cluster again. It says whether there was one.
+func ClearLeaving(ctx context.Context, target *Target) (bool, error) {
+	record, err := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, HibernationConfigMap,
+		metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	written, marked := record.Data[hibernationLeaving]
+	if !marked {
+		return false, nil
+	}
+	var patch jsonPatch
+	patch.drop(pointer("data", hibernationLeaving), written)
+	_, err = target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Patch(ctx, HibernationConfigMap,
+		types.JSONPatchType, patch.body(), jsonPatchOptions)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func ClearLeavingCommand(target *Target) string {
+	return target.Kubectl("-n " + AgentNamespace + " patch configmap " + HibernationConfigMap +
+		` --type merge -p '{"data":{"` + hibernationLeaving + `":null}}'`)
+}
+
 func heldPods(ctx context.Context, target *Target) ([]corev1.Pod, error) {
 	pods, err := target.Clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
