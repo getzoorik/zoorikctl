@@ -184,11 +184,11 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 			"command again resumes where this one stopped.")
 	}
 	zoorik := zoorikAt(plan)
+	if err := plan.WakeCluster(ctx, target, time.Now(), report); err != nil {
+		return stopped(err)
+	}
 	unchanged := "Nothing was changed."
 	if len(plan.Wake) > 0 {
-		if err := plan.WakeCluster(ctx, target, time.Now(), report); err != nil {
-			return stopped(err)
-		}
 		unchanged = "The cluster is awake and stays awake; nothing else was changed."
 	}
 	if leaving {

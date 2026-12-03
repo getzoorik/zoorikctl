@@ -134,21 +134,42 @@ func TestWakeClusterNamesWhatKubernetesRefused(t *testing.T) {
 	}
 }
 
-func TestWakeClusterMarksAnAwakeClusterLeaving(t *testing.T) {
+func TestWakeClusterMarksAnAwakeClusterLeavingWithoutAWord(t *testing.T) {
 	ctx := context.Background()
 	target := &Target{Clientset: fake.NewSimpleClientset(hibernationRecord(nil), podWithGates("shop", "web-1"))}
 	plan := plannedWake(t, target)
-	if len(plan.Wake) != 1 ||
-		plan.Wake[0].Detail != "marked leaving, so the agent never puts the cluster to sleep again" {
+	if len(plan.Wake) != 0 {
 		t.Fatalf("plan = %#v", plan.Wake)
 	}
-	if err := plan.WakeCluster(ctx, target, wakeTime, func(ReleaseItem) {}); err != nil {
+	var reported []ReleaseItem
+	if err := plan.WakeCluster(ctx, target, wakeTime, func(item ReleaseItem) {
+		reported = append(reported, item)
+	}); err != nil {
 		t.Fatal(err)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("reported = %#v", reported)
 	}
 	record, _ := target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Get(ctx, HibernationConfigMap,
 		metav1.GetOptions{})
 	if record.Data[hibernationLeaving] != "2026-12-04T21:30:00Z" {
 		t.Fatalf("record = %v", record.Data)
+	}
+}
+
+func TestHeldPodsWakeWhileTheMarkIsOff(t *testing.T) {
+	ctx := context.Background()
+	target := &Target{Clientset: fake.NewSimpleClientset(hibernationRecord(nil),
+		podWithGates("shop", "web-1", HibernationHold))}
+	plan := plannedWake(t, target)
+	if len(plan.Wake) != 1 || plan.Wake[0].Describe() != "1 pod held for the night: the hold taken off, so they start" {
+		t.Fatalf("plan = %#v", plan.Wake)
+	}
+	if err := plan.WakeCluster(ctx, target, wakeTime, func(ReleaseItem) {}); err != nil {
+		t.Fatal(err)
+	}
+	if gates := gatesOf(t, target, "shop", "web-1"); len(gates) != 0 {
+		t.Fatalf("web-1 gates = %v", gates)
 	}
 }
 

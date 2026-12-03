@@ -44,14 +44,10 @@ func (p *ReleasePlan) readHibernation(ctx context.Context, target *Target) error
 
 func (p *ReleasePlan) wakeItems() []ReleaseItem {
 	var items []ReleaseItem
-	if p.hibernation {
-		detail := "marked leaving, so the agent never puts the cluster to sleep again"
-		if p.asleep {
-			detail = "the night's mark taken off and marked leaving, so the agent wakes the cluster and never " +
-				"puts it to sleep again"
-		}
+	if p.asleep {
 		items = append(items, ReleaseItem{Step: releaseStepWake, Kind: kindConfigMap, Namespace: AgentNamespace,
-			Name: HibernationConfigMap, Detail: detail})
+			Name: HibernationConfigMap, Detail: "the night's mark taken off and marked leaving, so the agent " +
+				"wakes the cluster and never puts it to sleep again"})
 	}
 	if p.held > 0 {
 		items = append(items, ReleaseItem{Step: releaseStepWake, Name: countOf(p.held, "pod", "pods") +
@@ -60,12 +56,12 @@ func (p *ReleasePlan) wakeItems() []ReleaseItem {
 	return items
 }
 
-// WakeCluster wakes a sleeping cluster before anything else leaves: with the mark off and the cluster marked leaving,
-// the agent and its webhook hold no new pod, and every pod already held is let go here with the person's own login,
-// so no app stays stopped once the agent is gone.
+// WakeCluster marks the cluster leaving before anything else leaves, so the agent never puts it to sleep again, and
+// wakes it if it sleeps: with the mark off the agent and its webhook hold no new pod, and every pod already held is
+// let go here with the person's own login, so no app stays stopped once the agent is gone.
 func (p *ReleasePlan) WakeCluster(ctx context.Context, target *Target, now time.Time,
 	report func(ReleaseItem)) error {
-	if len(p.Wake) == 0 {
+	if !p.hibernation && p.held == 0 {
 		return nil
 	}
 	if p.hibernation {
@@ -79,7 +75,9 @@ func (p *ReleasePlan) WakeCluster(ctx context.Context, target *Target, now time.
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
-		report(p.Wake[0])
+		if p.asleep {
+			report(p.Wake[0])
+		}
 	}
 	woken := 0
 	refused := map[string]string{}
