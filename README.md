@@ -125,7 +125,8 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   managed identity `zoorik-agent-<cluster>` with the custom role "Zoorik Node Manager v1" on this
   cluster only. On EKS: an IAM role `zoorik-agent-<cluster>` whose policy may describe Auto Scaling
   groups, instances and their volumes, check its own grant, and terminate an instance only in this
-  cluster's groups, bound with EKS Pod Identity.
+  cluster's groups, bound with EKS Pod Identity. The agent may also read the region's spot vCPU quota:
+  on AKS with the read-only role "Zoorik Spot Quota Reader v1" on the subscription, on EKS in that policy.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the

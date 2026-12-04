@@ -29,6 +29,8 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
+
+	standardSpotVCPUQuota = "L-34B43A08"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
@@ -143,6 +145,8 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string) string {
 	groups := "arn:" + cluster.Partition + ":autoscaling:" + cluster.Region + ":" + cluster.Account +
 		":autoScalingGroup:*:autoScalingGroupName/*"
 	role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + roleName
+	spotQuota := "arn:" + cluster.Partition + ":servicequotas:" + cluster.Region + ":" + cluster.Account + ":ec2/" +
+		standardSpotVCPUQuota
 	ownedGroup := map[string]any{"autoscaling:ResourceTag/kubernetes.io/cluster/" + cluster.Name: "owned"}
 	namedGroup := map[string]any{"autoscaling:ResourceTag/eks:cluster-name": cluster.Name}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{
@@ -158,6 +162,8 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string) string {
 		map[string]any{"Sid": "TerminateInThisClustersNodeGroups", "Effect": "Allow",
 			"Action": "autoscaling:TerminateInstanceInAutoScalingGroup", "Resource": groups,
 			"Condition": map[string]any{"StringEquals": namedGroup}},
+		map[string]any{"Sid": "ReadSpotQuota", "Effect": "Allow",
+			"Action": "servicequotas:GetServiceQuota", "Resource": spotQuota},
 	}})
 }
 
@@ -295,8 +301,9 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}
 	boundName := roleNameOf(roleARN)
 
-	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, and " +
-		"terminate an instance in a group tagged for this cluster. It cannot launch a machine or change a group's sizes.")
+	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, " +
+		"read the region's spot vCPU quota, and terminate an instance in a group tagged for this cluster. It cannot " +
+		"launch a machine or change a group's sizes.")
 
 	if via == ViaPodIdentity && !autoMode {
 		plan.Steps = append(plan.Steps, podIdentityAddonStep(runner, cluster,
@@ -681,8 +688,9 @@ func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyN
 		Why: "The inline policy " + policyName + " lets it describe Auto Scaling groups, EC2 instances and " +
 			"their EBS volumes, confirm its own grant with a policy simulation, and terminate an instance " +
 			"only in a group of this region tagged kubernetes.io/cluster/" + cluster.Name + "=owned or " +
-			"eks:cluster-name=" + cluster.Name + ". It cannot launch a machine or change a group's sizes. IAM " +
-			"cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is " +
+			"eks:cluster-name=" + cluster.Name + ". It may also read the account's standard spot vCPU quota in " +
+			"this region, before Zoorik plans spot machines. It cannot launch a machine or change a group's sizes. " +
+			"IAM cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is " +
 			"named for this cluster, so it never replaces another cluster's.",
 		Commands: []string{put.String()},
 		Check:    current,

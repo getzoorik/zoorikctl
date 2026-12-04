@@ -44,6 +44,8 @@ const (
 
 	nodeManagerRole = "Zoorik Node Manager v1"
 
+	spotQuotaRole = "Zoorik Spot Quota Reader v1"
+
 	spotCapacityRole = "Zoorik Spot Capacity Reader v1"
 
 	nodeRemovalPolicyName = "ZoorikNodeRemoval"
