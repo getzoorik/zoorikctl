@@ -106,6 +106,7 @@ func (g releaseGrant) item(detail string) ReleaseItem {
 }
 
 type ReleasePlan struct {
+	Wake            []ReleaseItem
 	PutBack         []ReleaseItem
 	Pools           []ReleaseItem
 	Items           []ReleaseItem
@@ -135,16 +136,22 @@ type ReleasePlan struct {
 
 	autoscalerPolicy   bool
 	stoppedAutoscalers []appsv1.Deployment
+
+	hibernation bool
+	asleep      bool
+	held        int
 }
 
 func PlanRelease(ctx context.Context, target *Target) (*ReleasePlan, error) {
 	plan := &ReleasePlan{}
-	for _, read := range []func(context.Context, *Target) error{plan.readAgent, plan.readActors,
-		plan.readAutoscalerSwitch, plan.readAutoscalers, plan.readMarks, plan.readPools, plan.readDefinitions} {
+	for _, read := range []func(context.Context, *Target) error{plan.readAgent, plan.readHibernation,
+		plan.readActors, plan.readAutoscalerSwitch, plan.readAutoscalers, plan.readMarks, plan.readPools,
+		plan.readDefinitions} {
 		if err := read(ctx, target); err != nil {
 			return nil, err
 		}
 	}
+	plan.Wake = plan.wakeItems()
 	plan.PutBack = plan.autoscalerSwitchItems()
 	plan.Pools = plan.poolItems()
 	plan.Items = plan.items()
@@ -271,7 +278,7 @@ func (p *ReleasePlan) helmItem() ReleaseItem {
 }
 
 func (p *ReleasePlan) Empty() bool {
-	return len(p.PutBack) == 0 && len(p.Pools) == 0 && len(p.Items) == 0
+	return len(p.Wake) == 0 && len(p.PutBack) == 0 && len(p.Pools) == 0 && len(p.Items) == 0
 }
 
 func (p *ReleasePlan) HasNamespace() bool {

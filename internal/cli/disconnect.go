@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/getzoorik/zoorikctl/internal/api"
 	"github.com/getzoorik/zoorikctl/internal/cloud"
@@ -183,9 +184,16 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 			"command again resumes where this one stopped.")
 	}
 	zoorik := zoorikAt(plan)
+	if err := plan.WakeCluster(ctx, target, time.Now(), report); err != nil {
+		return stopped(err)
+	}
+	unchanged := "Nothing was changed."
+	if len(plan.Wake) > 0 {
+		unchanged = "The cluster is awake and stays awake; nothing else was changed."
+	}
 	if leaving {
 		if answer := plan.Leaving(ctx); !answer.Told {
-			return notTold(out, zoorik, answer, "Nothing was changed.")
+			return notTold(out, zoorik, answer, unchanged)
 		}
 		out.Success(zoorik + ": told that this cluster is leaving; it stops changing its machines")
 	}
@@ -416,6 +424,12 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 
 func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, changes cloudChanges, leaving, deletes,
 	lost bool) {
+	if len(plan.Wake) > 0 {
+		out.Section("First: Wake the Cluster")
+		for _, item := range plan.Wake {
+			out.Item(item.Describe())
+		}
+	}
 	if leaving || lost || len(changes.PutBack.Steps) > 0 || len(changes.PutBack.Notes) > 0 || len(plan.PutBack) > 0 {
 		out.Section("Step 1: Put the Node Pools Back")
 		if leaving {
