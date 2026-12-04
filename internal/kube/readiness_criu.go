@@ -466,7 +466,7 @@ func reasonDetail(node NodeCRIUFacts, reason string) string {
 		return "the daemon reports not ready"
 	case ReadinessCanaryUnproven:
 		return "the daemon reports ready, but no dump and restore canary passed on this node's current CRIU, " +
-			"containerd, kernel and OS image"
+			"runc wrapper, containerd version and OS image"
 	case ReadinessAnnotationUnreadable:
 		return "the " + LiveMigrationAnnotation + " annotation is not the JSON the daemon writes"
 	}

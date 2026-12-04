@@ -6,7 +6,7 @@
 
 `zoorikctl` connects a Kubernetes cluster to [Zoorik Coral](https://zoorik.com/coral), Zoorik's
 Kubernetes optimization. It reads the cluster, installs the Zoorik agent, lets Zoorik run the cluster's
-machines if you agree, and takes everything out again on disconnect. It also connects a Linux VM on
+machines if you agree, and takes its install out again on disconnect. It also connects a Linux VM on
 Azure or AWS to Zoorik Amoeba, Zoorik's block storage optimization. It is open source, so you can read
 exactly what it does before you run it.
 
@@ -82,8 +82,12 @@ asking. Run `zoorikctl --help` for every flag and exit code.
 - two admission policies, `zoorik-agent-release` and `zoorik-agent-release-images`, that bound how the
   agent updates itself. It never widens its own permissions;
 - only when the connect token was opened with live migration: the DaemonSet `zoorik-node` in the
-  namespace `zoorik-node`. It is privileged, and places one file on each node, a static CRIU at
-  `/usr/local/bin/criu`. It installs no packages.
+  namespace `zoorik-node`, with the RuntimeClass `zoorik-runc`. It is privileged. On each Linux node
+  (not Fargate, EKS Auto Mode or virtual nodes) it places a static CRIU at `/usr/local/bin/criu` and
+  Zoorik's runc wrapper at `/usr/local/bin/zoorik-runc`, records the node's runc at
+  `/etc/zoorik/runc-real`, rewrites `/etc/containerd/config.toml` with a second runtime,
+  `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
+  `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
 
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from
@@ -155,7 +159,10 @@ asks one question only when `zoorikctl` left Zoorik's access in the cloud.
    changed on your autoscalers, workloads and nodes, each field only if it is still as Zoorik left
    it. On a yes, it removes the access `zoorikctl` granted in the cloud. Last, it deletes the
    resource definitions, the Helm release and the namespace. Node Auto Provisioning and Karpenter
-   stay installed.
+   stay installed. Where the live-migration daemon ran, the `zoorik-runc` runtime in containerd's
+   configuration and the daemon's files on the nodes stay, and so does the RuntimeClass `zoorik-runc`
+   unless a Helm uninstall deletes it. Pods a live move restored run on that runtime until they are
+   replaced, so remove those only after those pods are gone.
 
 If the connect record is gone, `disconnect` cannot put the pools back: it names each pool with its
 machine count, leaves the counts to you, and leaves `zoorik` and `zoorik-system` for you to delete

@@ -237,12 +237,13 @@ func printReadiness(out *ui.Printer, cloudName string, pools []kube.PoolCRIURead
 		kube.LiveMigrationAnnotation + " node annotation), on any OS image: the CRIU placed at " +
 		"/usr/local/bin/criu hashes to the digest the daemon's image carries, and a short-lived Zoorik canary " +
 		"process in the " + kube.NodeDaemonNamespace + " namespace is checkpointed from one pod and restored " +
-		"into a second through containerd (only checkpointed where containerd does not restore) at daemon " +
-		"start, and again when the node's CRIU, " +
-		"containerd or its restore setting, or OS image changes. Source and target of a move share the " +
-		"architecture and OS family, the target's CPU offers every feature of the source's, and its kernel is at " +
-		"least the source's. " +
-		"Zoorik installs no packages and never changes a node's containerd.")
+		"into a second through Zoorik's zoorik-runc runtime at daemon start, and again when the node's CRIU, " +
+		"Zoorik's runc wrapper, containerd version or OS image changes. Source and target of a move share the " +
+		"architecture, the CRIU build, the OS release and the exact kernel release, and the target's CPU offers " +
+		"every feature of the source's. " +
+		"Zoorik installs no packages; the live-migration daemon adds a second runtime, zoorik-runc, to the " +
+		"node's containerd and restarts containerd. containerd's own runtime is left as it is, or put back to " +
+		"the node's own runc where an earlier Zoorik release pointed it at the wrapper.")
 }
 
 func moveAdvice(cloudName string, pool kube.PoolCRIUReadiness) string {

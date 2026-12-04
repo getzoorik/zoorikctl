@@ -621,33 +621,45 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 		return
 	}
 	out.Warn("Adds the live-migration daemon: DaemonSet " + kube.NodeDaemonNamespace + "/" +
-		kube.NodeDaemonWorkload + ", a privileged pod on every node")
-	out.Detail("On each node it places one file, a static CRIU that Zoorik builds from pinned upstream source " +
-		"and that needs no host libraries, at /usr/local/bin/criu (replacing it atomically and only after its " +
-		"sha256 matches), and writes runc's CRIU configuration file, /etc/criu/runc.conf. It installs no " +
-		"packages and changes no containerd or node pool settings. The daemon runs AppArmor- and " +
-		"seccomp-unconfined so it can read the host's runtime processes, and it can freeze, checkpoint and " +
-		"restore containers there. A node is used only after it proves itself: the CRIU at /usr/local/bin/criu " +
-		"hashes to the digest the daemon's image carries, and a short-lived Zoorik canary process in the " +
+		kube.NodeDaemonWorkload + ", a privileged pod on each Linux node (not on Fargate, EKS Auto Mode or " +
+		"virtual nodes)")
+	out.Detail("On each node it places two files, each replaced atomically: a static CRIU that Zoorik builds from " +
+		"pinned upstream source and that needs no host libraries, at /usr/local/bin/criu (replaced only when " +
+		"its sha256 differs from the digest the daemon's image carries), and Zoorik's runc wrapper, at " +
+		"/usr/local/bin/zoorik-runc. It records the node's own runc at /etc/zoorik/runc-real, rewrites " +
+		"containerd's /etc/containerd/config.toml with a second runtime, zoorik-runc, added (the file's " +
+		"comments are not kept), and restarts containerd to load it. Where containerd does not come back with " +
+		"that runtime, the daemon writes the earlier file back (with an earlier Zoorik release's switch of " +
+		"containerd's own runtime undone) and restarts containerd again, and tries once more each time the " +
+		"daemon restarts. containerd's own runtime is left as it is, or put back to the node's own runc where " +
+		"an earlier Zoorik release pointed it at the wrapper. It removes /etc/criu/runc.conf where that file " +
+		"holds only tcp-established or tcp-close. It installs no packages and changes no node pool settings. " +
+		"The daemon runs AppArmor- and seccomp-unconfined so it can read the host's runtime processes, and it " +
+		"can freeze, checkpoint, hold the network of and restore containers there. A node is used only after " +
+		"it proves itself: the CRIU at /usr/local/bin/criu hashes to the digest the daemon's image carries, " +
+		"and a short-lived Zoorik canary process in the " +
 		kube.NodeDaemonNamespace + " namespace is checkpointed from one pod and restored into a second " +
-		"through containerd, at " +
-		"daemon start and again when the node's CRIU, containerd or its restore setting, or OS image " +
-		"changes; where containerd does not restore, only the first pod is created. Those pods " +
-		"run the canary program of the daemon's own image as a non-root process with no privilege, no host " +
-		"access and no volume, and open no connection; a deny-all NetworkPolicy isolates them where the cluster enforces " +
-		"NetworkPolicy. They are deleted with their checkpoint and image when the proof ends, and a failed " +
-		"proof is retried after about 1 to 36 minutes, never in a loop. A node whose containerd does not " +
-		"restore a checkpoint is a live-migration source only: its canary is only checkpointed, and no pod " +
-		"moves onto it. A node whose proof fails stays a normal node that never migrates and names its " +
-		"reason. A checkpoint holds the pod's whole memory, secrets included: it is written to disk under " +
-		"/var/lib/zoorik/checkpoints on the two nodes of a move, sent between them over mutual TLS, and imported on " +
-		"the target as a local image in containerd's image store, which is on disk. Every copy is removed " +
-		"when the move ends, whether it succeeds or fails, and the daemon removes any it finds orphaned " +
-		"when it starts. Clients of a moved pod see a pause of seconds and reconnect. It moves a pod only " +
-		"when Zoorik moves it off its node and a warm handover did not. Disconnect removes the daemon, its " +
-		"namespace and its node annotations; the criu binary, /etc/criu/runc.conf and the " +
-		"/var/lib/zoorik/checkpoints directory stay on the nodes, with any checkpoint a move the disconnect " +
-		"cut off left there.")
+		"through the zoorik-runc runtime, at daemon start and again when the node's CRIU, Zoorik's runc " +
+		"wrapper, containerd version or OS image changes. Those pods run the canary program of the daemon's " +
+		"own image as a non-root process with no privilege, no host access and no volume, and open no " +
+		"connection; a deny-all NetworkPolicy isolates them where the cluster enforces NetworkPolicy. They " +
+		"are deleted with their checkpoint when the proof ends, and a failed proof is retried after about 1 " +
+		"to 36 minutes, never in a loop. A node whose canary checkpoints but does not restore is a " +
+		"live-migration source only: no pod moves onto it. Any other node whose proof fails, one whose " +
+		"containerd does not load the zoorik-runc runtime included, stays a normal node that never migrates " +
+		"and names its reason. A checkpoint holds the pod's whole memory, the files its containers wrote and " +
+		"its emptyDir volumes, memory-backed ones included, and so any secrets in them: it is written to disk " +
+		"under /var/lib/zoorik/checkpoints on the two nodes of a move, sent between them over mutual TLS, and " +
+		"restored on the target from those files by the zoorik-runc runtime. Every copy is removed when the " +
+		"move ends, whether it succeeds or fails, and the daemon removes any it finds orphaned when it " +
+		"starts. Clients of a moved pod see a pause, longer when the target machine must first pull the app's " +
+		"images, and reconnect. It moves a pod only when Zoorik moves it off its node and a warm handover did " +
+		"not. Disconnect removes the daemon, its namespace and its node annotations. RuntimeClass zoorik-runc " +
+		"stays in the cluster (a Helm uninstall of the agent deletes it), and the zoorik-runc runtime in " +
+		"containerd's configuration, /usr/local/bin/zoorik-runc, /etc/zoorik/runc-real, the criu binary, " +
+		"/etc/criu and the /var/lib/zoorik/checkpoints directory stay on the nodes, with any checkpoint a " +
+		"move the disconnect cut off left there. Pods a move restored keep running on the zoorik-runc runtime " +
+		"until they are replaced, so remove these only after those pods are gone.")
 }
 
 func removeStaleNodeDaemon(ctx context.Context, out *ui.Printer, target *kube.Target) {
@@ -720,7 +732,8 @@ func printShortPlan(out *ui.Printer, target *kube.Target, summary setup.Summary,
 	out.Section("Agent Setup")
 	adds := "the agent and its pod webhook"
 	if liveMigration {
-		adds = "the agent, its pod webhook and the live-migration daemon (a privileged pod on every node)"
+		adds = "the agent, its pod webhook and the live-migration daemon, a privileged pod that adds the runtime " +
+			"zoorik-runc to each Linux node's containerd and restarts containerd (--verbose prints the details)"
 	}
 	out.Info(fmt.Sprintf("Installs %s into %s: %d objects, needs cluster-admin", adds, target.ContextName,
 		len(summary.Objects)))
