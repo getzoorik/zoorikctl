@@ -20,6 +20,19 @@ const (
 
 	nodeManagerRoleDescription = "Lets the zoorik-agent of one AKS cluster read its agent pools and delete " +
 		"specific machines it has already drained. It cannot create, change or resize a pool."
+
+	spotQuotaRoleDescription = "Lets the zoorik-agent of AKS clusters read a region's compute quotas and usage, the " +
+		"spot vCPU quota among them. It is a read; it changes nothing."
+
+	spotQuotaWhy = "It lets the identity read the region's compute quotas and usage, the spot vCPU quota among " +
+		"them, before Zoorik plans spot machines. It is a read; it changes nothing. Azure offers it only on the " +
+		"subscription, so the assignment is on the subscription."
+
+	spotQuotaLeft = "the rest is set up without it, and the agent cannot read the spot vCPU quota"
+
+	spotQuotaReads = "read the spot vCPU quota and the other compute quotas and usage"
+
+	spotCapacityReads = "read spot vCPU quotas and spot placement scores"
 )
 
 var assignmentRetryMarkers = []string{"PrincipalNotFound", "RoleDefinitionDoesNotExist", "doesn't exist"}
@@ -31,6 +44,8 @@ var nodeManagerActions = []string{
 	"Microsoft.ContainerService/managedClusters/agentPools/deleteMachines/action",
 	"Microsoft.Authorization/permissions/read",
 }
+
+var spotQuotaActions = []string{"Microsoft.Compute/locations/usages/read"}
 
 type azureIdentity struct {
 	ID            string            `json:"id"`
@@ -104,8 +119,12 @@ type customRole struct {
 	actions     []string
 }
 
-var nodeManager = customRole{name: nodeManagerRole, description: nodeManagerRoleDescription,
-	actions: nodeManagerActions}
+var (
+	nodeManager = customRole{name: nodeManagerRole, description: nodeManagerRoleDescription,
+		actions: nodeManagerActions}
+
+	spotQuota = customRole{name: spotQuotaRole, description: spotQuotaRoleDescription, actions: spotQuotaActions}
+)
 
 func (r customRole) document(scopes []string) map[string]any {
 	return map[string]any{
@@ -186,6 +205,10 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
+	quotaExtended, ok := roleToDefine(ctx, runner, &plan, subscription, spotQuota)
+	if !ok {
+		return NodeDeletion{Plan: plan}
+	}
 	legacy := map[string][]string{}
 	for _, role := range legacyNodeRemovalRoles {
 		if chosen.PrincipalID == "" {
@@ -205,7 +228,8 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}
 
 	plan.note("The identity below may read this cluster, its agent pools and their machines, and delete a named " +
-		"machine of one of its agent pools. It cannot create, change or resize a pool.")
+		"machine of one of its agent pools. It cannot create, change or resize a pool. On the subscription it may " +
+		"only read the compute quotas and usage, the spot vCPU quota among them.")
 
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
 		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
@@ -224,6 +248,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 			plan.Steps = append(plan.Steps, legacyAssignmentRemovalStep(runner, cluster, chosen, identityShow, role, ids))
 		}
 	}
+	plan.Steps = append(plan.Steps, spotQuotaSteps(runner, cluster, chosen, identityShow, quotaExtended)...)
 	if chosen.PrincipalID != "" && !spotRoleRemoval(ctx, runner, &plan, cluster, []string{chosen.PrincipalID}) {
 		return NodeDeletion{Plan: plan}
 	}
@@ -265,16 +290,20 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 		}
 		unassign = append(unassign, assignmentRemovalStep(runner, cluster, role, ids))
 	}
-	spotHeld, err := spotCapacityAssignments(ctx, runner, subscription, holders)
-	if err != nil {
-		plan.block("Azure would not list the role assignments on subscription "+subscription+": "+err.Error(),
-			"Check that your sign-in may read them, and run this disconnect again. Nothing has been changed.")
-		return
-	}
-	if len(spotHeld) > 0 {
-		plan.Found = append(plan.Found, fmt.Sprintf("%d assignment(s) of \"%s\" on subscription %s held by the "+
-			"agent's identity", len(spotHeld), spotCapacityRole, subscription))
-		plan.Steps = append(plan.Steps, spotCapacityRemovalStep(runner, subscription, holders, spotHeld))
+	for _, read := range []struct{ role, reads string }{{spotQuotaRole, spotQuotaReads},
+		{spotCapacityRole, spotCapacityReads}} {
+		held, err := subscriptionAssignments(ctx, runner, subscription, read.role, holders)
+		if err != nil {
+			plan.block("Azure would not list the role assignments on subscription "+subscription+": "+err.Error(),
+				"Check that your sign-in may read them, and run this disconnect again. Nothing has been changed.")
+			return
+		}
+		if len(held) > 0 {
+			plan.Found = append(plan.Found, fmt.Sprintf("%d assignment(s) of \"%s\" on subscription %s held by the "+
+				"agent's identity", len(held), read.role, subscription))
+			plan.Steps = append(plan.Steps, subscriptionAssignmentRemovalStep(runner, subscription, read.role,
+				read.reads, holders, held))
+		}
 	}
 	plan.Steps = append(plan.Steps, unassign...)
 
@@ -282,7 +311,7 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group", group,
 		"--name", name, "-o", "json")
 	var found azureIdentity
-	err = runner.JSON(ctx, identityShow, &found)
+	err := runner.JSON(ctx, identityShow, &found)
 	switch {
 	case NotFound(err):
 		plan.Found = append(plan.Found, "No managed identity "+name+" in "+group)
@@ -302,7 +331,8 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 			clusterTagValue(cluster.ID()))
 		plan.Steps = append(plan.Steps, ownIdentityRemoval(runner, cluster, name, identityShow)...)
 	}
-	for _, role := range append(append([]string{nodeManagerRole}, legacyNodeRemovalRoles...), spotCapacityRole) {
+	for _, role := range append(append([]string{nodeManagerRole}, legacyNodeRemovalRoles...), spotQuotaRole,
+		spotCapacityRole) {
 		definitions, err := customRoles(ctx, runner, subscription, role)
 		if err != nil {
 			plan.block("Azure would not list the role \""+role+"\": "+err.Error(),
@@ -347,12 +377,12 @@ func otherAssignments(ctx context.Context, runner *Runner, cluster AzureCluster,
 	return others
 }
 
-func spotCapacityAssignments(ctx context.Context, runner *Runner, subscription string, holders []string) (
+func subscriptionAssignments(ctx context.Context, runner *Runner, subscription, role string, holders []string) (
 	[]string, error) {
 	if len(holders) == 0 {
 		return nil, nil
 	}
-	assignments, err := assignmentsAt(ctx, runner, subscription, "/subscriptions/"+subscription, spotCapacityRole)
+	assignments, err := assignmentsAt(ctx, runner, subscription, "/subscriptions/"+subscription, role)
 	if err != nil {
 		return nil, err
 	}
@@ -365,17 +395,17 @@ func spotCapacityAssignments(ctx context.Context, runner *Runner, subscription s
 	return ids, nil
 }
 
-func spotCapacityRemovalStep(runner *Runner, subscription string, holders, idsAtPlan []string) Step {
+func subscriptionAssignmentRemovalStep(runner *Runner, subscription, role, reads string,
+	holders, idsAtPlan []string) Step {
 	assigned := func(ctx context.Context) ([]string, error) {
-		return spotCapacityAssignments(ctx, runner, subscription, holders)
+		return subscriptionAssignments(ctx, runner, subscription, role, holders)
 	}
-	cleanup := &lockedCleanup{what: "The \"" + spotCapacityRole + "\" role assignment of the agent's identity on " +
+	cleanup := &lockedCleanup{what: "The \"" + role + "\" role assignment of the agent's identity on " +
 		"subscription " + subscription}
 	return Step{
-		Title: "Remove the \"" + spotCapacityRole + "\" assignment of the agent's identity on subscription " +
-			subscription,
-		Why: "It let the identity read spot vCPU quotas and spot placement scores in this subscription; it was " +
-			"made for the agent. Other clusters' assignments of the role stay.",
+		Title: "Remove the \"" + role + "\" assignment of the agent's identity on subscription " + subscription,
+		Why: "It let the identity " + reads + " in this subscription; it was made for the agent. Other clusters' " +
+			"assignments of the role stay.",
 		Commands: []string{unassignCommand(subscription, idsAtPlan).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			ids, err := assigned(ctx)
@@ -395,14 +425,15 @@ func spotCapacityRemovalStep(runner *Runner, subscription string, holders, idsAt
 
 func spotRoleRemoval(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, holders []string) bool {
 	subscription := cluster.Subscription
-	held, err := spotCapacityAssignments(ctx, runner, subscription, holders)
+	held, err := subscriptionAssignments(ctx, runner, subscription, spotCapacityRole, holders)
 	if err != nil {
 		plan.block("Azure would not list the role assignments on subscription "+subscription+": "+err.Error(),
 			"Check that your sign-in may read them, and run this again. Nothing has been changed.")
 		return false
 	}
 	if len(held) > 0 {
-		plan.Steps = append(plan.Steps, spotCapacityRemovalStep(runner, subscription, holders, held))
+		plan.Steps = append(plan.Steps, subscriptionAssignmentRemovalStep(runner, subscription, spotCapacityRole,
+			spotCapacityReads, holders, held))
 	}
 	definitions, err := customRoles(ctx, runner, subscription, spotCapacityRole)
 	if err != nil {
@@ -956,6 +987,118 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 		},
 		Kept:     cleanup.kept,
 		Leftover: cleanup.leftover,
+	}
+}
+
+func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
+	extended *roleDefinition) []Step {
+	subscription := cluster.Subscription
+	scope := "/subscriptions/" + subscription
+	ready := func(ctx context.Context) (bool, error) {
+		return customRoleReady(ctx, runner, subscription, spotQuotaRole, spotQuotaActions)
+	}
+	title := "Define the role \"" + spotQuotaRole + "\" in subscription " + subscription
+	define := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
+		spotQuota.definition(subscription), "-o", "none")
+	if extended != nil {
+		title = "Make the role \"" + spotQuotaRole + "\" assignable in subscription " + subscription
+		define = Cmd(azureCLI, "role", "definition", "update", "--role-definition",
+			spotQuota.extension(*extended, subscription), "-o", "none")
+	}
+	assign := func(principal, role string) Command {
+		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
+			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
+			role, "--scope", scope, "-o", "none")
+	}
+	principal := principalOf(runner, identityShow)
+	undefined, unassigned := "", ""
+	return []Step{
+		{
+			Title:    title,
+			Why:      spotQuotaWhy,
+			Commands: []string{define.String()},
+			Check:    ready,
+			Apply: func(ctx context.Context, note func(string)) error {
+				present, err := ready(ctx)
+				if err != nil || present {
+					return err
+				}
+				err = runner.Run(ctx, define)
+				exists := stderrHas(err, "RoleDefinitionWithSameNameExists")
+				switch {
+				case stderrHas(err, "AuthorizationFailed"):
+					undefined = "not granted, as your sign-in may not define the role on the subscription; " +
+						spotQuotaLeft
+					return nil
+				case err != nil && !exists:
+					return err
+				}
+				listed, err := roleListed(ctx, note, subscription, ready)
+				switch {
+				case err != nil:
+					return err
+				case listed:
+					return nil
+				case exists:
+					undefined = "not granted, as a role of this name is defined in a subscription your sign-in " +
+						"cannot list; " + spotQuotaLeft
+					return nil
+				}
+				return fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
+					spotQuotaRole, subscription, crdWait)
+			},
+			Kept: func() string { return undefined },
+		},
+		{
+			Title: "Assign \"" + spotQuotaRole + "\" to " + chosen.Name + " on subscription " + subscription,
+			Why:   spotQuotaWhy,
+			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
+				spotQuotaRole).String()},
+			Check: func(ctx context.Context) (bool, error) {
+				present, err := ready(ctx)
+				if err != nil || !present {
+					return false, err
+				}
+				id, err := principal(ctx)
+				if err != nil || id == "" {
+					return false, err
+				}
+				ids, err := roleAssignmentsAt(ctx, runner, subscription, scope, spotQuotaRole, id)
+				if stderrHas(err, "AuthorizationFailed") {
+					return false, nil
+				}
+				return len(ids) > 0, err
+			},
+			Apply: func(ctx context.Context, note func(string)) error {
+				if undefined != "" {
+					unassigned = "not granted, as the role above is not defined"
+					return nil
+				}
+				id, err := principal(ctx)
+				if err != nil {
+					return err
+				}
+				if id == "" {
+					return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
+				}
+				note("assigning; Azure can take a few minutes to see a new identity or role")
+				done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
+					return spotQuota.id(ctx, runner, subscription)
+				}, func(role string) Command { return assign(id, role) })
+				if stderrHas(err, "AuthorizationFailed") {
+					unassigned = "not granted, as your sign-in may not assign it on the subscription; " + spotQuotaLeft
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if !done {
+					return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
+				}
+				return nil
+			},
+			Kept: func() string { return unassigned },
+		},
 	}
 }
 

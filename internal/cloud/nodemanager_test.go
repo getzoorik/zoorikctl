@@ -23,14 +23,16 @@ func intPointer(value int) *int {
 	return &value
 }
 
-func TestNodeRemovalPolicyKeepsFourStatements(t *testing.T) {
+func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
+	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop")
 	var policy struct {
 		Statement []struct {
-			Sid    string `json:"Sid"`
-			Action any    `json:"Action"`
+			Sid      string `json:"Sid"`
+			Action   any    `json:"Action"`
+			Resource any    `json:"Resource"`
 		} `json:"Statement"`
 	}
-	if err := json.Unmarshal([]byte(nodeRemovalPolicy(testEKS, "zoorik-agent-shop")), &policy); err != nil {
+	if err := json.Unmarshal([]byte(document), &policy); err != nil {
 		t.Fatal(err)
 	}
 	var sids []string
@@ -38,9 +40,176 @@ func TestNodeRemovalPolicyKeepsFourStatements(t *testing.T) {
 		sids = append(sids, statement.Sid)
 	}
 	want := []string{"DescribeGroupsAndInstances", "ConfirmOwnGrant", "TerminateInThisClustersGroups",
-		"TerminateInThisClustersNodeGroups"}
+		"TerminateInThisClustersNodeGroups", "ReadSpotQuota"}
 	if !reflect.DeepEqual(sids, want) {
 		t.Fatalf("statements = %v, want %v", sids, want)
+	}
+	quota := policy.Statement[4]
+	if quota.Action != "servicequotas:GetServiceQuota" ||
+		quota.Resource != "arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08" {
+		t.Fatalf("spot quota statement = %+v", quota)
+	}
+	if strings.Contains(document, "GetSpotPlacementScores") {
+		t.Fatal("the policy asks for spot placement scores")
+	}
+}
+
+func TestSpotQuotaRoleOnlyReadsUsages(t *testing.T) {
+	var role struct {
+		Name             string
+		Actions          []string
+		NotActions       []string
+		DataActions      []string
+		NotDataActions   []string
+		AssignableScopes []string
+	}
+	if err := json.Unmarshal([]byte(spotQuota.definition("sub")), &role); err != nil {
+		t.Fatal(err)
+	}
+	if role.Name != "Zoorik Spot Quota Reader v1" ||
+		!reflect.DeepEqual(role.Actions, []string{"Microsoft.Compute/locations/usages/read"}) ||
+		!reflect.DeepEqual(role.AssignableScopes, []string{"/subscriptions/sub"}) ||
+		len(role.NotActions)+len(role.DataActions)+len(role.NotDataActions) != 0 {
+		t.Fatalf("role = %+v", role)
+	}
+}
+
+func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
+	const subscription = "00000000-0000-0000-0000-000000000000"
+	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/" + subscription +
+		"/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+"account show"*) echo '{}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
+"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"identity show"*) echo '{"principalId":"agent"}' ;;
+"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo "${QUOTA_ROLE:-[]}" ;;
+"role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
+*) echo '[]' ;;
+esac`)
+	var ran []Command
+	runner := &Runner{OnRun: func(command Command) { ran = append(ran, command) }}
+	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}
+	grant := PlanNodeDeletionAKS(context.Background(), runner, input)
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	titles := titlesOf(grant.Steps)
+	want := []string{
+		`Define the role "Zoorik Node Manager v1" in subscription ` + subscription,
+		`Assign "Zoorik Node Manager v1" to zoorik-agent-shop on shop only`,
+		`Define the role "Zoorik Spot Quota Reader v1" in subscription ` + subscription,
+		`Assign "Zoorik Spot Quota Reader v1" to zoorik-agent-shop on subscription ` + subscription,
+	}
+	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
+		t.Fatalf("steps = %v, want them to end with %v", titles, want)
+	}
+	assign := grant.Steps[len(grant.Steps)-1]
+	if !strings.HasSuffix(assign.Commands[0], "--scope /subscriptions/"+subscription+" -o none") {
+		t.Fatalf("assignment command = %s", assign.Commands[0])
+	}
+
+	t.Setenv("QUOTA_ROLE", `[{"id":"def-quota","permissions":[{"actions":["Microsoft.Compute/locations/usages/read"]}]}]`)
+	ran = nil
+	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	var created *Command
+	for i := range ran {
+		if strings.Join(ran[i].Args[:3], " ") == "role assignment create" {
+			created = &ran[i]
+		}
+	}
+	if created == nil || argAfter(*created, "--role") != "def-quota" ||
+		argAfter(*created, "--scope") != "/subscriptions/"+subscription ||
+		argAfter(*created, "--assignee-object-id") != "agent" {
+		t.Fatalf("assigned with %v", created)
+	}
+	if kept := assign.Kept(); kept != "" {
+		t.Fatalf("kept = %q", kept)
+	}
+
+	t.Setenv("DENIED", "yes")
+	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatalf("a sign-in that may not assign on the subscription stopped the grant: %v", err)
+	}
+	if kept := assign.Kept(); !strings.HasPrefix(kept, "not granted, as your sign-in may not assign it on the "+
+		"subscription") {
+		t.Fatalf("kept = %q", kept)
+	}
+}
+
+func TestDisconnectRemovesTheSpotQuotaRoleOfThisCluster(t *testing.T) {
+	fakeCLI(t, azureCLI, `
+cluster=/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop
+case "$*" in
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"def-manager"}]' ;;
+"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo '[{"id":"def-quota"}]' ;;
+"role definition list"*"--name Zoorik Spot Capacity Reader v1 "*) echo '[{"id":"def-capacity"}]' ;;
+"role assignment list"*"--scope $cluster --role def-manager "*)
+	echo "[{\"id\":\"as-manager\",\"principalId\":\"agent\",\"scope\":\"$cluster\"}]" ;;
+"role assignment list"*"--scope /subscriptions/sub --role def-quota "*)
+	echo '[{"id":"as-quota","principalId":"agent","scope":"/subscriptions/sub"},
+{"id":"as-other","principalId":"other","scope":"/subscriptions/sub"}]' ;;
+"role assignment list"*"--scope /subscriptions/sub --role def-capacity "*)
+	echo '[{"id":"as-capacity","principalId":"agent","scope":"/subscriptions/sub"}]' ;;
+"role assignment list"*"--role def-quota --all"*) echo "$QUOTA_ALL" ;;
+"identity show"*) echo "ERROR: (ResourceNotFound) was not found" >&2; exit 3 ;;
+*) echo '[]' ;;
+esac`)
+	quotaRemoval := `Remove the "Zoorik Spot Quota Reader v1" assignment of the agent's identity on subscription sub`
+	quotaDeletion := `Delete the role "Zoorik Spot Quota Reader v1"`
+	for _, test := range []struct {
+		name      string
+		all       string
+		deleted   bool
+		otherNote string
+	}{
+		{"only this cluster", `[{"id":"as-quota","principalId":"agent","scope":"/subscriptions/sub"}]`, true, ""},
+		{"another cluster too", `[{"id":"as-quota","principalId":"agent","scope":"/subscriptions/sub"},` +
+			`{"id":"as-other","principalId":"other","scope":"/subscriptions/sub"}]`, false,
+			`The role "Zoorik Spot Quota Reader v1" stays: 1 other assignment(s) in subscription sub still use it.`},
+	} {
+		t.Setenv("QUOTA_ALL", test.all)
+		var ran []Command
+		runner := &Runner{OnRun: func(command Command) { ran = append(ran, command) }}
+		var plan Plan
+		planCleanupAKS(context.Background(), runner, &plan, testAKS, aksCluster{})
+		if len(plan.Blockers) > 0 {
+			t.Fatalf("%s: blocked: %+v", test.name, plan.Blockers)
+		}
+		want := []string{quotaRemoval,
+			`Remove the "Zoorik Spot Capacity Reader v1" assignment of the agent's identity on subscription sub`,
+			`Remove the "Zoorik Node Manager v1" assignments on shop`, `Delete the role "Zoorik Node Manager v1"`}
+		if test.deleted {
+			want = append(want, quotaDeletion)
+		}
+		want = append(want, `Delete the role "Zoorik Spot Capacity Reader v1"`)
+		if got := titlesOf(plan.Steps); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: steps = %v, want %v", test.name, got, want)
+		}
+		if test.otherNote != "" && !slices.Contains(plan.Notes, test.otherNote) {
+			t.Fatalf("%s: notes = %v", test.name, plan.Notes)
+		}
+		removal, removeQuota := plan.Steps[0], "az role assignment delete --subscription sub --ids as-quota -o none"
+		if !reflect.DeepEqual(removal.Commands, []string{removeQuota}) {
+			t.Fatalf("%s: removal = %v", test.name, removal.Commands)
+		}
+		if why := plan.Steps[1].Why; why != "It let the identity read spot vCPU quotas and spot placement scores in "+
+			"this subscription; it was made for the agent. Other clusters' assignments of the role stay." {
+			t.Fatalf("%s: the earlier role's removal says %q", test.name, why)
+		}
+		ran = nil
+		if err := removal.Apply(context.Background(), func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+		if last := ran[len(ran)-1].String(); last != removeQuota {
+			t.Fatalf("%s: removed with %s", test.name, last)
+		}
 	}
 }
 

@@ -380,8 +380,8 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 	case kube.CloudAzure:
 		changes.Disconnect = cloud.PlanDisconnectAKS(ctx, runner, input, recorded, lost)
 		created = "the \"Zoorik Node Manager v1\", \"Zoorik Node Removal v2\" or \"Zoorik Node Removal v1\" role " +
-			"assignments on the cluster, the \"Zoorik Spot Capacity Reader v1\" assignment on its subscription and " +
-			"the managed identity zoorik-agent-<cluster> in its resource group"
+			"assignments on the cluster, the \"Zoorik Spot Quota Reader v1\" or \"Zoorik Spot Capacity Reader v1\" " +
+			"assignments on its subscription and the managed identity zoorik-agent-<cluster> in its resource group"
 	case kube.CloudAWS:
 		changes.Disconnect = cloud.PlanDisconnectEKS(ctx, runner, input, recorded, lost)
 		created = "the inline policy ZoorikNodeRemoval-<cluster>-<hash> on the agent's role and the IAM role " +

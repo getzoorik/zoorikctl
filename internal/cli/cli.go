@@ -264,14 +264,16 @@ CONNECT
              identity zoorik-agent-<cluster> with the federated credential zoorik-agent for
              zoorik-agent/zoorik-agent; defines the role "Zoorik Node Manager v1" (read the cluster,
              its agent pools and machines and its own permissions there; delete machines) and assigns
-             it on this cluster only. It removes the identity's "Zoorik Node Removal v1" and "v2"
-             assignments on the cluster, and its "Zoorik Spot Capacity Reader v1" assignment with
-             that role's definition.
+             it on this cluster only; defines the read-only role "Zoorik Spot Quota Reader v1" (read
+             the region's compute quotas, the spot vCPU quota among them) and assigns it on the
+             subscription, the only scope Azure offers it at. It removes the identity's
+             "Zoorik Node Removal v1" and "v2" assignments on the cluster, and its
+             "Zoorik Spot Capacity Reader v1" assignment with that role's definition.
        EKS   creates the IAM role zoorik-agent-<cluster> (zoorik-agent-<cluster>-<region> when
              another cluster holds that name) whose inline policy ZoorikNodeRemoval-<cluster>-<hash>
-             may describe Auto Scaling groups, instances and their volumes, check its own grant, and
-             terminate an instance only in a group tagged for this cluster, bound with EKS Pod
-             Identity.
+             may describe Auto Scaling groups, instances and their volumes, check its own grant, read
+             the region's spot vCPU quota, and terminate an instance only in a group tagged for this
+             cluster, bound with EKS Pod Identity.
     2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: the
        answer, any blocker, and how every pool is, for disconnect, each system pool's machine size
        among it. A later connect keeps the pool values a yes wrote, and a later yes adds the pools
@@ -375,12 +377,13 @@ DISCONNECT
        current replicas and deleted. It deletes the Recommendation and ActionRequest definitions
        with their records. On a yes, with your own az or aws sign-in, it removes what zoorikctl
        created for the cloud permission. On AKS: the "Zoorik Node Manager v1", "Zoorik Node
-       Removal v2" and "v1" assignments on the cluster, the "Zoorik Spot Capacity Reader v1"
-       assignment of the agent's identity on the subscription, the federated credential and the
-       managed identity zoorik-agent-<cluster>, only when zoorikctl created that identity, and the
-       four roles, unless something else is still assigned them or your sign-in may not delete
-       them. On EKS: the inline policy ZoorikNodeRemoval-<cluster>-<hash>, and the pod identity
-       association and the IAM role zoorik-agent-<cluster>, only when zoorikctl created that role.
+       Removal v2" and "v1" assignments on the cluster, the "Zoorik Spot Quota Reader v1" and
+       "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription,
+       the federated credential and the managed identity zoorik-agent-<cluster>, only when
+       zoorikctl created that identity, and the five roles, unless something else is still
+       assigned them or your sign-in may not delete them. On EKS: the inline policy
+       ZoorikNodeRemoval-<cluster>-<hash>, and the pod identity association and the IAM role
+       zoorik-agent-<cluster>, only when zoorikctl created that role.
        An identity or role zoorikctl did not create keeps everything else it holds. Last, it
        uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.
   When for 20 minutes the machines of step 1 get no closer to Ready, or in step 2 no NodePool,
