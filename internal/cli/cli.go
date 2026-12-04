@@ -182,15 +182,15 @@ PREPARE
 
   The readiness report lists, per node pool, the OS image, kernel, container runtime, kubelet, CPU
   series and architecture, and whether live migration can run there: Linux on amd64 or arm64 with
-  containerd, whatever the OS image, kernel or containerd release. Windows and Fargate nodes are named
-  as unsupported, and nodes on containerd 2.4 or later as live-migration sources only; Zoorik never
-  changes a node's containerd. Once the live-migration daemon runs, each node's own proof (the
-  coral.zoorik.com/live-migration node annotation) decides, including whether the node is a
-  source only: the CRIU placed at /usr/local/bin/criu hashes to the digest the daemon's image
-  carries, and a short-lived Zoorik canary process was checkpointed from one pod and restored into a
-  second through containerd there on the node's current CRIU, containerd and OS image. Where the
-  cluster has no node provisioner, pools that are not ready are yours to move by hand; Zoorik never
-  changes them.
+  containerd, whatever the OS image, kernel or containerd release. Windows and Fargate nodes are
+  named as unsupported, and nodes on containerd 2.4 or later as live-migration sources only. Once
+  the live-migration daemon runs, each node's own proof (the coral.zoorik.com/live-migration node
+  annotation) decides, including whether the node is a source only: the CRIU placed at
+  /usr/local/bin/criu hashes to the digest the daemon's image carries, and a short-lived Zoorik
+  canary process was checkpointed from one pod and restored into a second through Zoorik's
+  zoorik-runc runtime there on the node's current CRIU, runc wrapper, containerd and OS image. Where
+  the cluster has no node provisioner, pools that are not ready are yours to move by hand; Zoorik
+  never changes them.
 
   --kube-context     The kubeconfig context to report on. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
@@ -305,13 +305,17 @@ CONNECT
   --cloud-identity-client-id leaves out the cloud permission. A local cluster gets no question.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
-  DaemonSet zoorik-node in the namespace zoorik-node, a privileged pod on every node that places one
-  file, a static CRIU Zoorik builds from pinned upstream source, at /usr/local/bin/criu (no packages
-  are installed) and can checkpoint and restore containers. Each node proves itself before it is
+  DaemonSet zoorik-node in the namespace zoorik-node, a privileged pod on each Linux node (not on
+  Fargate, EKS Auto Mode or virtual nodes). It places a static CRIU Zoorik builds from pinned
+  upstream source at /usr/local/bin/criu and Zoorik's runc wrapper at /usr/local/bin/zoorik-runc,
+  adds a second runtime, zoorik-runc, to containerd and restarts containerd to load it (no packages
+  are installed), and can checkpoint and restore containers. Each node proves itself before it is
   used: a short-lived canary process in the zoorik-node namespace is checkpointed from one pod and
-  restored into a second, at daemon start and again when the node's CRIU, containerd or OS image
-  changes (a failed proof is retried after about 1 to 36 minutes). Connect prints what it does
-  before anything is applied. A later connect whose token was opened without it removes it.
+  restored into a second, at daemon start and again when the node's CRIU, runc wrapper, containerd
+  or OS image changes (a failed proof is retried after about 1 to 36 minutes). Connect prints what
+  it does before anything is applied. A later connect whose token was opened without it removes the
+  daemon, its grants and its namespace; RuntimeClass zoorik-runc, its node annotations and what the
+  daemon placed on the nodes stay.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,
@@ -390,9 +394,12 @@ DISCONNECT
   The zoorik-agent namespace stays while Zoorik could not be reached or the cloud changes are not
   undone: it holds the key and the settings a rerun needs, and the connect record until the node
   pools are back. Running the same command again resumes where a run stopped.
-  These stay: Node Auto Provisioning or Karpenter, workload identity and the OIDC issuer on AKS,
-  the Pod Identity Agent on EKS, and the sizes and notes Zoorik set on pods that were not
-  restarted, until those pods are replaced.
+  These stay: Node Auto Provisioning or Karpenter, workload identity and the OIDC issuer on AKS, the
+  Pod Identity Agent on EKS, the sizes and notes Zoorik set on pods that were not restarted (until
+  those pods are replaced) and, where the live-migration daemon ran, the runtime and files the
+  daemon placed on the nodes and RuntimeClass zoorik-runc (a Helm uninstall deletes it). Pods a live
+  move restored keep running on that runtime until they are replaced, so remove those only after
+  those pods are gone.
 
   --kube-context     The kubeconfig context to disconnect. Without it, the current context.
   --yes, -y          Answer yes to the cloud question without asking.

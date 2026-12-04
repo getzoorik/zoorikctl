@@ -24,7 +24,10 @@ const (
 
 	disconnectSteps = "zoorikctl puts each node pool back as connect found it, turns the built-in pools back on if " +
 		"they were on, and waits for their machines. Then Zoorik removes its pools, and zoorikctl removes the lock, " +
-		"the copy-first gate, the agent and Zoorik's cloud access. Node auto provisioning (Karpenter) stays installed."
+		"the copy-first gate, the agent and Zoorik's cloud access. Node auto provisioning (Karpenter) stays installed. " +
+		"Where the live-migration daemon ran, the runtime and files it placed on the nodes stay, and RuntimeClass " +
+		"zoorik-runc unless a Helm uninstall deletes it; pods a live move restored keep running on that runtime " +
+		"until they are replaced, so remove those only after those pods are gone."
 
 	disconnectStepsAKS = "AKS refuses the cluster autoscaler while node auto provisioning is on, so each node pool " +
 		"gets its machine count back with its autoscaler off, and node auto provisioning adds machines in its place."
