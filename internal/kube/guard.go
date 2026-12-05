@@ -15,32 +15,10 @@ import (
 const (
 	GuardNamespace = "zoorik-guard"
 
-	GuardScanningGrant = "guard-scanning"
-
-	GuardGrant = "guard"
-
 	AgentGuardRegistryKey = "guardRegistry"
 
 	dockerHubRegistry = "docker.io"
 )
-
-func WithoutGuardGrants(docs []setup.Document, scanning, fixing bool) []setup.Document {
-	kept := make([]setup.Document, 0, len(docs))
-	for _, doc := range docs {
-		switch doc.GetLabels()[GrantLabel] {
-		case GuardScanningGrant:
-			if !scanning {
-				continue
-			}
-		case GuardGrant:
-			if !fixing {
-				continue
-			}
-		}
-		kept = append(kept, doc)
-	}
-	return kept
-}
 
 func RenderGuardFixing(docs []setup.Document) {
 	for _, object := range docs {

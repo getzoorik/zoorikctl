@@ -321,20 +321,24 @@ CONNECT
   daemon placed on the nodes stay.
 
   Guard. Guard finds known flaws in the images your pods run and, when you let it, fixes them: it
-  patches a flawed image, pushes the patched copy to a registry you own, and moves the app's pods
-  onto it, a new copy first. Image contents stay with you; Zoorik gets only the image names and
-  what Guard finds. Guard is off unless you turn it on.
+  patches a flawed image, pushes the patched copy to a registry you own, and moves one of the app's
+  pods onto it first. Only if that pod passes Guard's check do the rest follow; if it fails, Guard
+  goes back by itself. Image contents stay with you; Zoorik gets only the image names and what
+  Guard finds. Guard is off unless you turn it on.
   --guard-scanning   Turn on Guard's scanning. The agent gets the right to run Guard's scan pods
                      in the namespace zoorik-guard, at the restricted Pod Security level. In the
                      cloud, the agent's identity may pull images from the registries your running
                      pods' images come from: on AKS the role AcrPull on each such Azure container
                      registry, on EKS an inline policy that may read those ECR repositories.
   --guard            Also let Guard fix what it finds. It turns on --guard-scanning and needs
-                     --guard-registry. The agent gets the right to check a pod with a dry run and
-                     to evict and delete pods; zoorik-guard is set to the privileged Pod Security
-                     level, as the patch pods build images there. In the cloud, the agent's
-                     identity may also push to the Guard registry: on AKS the role AcrPush on it,
-                     on EKS the right to create repositories and push images under guard/ in it.
+                     --guard-registry. The agent gets the right to create a pod as a dry run, to
+                     evict and delete pods, to get, list and watch PodMonitors and ServiceMonitors
+                     (in monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed
+                     Prometheus) and to get and list Flagger canaries; zoorik-guard is set to the
+                     privileged Pod Security level, as the patch pods build images there. In the
+                     cloud, the agent's identity may also push to the Guard registry: on AKS the
+                     role AcrPush on it, on EKS the right to create repositories and push images
+                     under guard/ in it.
   --guard-registry   The registry Guard pushes patched images to, one the cluster already pulls
                      from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
                      registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go

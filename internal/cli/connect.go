@@ -156,7 +156,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	out.Section("API Verification")
 	spinner := out.Spin("Verifying the connect token...")
 	client := api.New(baseURL, options.ConnectToken)
-	install, err := client.FetchAgentSetup(ctx)
+	guardLanes := ""
+	switch {
+	case options.Guard:
+		guardLanes = api.GuardFixing
+	case options.GuardScanning:
+		guardLanes = api.GuardScanning
+	}
+	install, err := client.FetchAgentSetup(ctx, guardLanes)
 	if err != nil {
 		spinner.Fail("Connect token could not be verified")
 		return err
@@ -172,7 +179,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	docs = kube.WithoutGuardGrants(docs, options.GuardScanning, options.Guard)
 	if options.Guard {
 		kube.RenderGuardFixing(docs)
 		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)

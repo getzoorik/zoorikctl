@@ -13,47 +13,15 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/setup"
 )
 
-func guardDoc(kind, name, grant string) setup.Document {
-	doc := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind,
+func guardDoc(kind, name string) setup.Document {
+	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind,
 		"metadata": map[string]any{"name": name}}}
-	if grant != "" {
-		doc.SetLabels(map[string]string{GrantLabel: grant})
-	}
-	return doc
-}
-
-func guardDocNames(docs []setup.Document) []string {
-	names := make([]string, 0, len(docs))
-	for _, doc := range docs {
-		names = append(names, doc.GetName())
-	}
-	return names
-}
-
-func TestWithoutGuardGrantsKeepsOnlyTheLanesTurnedOn(t *testing.T) {
-	docs := []setup.Document{guardDoc("ClusterRole", "agent", ""),
-		guardDoc("Namespace", GuardNamespace, GuardScanningGrant),
-		guardDoc("ClusterRole", "fixing", GuardGrant),
-		guardDoc("ClusterRole", "nodes", NodeManagerGrant)}
-	for _, test := range []struct {
-		scanning, fixing bool
-		want             []string
-	}{
-		{false, false, []string{"agent", "nodes"}},
-		{true, false, []string{"agent", GuardNamespace, "nodes"}},
-		{true, true, []string{"agent", GuardNamespace, "fixing", "nodes"}},
-	} {
-		if got := guardDocNames(WithoutGuardGrants(docs, test.scanning, test.fixing)); !reflect.DeepEqual(got,
-			test.want) {
-			t.Fatalf("scanning=%v fixing=%v kept %v, want %v", test.scanning, test.fixing, got, test.want)
-		}
-	}
 }
 
 func TestRenderGuardFixingMakesTheNamespacePrivileged(t *testing.T) {
-	namespace := guardDoc("Namespace", GuardNamespace, GuardScanningGrant)
-	namespace.SetLabels(map[string]string{GrantLabel: GuardScanningGrant, PodSecurityEnforceLabel: "restricted"})
-	other := guardDoc("Namespace", AgentNamespace, "")
+	namespace := guardDoc("Namespace", GuardNamespace)
+	namespace.SetLabels(map[string]string{PodSecurityEnforceLabel: "restricted"})
+	other := guardDoc("Namespace", AgentNamespace)
 	RenderGuardFixing([]setup.Document{namespace, other})
 	if got := namespace.GetLabels()[PodSecurityEnforceLabel]; got != PodSecurityPrivileged {
 		t.Fatalf("%s enforce = %q", GuardNamespace, got)
