@@ -12,7 +12,11 @@ import (
 const GrantLabel = ZoorikKeyPrefix + "grant"
 
 func NodeDaemonInstalled(ctx context.Context, target *Target) (bool, error) {
-	namespace, err := target.Clientset.CoreV1().Namespaces().Get(ctx, NodeDaemonNamespace, metav1.GetOptions{})
+	return zoorikNamespace(ctx, target, NodeDaemonNamespace)
+}
+
+func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, error) {
+	namespace, err := target.Clientset.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}

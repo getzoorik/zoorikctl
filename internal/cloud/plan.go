@@ -169,6 +169,7 @@ type Input struct {
 type purpose struct {
 	aim     string
 	allowed string
+	gives   string
 	removal bool
 }
 
@@ -177,7 +178,7 @@ var (
 
 	aksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create managed identities, " +
 		"custom roles and role assignments in the cluster's subscription (Owner, or Contributor with User Access " +
-		"Administrator)"}
+		"Administrator)", gives: "node removal"}
 
 	aksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update the cluster and its agent pools and delete managed identities and role assignments in " +
@@ -188,7 +189,14 @@ var (
 		"Scaling groups"}
 
 	eksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create IAM roles and EKS pod " +
-		"identity associations in the cluster's account"}
+		"identity associations in the cluster's account", gives: "node removal"}
+
+	aksGuard = purpose{aim: "Guard cannot get its registry access", allowed: "create managed identities in the " +
+		"cluster's subscription and role assignments on its container registries (Owner, or Contributor with User " +
+		"Access Administrator)", gives: "registry access"}
+
+	eksGuard = purpose{aim: "Guard cannot get its registry access", allowed: "create IAM roles, their inline " +
+		"policies and EKS pod identity associations in the cluster's account", gives: "registry access"}
 
 	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update the cluster, its node groups and Auto Scaling groups and delete IAM roles and EKS pod " +
