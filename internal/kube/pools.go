@@ -25,7 +25,7 @@ const (
 	flagTrue        = "true"
 )
 
-var coralNamespaces = map[string]bool{AgentNamespace: true, NodeDaemonNamespace: true}
+var coralNamespaces = map[string]bool{AgentNamespace: true, NodeDaemonNamespace: true, GuardNamespace: true}
 
 type coralPool struct {
 	name     string

@@ -67,6 +67,7 @@ type roleAssignment struct {
 	PrincipalID   string `json:"principalId"`
 	PrincipalType string `json:"principalType"`
 	Scope         string `json:"scope"`
+	Description   string `json:"description"`
 }
 
 type rolePermission struct {
@@ -154,11 +155,17 @@ func (r customRole) id(ctx context.Context, runner *Runner, subscription string)
 	return customRoleID(ctx, runner, subscription, r.name, r.actions)
 }
 
-func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
-	plan := Plan{Cloud: kube.CloudAzure, Provisioner: PermissionTitle, Credential: "your Azure CLI sign-in (az)"}
-	cluster, shown, showCommand, ok := signInAKS(ctx, runner, &plan, input, aksNodeDeletion)
+type agentIdentity struct {
+	cluster AzureCluster
+	chosen  azureIdentity
+	show    Command
+	steps   []Step
+}
+
+func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentIdentity, bool) {
+	cluster, shown, showCommand, ok := signInAKS(ctx, runner, plan, input, p)
 	if !ok {
-		return NodeDeletion{Plan: plan}
+		return agentIdentity{}, false
 	}
 	subscription := cluster.Subscription
 	issuer := shown.issuer()
@@ -170,7 +177,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		if !strings.Contains(string(help), enableWorkloadIdentityFlag) {
 			plan.block("This Azure CLI cannot turn on workload identity: `az aks update` has no "+
 				enableWorkloadIdentityFlag+".", azureUpgrade()+" and run this again. Nothing has been changed.")
-			return NodeDeletion{Plan: plan}
+			return agentIdentity{}, false
 		}
 	}
 
@@ -179,14 +186,14 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		&identities); err != nil {
 		plan.block("Azure would not list the managed identities of subscription "+subscription+": "+err.Error(),
 			"Check that your sign-in may read them, and run this again. Nothing has been changed.")
-		return NodeDeletion{Plan: plan}
+		return agentIdentity{}, false
 	}
 	name := boundedName(agentIdentityPrefix, cluster.Name, azureIdentityNameLimit)
 	chosen := azureIdentity{Name: name, ResourceGroup: cluster.ResourceGroup}
 	own, ownFound := findIdentity(identities, name, cluster.ResourceGroup)
 	reused := false
 	if issuer != "" {
-		trusted, found, passed := trustedIdentity(ctx, runner, cluster, issuer, identities, input.Occupant)
+		trusted, found, passed := trustedIdentity(ctx, runner, cluster, issuer, identities, input.Occupant, p.gives)
 		plan.Found = append(plan.Found, passed...)
 		if found {
 			chosen, reused = trusted, true
@@ -195,11 +202,46 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		}
 	}
 	if !reused && ownFound {
-		if !ownIdentityUsable(ctx, runner, &plan, cluster, own, issuer) {
-			return NodeDeletion{Plan: plan}
+		if !ownIdentityUsable(ctx, runner, plan, cluster, own, issuer, p.gives) {
+			return agentIdentity{}, false
 		}
 		chosen = own
 	}
+
+	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
+		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
+	var steps []Step
+	if !trusting {
+		steps = append(steps, workloadIdentityStep(runner, cluster, shown, showCommand))
+	}
+	if !reused {
+		steps = append(steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
+			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
+	}
+	return agentIdentity{cluster: cluster, chosen: chosen, show: identityShow, steps: steps}, true
+}
+
+func (a agentIdentity) bind(runner *Runner) func(ctx context.Context) (Binding, error) {
+	return func(ctx context.Context) (Binding, error) {
+		var bound azureIdentity
+		if err := runner.JSON(ctx, a.show, &bound); err != nil {
+			return Binding{}, err
+		}
+		if bound.ClientID == "" {
+			return Binding{}, fmt.Errorf("Azure reports no client id for the managed identity %s", a.chosen.Name)
+		}
+		return Binding{Identity: bound.ClientID, Via: ViaAzureWorkloadIdentity, Annotate: true}, nil
+	}
+}
+
+func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: PermissionTitle, Credential: "your Azure CLI sign-in (az)"}
+	agent, ok := agentIdentityAKS(ctx, runner, &plan, input, aksNodeDeletion)
+	if !ok {
+		return NodeDeletion{Plan: plan}
+	}
+	cluster, chosen, identityShow := agent.cluster, agent.chosen, agent.show
+	subscription := cluster.Subscription
 
 	extended, ok := roleToDefine(ctx, runner, &plan, subscription, nodeManager)
 	if !ok {
@@ -231,16 +273,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		"machine of one of its agent pools. It cannot create, change or resize a pool. On the subscription it may " +
 		"only read the compute quotas and usage, the spot vCPU quota among them.")
 
-	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
-		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
-	if !trusting {
-		plan.Steps = append(plan.Steps, workloadIdentityStep(runner, cluster, shown, showCommand))
-	}
-	if !reused {
-		plan.Steps = append(plan.Steps,
-			identityStep(runner, cluster, chosen, shown.Location, identityShow),
-			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
-	}
+	plan.Steps = append(plan.Steps, agent.steps...)
 	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, extended),
 		roleAssignmentStep(runner, cluster, chosen, identityShow))
 	for _, role := range legacyNodeRemovalRoles {
@@ -253,16 +286,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		return NodeDeletion{Plan: plan}
 	}
 
-	return NodeDeletion{Plan: plan, Bind: func(ctx context.Context) (Binding, error) {
-		var bound azureIdentity
-		if err := runner.JSON(ctx, identityShow, &bound); err != nil {
-			return Binding{}, err
-		}
-		if bound.ClientID == "" {
-			return Binding{}, fmt.Errorf("Azure reports no client id for the managed identity %s", chosen.Name)
-		}
-		return Binding{Identity: bound.ClientID, Via: ViaAzureWorkloadIdentity, Annotate: true}, nil
-	}}
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
 
 func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, shown aksCluster) {
@@ -306,6 +330,9 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 		}
 	}
 	plan.Steps = append(plan.Steps, unassign...)
+	if !planGuardCleanupAKS(ctx, runner, plan, cluster) {
+		return
+	}
 
 	name := boundedName(agentIdentityPrefix, cluster.Name, azureIdentityNameLimit)
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group", group,
@@ -677,11 +704,11 @@ func aksTargetMismatch(ctx context.Context, target *kube.Target, cluster AzureCl
 }
 
 func ownIdentityUsable(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, own azureIdentity,
-	issuer string) bool {
+	issuer, gives string) bool {
 	tag := clusterTagValue(cluster.ID())
 	if !taggedFor(tagValue(own.Tags, clusterTag), cluster.ID()) {
 		plan.block("A managed identity named "+own.Name+" already exists in "+own.ResourceGroup+" without the tag "+
-			clusterTag+"="+tag+", so zoorikctl did not create it and will not give it node removal.",
+			clusterTag+"="+tag+", so zoorikctl did not create it and will not give it "+gives+".",
 			"Check what it is for. If the agent should use it, remove its other role assignments and federated "+
 				"credentials and tag it "+clusterTag+"="+tag+"; otherwise delete or rename it. Then run this again. "+
 				"Nothing has been changed.")
@@ -702,8 +729,8 @@ func ownIdentityUsable(ctx context.Context, runner *Runner, plan *Plan, cluster 
 		others = append(others, trusteeOf(credential))
 	}
 	if len(others) > 0 {
-		plan.block("The managed identity "+own.Name+" also trusts "+strings.Join(others, "; ")+", so node removal "+
-			"given to it would reach them too.",
+		plan.block("The managed identity "+own.Name+" also trusts "+strings.Join(others, "; ")+", so "+gives+
+			" given to it would reach them too.",
 			"Remove those federated credentials from "+own.Name+", or delete the identity, and run this again. "+
 				"Nothing has been changed.")
 		return false
@@ -757,7 +784,7 @@ func identityStep(runner *Runner, cluster AzureCluster, chosen azureIdentity, lo
 	}
 	return Step{
 		Title: "Create the managed identity " + chosen.Name + " in " + chosen.ResourceGroup,
-		Why: "The identity the agent removes drained nodes with. It holds no role until the steps below, and the " +
+		Why: "The identity the agent signs in to Azure with. It holds no role until the steps below, and the " +
 			"tag " + clusterTag + "=" + tag + " lets disconnect find it.",
 		Commands: []string{create.String()},
 		Check:    exists,
@@ -1132,7 +1159,7 @@ func principalOf(runner *Runner, identityShow Command) func(ctx context.Context)
 }
 
 func trustedIdentity(ctx context.Context, runner *Runner, cluster AzureCluster, issuer string,
-	identities []azureIdentity, occupant string) (azureIdentity, bool, []string) {
+	identities []azureIdentity, occupant, gives string) (azureIdentity, bool, []string) {
 	var candidates []azureIdentity
 	seen := map[string]bool{}
 	add := func(identity azureIdentity) {
@@ -1180,7 +1207,7 @@ func trustedIdentity(ctx context.Context, runner *Runner, cluster AzureCluster, 
 		if len(others) > 0 {
 			passed = append(passed, "Managed identity "+candidate.Name+" in "+candidate.ResourceGroup+" trusts "+
 				kube.AgentNamespace+"/"+kube.AgentServiceAccount+" on this cluster but also "+strings.Join(others, "; ")+
-				", so node removal is not added to it")
+				", so "+gives+" is not added to it")
 			continue
 		}
 		return candidate, true, passed
@@ -1275,29 +1302,8 @@ func roleToDefine(ctx context.Context, runner *Runner, plan *Plan, subscription 
 }
 
 func definedElsewhere(ctx context.Context, runner *Runner, subscription, role string) (roleDefinition, bool) {
-	var accounts []struct {
-		ID       string `json:"id"`
-		TenantID string `json:"tenantId"`
-		State    string `json:"state"`
-	}
-	if runner.JSON(ctx, Cmd(azureCLI, "account", "list", "-o", "json"), &accounts) != nil {
-		return roleDefinition{}, false
-	}
-	tenant := ""
-	for _, account := range accounts {
-		if strings.EqualFold(account.ID, subscription) {
-			tenant = account.TenantID
-		}
-	}
-	if tenant == "" {
-		return roleDefinition{}, false
-	}
-	for _, account := range accounts {
-		if strings.EqualFold(account.ID, subscription) || !strings.EqualFold(account.TenantID, tenant) ||
-			!strings.EqualFold(account.State, "Enabled") {
-			continue
-		}
-		definitions, err := customRoles(ctx, runner, account.ID, role)
+	for _, other := range tenantSubscriptions(ctx, runner, subscription)[1:] {
+		definitions, err := customRoles(ctx, runner, other, role)
 		if err != nil {
 			continue
 		}
@@ -1308,6 +1314,34 @@ func definedElsewhere(ctx context.Context, runner *Runner, subscription, role st
 		}
 	}
 	return roleDefinition{}, false
+}
+
+func tenantSubscriptions(ctx context.Context, runner *Runner, subscription string) []string {
+	subscriptions := []string{subscription}
+	var accounts []struct {
+		ID       string `json:"id"`
+		TenantID string `json:"tenantId"`
+		State    string `json:"state"`
+	}
+	if runner.JSON(ctx, Cmd(azureCLI, "account", "list", "-o", "json"), &accounts) != nil {
+		return subscriptions
+	}
+	tenant := ""
+	for _, account := range accounts {
+		if strings.EqualFold(account.ID, subscription) {
+			tenant = account.TenantID
+		}
+	}
+	if tenant == "" {
+		return subscriptions
+	}
+	for _, account := range accounts {
+		if !strings.EqualFold(account.ID, subscription) && strings.EqualFold(account.TenantID, tenant) &&
+			strings.EqualFold(account.State, "Enabled") {
+			subscriptions = append(subscriptions, account.ID)
+		}
+	}
+	return subscriptions
 }
 
 func blockCustomRole(plan *Plan, role string, actions []string, definition roleDefinition) bool {

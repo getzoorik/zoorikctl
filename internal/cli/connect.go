@@ -32,6 +32,9 @@ type connectOptions struct {
 	ClusterResourceGiven bool
 	CloudIdentity        string
 	WebhookHostNetwork   bool
+	GuardScanning        bool
+	Guard                bool
+	GuardRegistry        string
 	Verbose              bool
 }
 
@@ -61,6 +64,14 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 			"removes nodes with")
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
 		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
+	set.BoolVar(&options.GuardScanning, "guard-scanning", false,
+		"let Guard scan the images your pods run for known flaws")
+	set.BoolVar(&options.Guard, "guard", false,
+		"let Guard also patch flawed images and move pods onto them; turns on --guard-scanning and needs "+
+			"--guard-registry")
+	set.StringVar(&options.GuardRegistry, "guard-registry", "",
+		"the registry Guard pushes patched images to: <name>.azurecr.io[/path] or "+
+			"<account>.dkr.ecr.<region>.amazonaws.com[/path]")
 	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
 	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
@@ -75,6 +86,15 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		return nil, usageError(set.Name(), fmt.Sprintf("--cloud-identity-client-id=%q is neither an Azure "+
 			"managed identity's client id (a GUID) nor an IAM role ARN "+
 			"(arn:aws:iam::<account>:role/<name>).", options.CloudIdentity))
+	}
+	if options.Guard {
+		options.GuardScanning = true
+		options.GuardRegistry = strings.Trim(strings.ToLower(strings.TrimSpace(options.GuardRegistry)), "/")
+		if cloud.GuardRegistryCloud(options.GuardRegistry) == "" {
+			return nil, usageError(set.Name(), fmt.Sprintf("--guard needs --guard-registry, the registry Guard "+
+				"pushes patched images to: an Azure container registry (<name>.azurecr.io[/path]) or an ECR "+
+				"registry (<account>.dkr.ecr.<region>.amazonaws.com[/path]); got %q.", options.GuardRegistry))
+		}
 	}
 	options.ClusterResourceID = strings.TrimSpace(options.ClusterResourceID)
 	options.ClusterResourceGiven = options.ClusterResourceID != ""
@@ -152,6 +172,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	docs = kube.WithoutGuardGrants(docs, options.GuardScanning, options.Guard)
+	if options.Guard {
+		kube.RenderGuardFixing(docs)
+		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)
+	}
 	if name := clusterNameFor(options, target); name != "" {
 		setAgentConfig(docs, kube.AgentClusterNameKey, name)
 	}
@@ -187,6 +212,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if out.Quiet() {
 		printShortPlan(out, target, summary, liveMigration)
 	}
+	printGuardPlan(out, options)
 
 	out.Section("Cluster Access")
 	connecting := "Connecting to " + target.ServerURL + "..."
@@ -248,15 +274,23 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager)
+	if err != nil {
+		return err
+	}
+	binding := manager.binding
+	if binding == nil {
+		binding = guard.binding
+	}
 	if !manager.grantKept {
 		docs = kube.WithoutNodeManagerGrant(docs)
 		summary = setup.Summarize(docs)
 	}
 	switch {
-	case manager.binding != nil && manager.binding.Annotate:
-		bindCloudIdentity(docs, manager.binding.Identity)
-		options.CloudIdentity = manager.binding.Identity
-	case manager.binding == nil && occupant.Present:
+	case binding != nil && binding.Annotate:
+		bindCloudIdentity(docs, binding.Identity)
+		options.CloudIdentity = binding.Identity
+	case binding == nil && occupant.Present:
 		if kept := keptCloudIdentity(options, occupant); kept != "" {
 			bindCloudIdentity(docs, kept)
 			options.CloudIdentity = kept
@@ -295,7 +329,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		out.Raw(strings.TrimRight(rendered, "\n"))
 		return nil
 	}
-	if manager.binding != nil && !manager.binding.Annotate && occupant.CloudIdentityClientID != "" {
+	if binding != nil && !binding.Annotate && occupant.CloudIdentityClientID != "" {
 		if err := kube.RemoveCloudIdentityAnnotations(ctx, target); err != nil {
 			return refusal.Wrap(refusal.CodeApply, err,
 				"The existing install's cloud identity could not be removed from its service account.",
@@ -348,6 +382,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	pruned := pruneStaleGrants(ctx, out, target, docs)
 	pruneStaleObjects(ctx, out, target, docs)
+	if !options.GuardScanning && pruned {
+		removeStaleGuard(ctx, out, target)
+	}
 	if !liveMigration {
 		if pruned {
 			removeStaleNodeDaemon(ctx, out, target)
@@ -369,8 +406,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
-	if manager.binding != nil {
-		if err := ensureCredentialsInjected(ctx, out, target, *manager.binding, false, agentWait,
+	if binding != nil {
+		if err := ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
 		}
@@ -401,7 +438,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	manager.finish(ctx, out, target, install.ExpiresAt)
 	warnings.flush()
 
-	printComplete(out, options, target, summary, status, manager.unfinished)
+	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished)
 	printLeftovers(out, manager.leftovers())
 	return nil
 }

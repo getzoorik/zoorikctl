@@ -163,6 +163,7 @@ USAGE
                             [--cluster-name=<name>] [--cluster-resource-id=<arm-id|eks-arn>]
                             [--cloud-identity-client-id=<client-id|role-arn>]
                             [--webhook-host-network]
+                            [--guard-scanning] [--guard --guard-registry=<registry>]
   zoorikctl cluster disconnect [--kube-context=<context>] [--yes] [--dry-run]
   zoorikctl cluster grant-node-manager [--kube-context=<context>] [--cluster-resource-id=<arm-id|eks-arn>]
                                        [--dry-run] [--yes]
@@ -231,8 +232,8 @@ CONNECT
   --api-url          A control plane address, instead of --api-region. For development.
 
   --kube-context     The kubeconfig context to install into. Without it, the current context.
-  --yes, -y          Answer yes to the machines question below without asking. With no terminal
-                     and no --yes, the install goes ahead and nothing changes in the cloud.
+  --yes, -y          Answer yes to the machines and Guard questions below without asking. With no
+                     terminal and no --yes, the install goes ahead and nothing changes in the cloud.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
   --cluster-name     The name the console shows for this cluster. Defaults to the kubeconfig's
                      cluster entry. An AKS cluster whose node resource group is the managed
@@ -319,6 +320,35 @@ CONNECT
   daemon, its grants and its namespace; RuntimeClass zoorik-runc, its node annotations and what the
   daemon placed on the nodes stay.
 
+  Guard. Guard finds known flaws in the images your pods run and, when you let it, fixes them: it
+  patches a flawed image, pushes the patched copy to a registry you own, and moves the app's pods
+  onto it, a new copy first. Image contents stay with you; Zoorik gets only the image names and
+  what Guard finds. Guard is off unless you turn it on.
+  --guard-scanning   Turn on Guard's scanning. The agent gets the right to run Guard's scan pods
+                     in the namespace zoorik-guard, at the restricted Pod Security level. In the
+                     cloud, the agent's identity may pull images from the registries your running
+                     pods' images come from: on AKS the role AcrPull on each such Azure container
+                     registry, on EKS an inline policy that may read those ECR repositories.
+  --guard            Also let Guard fix what it finds. It turns on --guard-scanning and needs
+                     --guard-registry. The agent gets the right to check a pod with a dry run and
+                     to evict and delete pods; zoorik-guard is set to the privileged Pod Security
+                     level, as the patch pods build images there. In the cloud, the agent's
+                     identity may also push to the Guard registry: on AKS the role AcrPush on it,
+                     on EKS the right to create repositories and push images under guard/ in it.
+  --guard-registry   The registry Guard pushes patched images to, one the cluster already pulls
+                     from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
+                     registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go
+                     under <registry>/guard/.
+  Connect sets up the cloud access with your own az or aws sign-in, creating the agent's identity
+  as for the machines when it is not there yet, prints every command, and asks: "Let Guard read
+  <registries>, with <sign-in>? [Y/n]". The AKS assignments carry the description "Zoorik Guard
+  for <cluster id>"; the EKS policy is ZoorikGuardRegistry-<cluster>-<hash>.
+  --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
+  yourself. A later connect without --guard removes Guard's fixing grants and sets zoorik-guard
+  back to restricted; one with neither flag also removes Guard's scanning grants and deletes the
+  namespace zoorik-guard. Guard's cloud access stays until disconnect. Patched images are never
+  deleted.
+
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,
                      for a control plane that cannot reach pod IPs (EKS with an overlay CNI, some
@@ -368,21 +398,23 @@ DISCONNECT
        ValidatingWebhookConfiguration zoorik-agent-eviction-gate (the copy-first gate) and the
        zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
        and scales its Deployment to 0. It deletes the roles, bindings and admission policies
-       labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools among them,
-       and the namespace zoorik-node. It hands back what Zoorik changed on your objects, each field
-       only if it is still as Zoorik left it: the bounds and metrics of HorizontalPodAutoscalers,
-       the bounds of KEDA ScaledObjects, the update mode of VerticalPodAutoscalers, a replica
-       Zoorik added for a rollout or a move, its notes on your workloads, and its taints, cordons,
-       pins and notes on your nodes. A HorizontalPodAutoscaler Zoorik created is held at its
-       current replicas and deleted. It deletes the Recommendation and ActionRequest definitions
-       with their records. On a yes, with your own az or aws sign-in, it removes what zoorikctl
-       created for the cloud permission. On AKS: the "Zoorik Node Manager v1", "Zoorik Node
-       Removal v2" and "v1" assignments on the cluster, the "Zoorik Spot Quota Reader v1" and
-       "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription,
-       the federated credential and the managed identity zoorik-agent-<cluster>, only when
-       zoorikctl created that identity, and the five roles, unless something else is still
-       assigned them or your sign-in may not delete them. On EKS: the inline policy
-       ZoorikNodeRemoval-<cluster>-<hash>, and the pod identity association and the IAM role
+       labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools and Guard's
+       grants among them, and the namespaces zoorik-node and zoorik-guard. It hands back what
+       Zoorik changed on your objects, each field only if it is still as Zoorik left it: the
+       bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA ScaledObjects, the
+       update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
+       notes on your workloads, and its taints, cordons, pins and notes on your nodes. A
+       HorizontalPodAutoscaler Zoorik created is held at its current replicas and deleted. It
+       deletes the Recommendation and ActionRequest definitions with their records. On a yes, with
+       your own az or aws sign-in, it removes what zoorikctl created for the cloud permission. On
+       AKS: the "Zoorik Node Manager v1", "Zoorik Node Removal v2" and "v1" assignments on the
+       cluster, the "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1" assignments
+       of the agent's identity on the subscription, the federated credential and the managed
+       identity zoorik-agent-<cluster>, only when zoorikctl created that identity, and the five
+       roles, unless something else is still assigned them or your sign-in may not delete them, and
+       Guard's "AcrPull" and "AcrPush" assignments described "Zoorik Guard for <cluster id>". On
+       EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
+       ZoorikGuardRegistry-<cluster>-<hash>, and the pod identity association and the IAM role
        zoorik-agent-<cluster>, only when zoorikctl created that role.
        An identity or role zoorikctl did not create keeps everything else it holds. Last, it
        uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.
@@ -400,9 +432,9 @@ DISCONNECT
   These stay: Node Auto Provisioning or Karpenter, workload identity and the OIDC issuer on AKS, the
   Pod Identity Agent on EKS, the sizes and notes Zoorik set on pods that were not restarted (until
   those pods are replaced) and, where the live-migration daemon ran, the runtime and files the
-  daemon placed on the nodes and RuntimeClass zoorik-runc (a Helm uninstall deletes it). Pods a live
-  move restored keep running on that runtime until they are replaced, so remove those only after
-  those pods are gone.
+  daemon placed on the nodes and RuntimeClass zoorik-runc (a Helm uninstall deletes it), and the
+  images Guard patched, in your registry. Pods a live move restored keep running on that runtime
+  until they are replaced, so remove those only after those pods are gone.
 
   --kube-context     The kubeconfig context to disconnect. Without it, the current context.
   --yes, -y          Answer yes to the cloud question without asking.
