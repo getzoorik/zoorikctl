@@ -394,6 +394,10 @@ func stepFailed(plan cloud.Plan, pending []cloud.Step, index int, err error) err
 		lines = append(lines, "Already set up before this run: "+step.Title)
 	}
 	for _, step := range pending[:index] {
+		if step.Kept != nil && step.Kept() != "" {
+			lines = append(lines, "Not done in this run: "+step.Title+": "+step.Kept())
+			continue
+		}
 		lines = append(lines, "Done in this run: "+step.Title)
 	}
 	code := refusal.CodeApply

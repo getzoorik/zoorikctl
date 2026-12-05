@@ -87,6 +87,7 @@ func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
 "securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
 "role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo "${QUOTA_ROLE:-[]}" ;;
+"role assignment list"*"--role def-quota "*) echo "${QUOTA_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
 *) echo '[]' ;;
 esac`)
@@ -131,6 +132,11 @@ esac`)
 	}
 	if kept := assign.Kept(); kept != "" {
 		t.Fatalf("kept = %q", kept)
+	}
+	t.Setenv("QUOTA_ROLE", "[]") // Azure's list by name drops a new role for some minutes
+	t.Setenv("QUOTA_ASSIGNED", `[{"principalId":"agent","scope":"/subscriptions/`+subscription+`"}]`)
+	if inPlace, err := assign.Check(context.Background()); err != nil || !inPlace {
+		t.Fatalf("in place = %v, %v after assigning, while Azure does not list the role by name", inPlace, err)
 	}
 
 	t.Setenv("DENIED", "yes")
