@@ -243,21 +243,24 @@ func vmAssignmentStep(runner *Runner, subscription, role string, actions []strin
 			principal, "--assignee-principal-type", managedIdentityPrincipal, "--role", roleID, "--scope", scope,
 			"-o", "none")
 	}
+	listed := func(ctx context.Context) (string, error) {
+		return customRoleID(ctx, runner, subscription, role, actions)
+	}
+	assigned := ""
 	return Step{
 		Title:    title,
 		Why:      why,
 		Commands: []string{assign(principalShown, role).String()},
 		Check: func(ctx context.Context) (bool, error) {
-			ready, err := customRoleReady(ctx, runner, subscription, role, actions)
-			if err != nil || !ready {
+			roleID, err := assignedRoleOr(ctx, assigned, listed)
+			if err != nil || roleID == "" {
 				return false, err
 			}
 			principal, err := servicePrincipal(ctx)
 			if err != nil || principal == "" {
 				return false, err
 			}
-			ids, err := roleAssignmentsAt(ctx, runner, subscription, scope, role, principal)
-			return len(ids) > 0, err
+			return assignedByID(ctx, runner, subscription, scope, roleID, principal)
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
 			principal, err := servicePrincipal(ctx)
@@ -268,26 +271,15 @@ func vmAssignmentStep(runner *Runner, subscription, role string, actions []strin
 				return fmt.Errorf("Zoorik's app has no service principal in your Microsoft Entra directory")
 			}
 			note("assigning; Azure can take a few minutes to see a new app or role")
-			done, err := waitFor(ctx, func() (bool, error) {
-				roleID, err := customRoleID(ctx, runner, subscription, role, actions)
-				if err != nil || roleID == "" {
-					return false, err
-				}
-				err = runner.Run(ctx, assign(principal, roleID))
-				switch {
-				case err == nil, stderrHas(err, "RoleAssignmentExists"):
-					return true, nil
-				case stderrHas(err, assignmentRetryMarkers...):
-					return false, nil
-				}
-				return false, err
-			})
+			roleID, err := assignWhenListed(ctx, runner, listed,
+				func(roleID string) Command { return assign(principal, roleID) })
 			if err != nil {
 				return err
 			}
-			if !done {
+			if roleID == "" {
 				return fmt.Errorf("Azure did not see Zoorik's app or the role %q within %s", role, crdWait)
 			}
+			assigned = roleID
 			return nil
 		},
 	}

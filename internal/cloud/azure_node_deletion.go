@@ -944,6 +944,7 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 			role, "--scope", cluster.ID(), "-o", "none")
 	}
 	principal := principalOf(runner, identityShow)
+	assigned := ""
 	return Step{
 		Title: "Assign \"" + nodeManagerRole + "\" to " + chosen.Name + " on " + cluster.Name + " only",
 		Why: "The assignment's scope is this one managed cluster, so the identity can delete machines of this " +
@@ -951,16 +952,17 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
 			nodeManagerRole).String()},
 		Check: func(ctx context.Context) (bool, error) {
-			ready, err := nodeManagerRoleReady(ctx, runner, cluster.Subscription)
-			if err != nil || !ready {
+			role, err := assignedRoleOr(ctx, assigned, func(ctx context.Context) (string, error) {
+				return nodeManager.id(ctx, runner, cluster.Subscription)
+			})
+			if err != nil || role == "" {
 				return false, err
 			}
 			id, err := principal(ctx)
 			if err != nil || id == "" {
 				return false, err
 			}
-			ids, err := roleAssignmentsOn(ctx, runner, cluster, nodeManagerRole, id)
-			return len(ids) > 0, err
+			return assignedByID(ctx, runner, cluster.Subscription, cluster.ID(), role, id)
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
 			id, err := principal(ctx)
@@ -971,15 +973,16 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 				return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
 			}
 			note("assigning; Azure can take a few minutes to see a new identity or role")
-			done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
+			role, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
 				return nodeManager.id(ctx, runner, cluster.Subscription)
 			}, func(role string) Command { return assign(id, role) })
 			if err != nil {
 				return err
 			}
-			if !done {
+			if role == "" {
 				return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
 			}
+			assigned = role
 			return nil
 		},
 	}
@@ -1038,7 +1041,7 @@ func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, 
 			role, "--scope", scope, "-o", "none")
 	}
 	principal := principalOf(runner, identityShow)
-	undefined, unassigned := "", ""
+	undefined, unassigned, assigned := "", "", ""
 	return []Step{
 		{
 			Title:    title,
@@ -1082,19 +1085,21 @@ func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, 
 			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
 				spotQuotaRole).String()},
 			Check: func(ctx context.Context) (bool, error) {
-				present, err := ready(ctx)
-				if err != nil || !present {
+				role, err := assignedRoleOr(ctx, assigned, func(ctx context.Context) (string, error) {
+					return spotQuota.id(ctx, runner, subscription)
+				})
+				if err != nil || role == "" {
 					return false, err
 				}
 				id, err := principal(ctx)
 				if err != nil || id == "" {
 					return false, err
 				}
-				ids, err := roleAssignmentsAt(ctx, runner, subscription, scope, spotQuotaRole, id)
+				held, err := assignedByID(ctx, runner, subscription, scope, role, id)
 				if stderrHas(err, "AuthorizationFailed") {
 					return false, nil
 				}
-				return len(ids) > 0, err
+				return held, err
 			},
 			Apply: func(ctx context.Context, note func(string)) error {
 				if undefined != "" {
@@ -1109,7 +1114,7 @@ func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, 
 					return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
 				}
 				note("assigning; Azure can take a few minutes to see a new identity or role")
-				done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
+				role, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
 					return spotQuota.id(ctx, runner, subscription)
 				}, func(role string) Command { return assign(id, role) })
 				if stderrHas(err, "AuthorizationFailed") {
@@ -1119,9 +1124,10 @@ func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, 
 				if err != nil {
 					return err
 				}
-				if !done {
+				if role == "" {
 					return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
 				}
+				assigned = role
 				return nil
 			},
 			Kept: func() string { return unassigned },
@@ -1129,9 +1135,12 @@ func spotQuotaSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, 
 	}
 }
 
+// assignWhenListed waits until Azure lists the role, assigns it, and returns the role it assigned: "" when Azure
+// did not list the identity or the role in time.
 func assignWhenListed(ctx context.Context, runner *Runner, roleID func(ctx context.Context) (string, error),
-	assign func(role string) Command) (bool, error) {
-	return waitFor(ctx, func() (bool, error) {
+	assign func(role string) Command) (string, error) {
+	assigned := ""
+	_, err := waitFor(ctx, func() (bool, error) {
 		role, err := roleID(ctx)
 		if err != nil || role == "" {
 			return false, err
@@ -1139,12 +1148,39 @@ func assignWhenListed(ctx context.Context, runner *Runner, roleID func(ctx conte
 		err = runner.Run(ctx, assign(role))
 		switch {
 		case err == nil, stderrHas(err, "RoleAssignmentExists"):
+			assigned = role
 			return true, nil
 		case stderrHas(err, assignmentRetryMarkers...):
 			return false, nil
 		}
 		return false, err
 	})
+	return assigned, err
+}
+
+// assignedByID reports whether principal holds the role roleID at exactly scope. It reads the role by its ID,
+// because Azure lists a role it has just created by name only some minutes later.
+func assignedByID(ctx context.Context, runner *Runner, subscription, scope, roleID, principal string) (bool, error) {
+	var listed []roleAssignment
+	if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
+		"--scope", scope, "--role", roleID, "--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
+		return false, err
+	}
+	for _, assignment := range listed {
+		if strings.EqualFold(assignment.Scope, scope) && strings.EqualFold(assignment.PrincipalID, principal) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// assignedRoleOr returns the role this run assigned, or else the role Azure lists by name.
+func assignedRoleOr(ctx context.Context, assigned string, listed func(ctx context.Context) (string, error)) (
+	string, error) {
+	if assigned != "" {
+		return assigned, nil
+	}
+	return listed(ctx)
 }
 
 func principalOf(runner *Runner, identityShow Command) func(ctx context.Context) (string, error) {

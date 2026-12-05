@@ -596,3 +596,92 @@ func TestPrivateSubnets(t *testing.T) {
 		t.Fatalf("private = %v", private)
 	}
 }
+
+func TestAssignStepsReadTheAssignmentByTheRoleTheyAssigned(t *testing.T) {
+	const subscription = "00000000-0000-0000-0000-000000000000"
+	clusterID := "/subscriptions/" + subscription + "/resourceGroups/rg/providers/Microsoft.ContainerService/" +
+		"managedClusters/shop"
+	clusterResource, parsed := kube.ParseClusterResource(clusterID)
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+"account show"*) echo '{}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
+"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"identity show"*) echo '{"principalId":"agent"}' ;;
+"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo "${QUOTA_ROLE:-[]}" ;;
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo "${MANAGER_ROLE:-[]}" ;;
+"role assignment list"*"--role def-quota "*) echo "${QUOTA_ASSIGNED:-[]}" ;;
+"role assignment list"*"--role def-manager "*) echo "${MANAGER_ASSIGNED:-[]}" ;;
+"role assignment create"*) ;;
+*) echo '[]' ;;
+esac`)
+	definition := func(id string, actions []string) string {
+		listed, err := json.Marshal([]map[string]any{{"id": id, "permissions": []map[string]any{{"actions": actions}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(listed)
+	}
+	held := func(scope string) string {
+		return `[{"id":"/assignment/1","principalId":"agent","principalType":"ServicePrincipal","scope":"` + scope + `"}]`
+	}
+	var ran []Command
+	runner := &Runner{OnRun: func(command Command) { ran = append(ran, command) }}
+	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}
+	grant := PlanNodeDeletionAKS(context.Background(), runner, input)
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	steps := map[string]Step{}
+	for _, step := range grant.Steps {
+		steps[step.Title] = step
+	}
+	for _, c := range []struct {
+		title, scope, roleEnv, role, assignedEnv string
+		actions                                  []string
+	}{
+		{`Assign "Zoorik Spot Quota Reader v1" to zoorik-agent-shop on subscription ` + subscription,
+			"/subscriptions/" + subscription, "QUOTA_ROLE", "def-quota", "QUOTA_ASSIGNED", spotQuotaActions},
+		{`Assign "Zoorik Node Manager v1" to zoorik-agent-shop on shop only`,
+			clusterID, "MANAGER_ROLE", "def-manager", "MANAGER_ASSIGNED", nodeManagerActions},
+	} {
+		assign, found := steps[c.title]
+		if !found {
+			t.Fatalf("no step %q in %v", c.title, titlesOf(grant.Steps))
+		}
+		t.Setenv(c.roleEnv, definition(c.role, c.actions))
+		if err := assign.Apply(context.Background(), func(string) {}); err != nil {
+			t.Fatalf("%s: %v", c.title, err)
+		}
+
+		// Azure lists a role it has just created by name only minutes later.
+		t.Setenv(c.roleEnv, "[]")
+		t.Setenv(c.assignedEnv, held(c.scope))
+		ran = nil
+		inPlace, err := assign.Check(context.Background())
+		if err != nil || !inPlace {
+			t.Fatalf("%s: in place = %v, %v while Azure does not list the role by name yet", c.title, inPlace, err)
+		}
+		for _, command := range ran {
+			if strings.Join(command.Args[:3], " ") == "role definition list" {
+				t.Fatalf("%s: the check looked the role up by name: %s", c.title, command)
+			}
+			if strings.Join(command.Args[:3], " ") == "role assignment list" &&
+				(argAfter(command, "--role") != c.role || argAfter(command, "--scope") != c.scope) {
+				t.Fatalf("%s: listed with %s", c.title, command)
+			}
+		}
+
+		t.Setenv(c.assignedEnv, "[]")
+		if inPlace, err := assign.Check(context.Background()); err != nil || inPlace {
+			t.Fatalf("%s: in place = %v, %v with no assignment", c.title, inPlace, err)
+		}
+		t.Setenv(c.assignedEnv, held(c.scope+"/child"))
+		if inPlace, err := assign.Check(context.Background()); err != nil || inPlace {
+			t.Fatalf("%s: in place = %v, %v with the assignment on another scope", c.title, inPlace, err)
+		}
+	}
+}
