@@ -262,13 +262,13 @@ func registryAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIde
 					agent.chosen.ResourceGroup)
 			}
 			note("assigning; Azure can take a few minutes to see a new identity")
-			assigned, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
+			done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
 				return role, nil
 			}, func(roleName string) Command { return assign(id, roleName) })
 			if err != nil {
 				return err
 			}
-			if assigned == "" {
+			if !done {
 				return fmt.Errorf("Azure did not see the identity within %s; run this again", crdWait)
 			}
 			return nil

@@ -291,32 +291,28 @@ func checkSteps(ctx context.Context, out *ui.Printer, plan *cloud.Plan) error {
 }
 
 func applySteps(ctx context.Context, out *ui.Printer, plan cloud.Plan, pending []cloud.Step) error {
-	outcomes := make([]string, 0, len(pending))
 	for index, step := range pending {
 		label := fmt.Sprintf("[%d/%d] %s", index+1, len(pending), step.Title)
 		spinner := out.Spin(label + "...")
 		done, err := step.Check(ctx)
 		if err == nil && done {
 			spinner.Success(label + ": already set up")
-			outcomes = append(outcomes, "Already set up: "+step.Title)
 			continue
 		}
 		if err := step.Apply(ctx, spinner.Note); err != nil {
 			spinner.Fail(label + ": stopped")
-			return stepFailed(plan, outcomes, step, err)
+			return stepFailed(plan, pending, index, err)
 		}
 		if step.Kept != nil && step.Kept() != "" {
 			spinner.Warn(label + ": " + step.Kept())
-			outcomes = append(outcomes, "Not done in this run: "+step.Title+": "+step.Kept())
 			continue
 		}
 		spinner.Tick(label + ": checking that it is in place...")
 		if err := requireInPlace(ctx, step); err != nil {
 			spinner.Fail(label + ": not in place")
-			return stepFailed(plan, outcomes, step, err)
+			return stepFailed(plan, pending, index, err)
 		}
 		spinner.Success(label)
-		outcomes = append(outcomes, "Done in this run: "+step.Title)
 	}
 	return nil
 }
@@ -392,14 +388,18 @@ func planBlocked(plan cloud.Plan) error {
 	return failed
 }
 
-// stepFailed reports the step that stopped the run, after what each earlier step did: outcomes holds one line per
-// step this run went through before it.
-func stepFailed(plan cloud.Plan, outcomes []string, stopped cloud.Step, err error) error {
-	lines := make([]string, 0, len(plan.Settled())+len(outcomes))
+func stepFailed(plan cloud.Plan, pending []cloud.Step, index int, err error) error {
+	lines := make([]string, 0, index+1)
 	for _, step := range plan.Settled() {
 		lines = append(lines, "Already set up before this run: "+step.Title)
 	}
-	lines = append(lines, outcomes...)
+	for _, step := range pending[:index] {
+		if step.Kept != nil && step.Kept() != "" {
+			lines = append(lines, "Not done in this run: "+step.Title+": "+step.Kept())
+			continue
+		}
+		lines = append(lines, "Done in this run: "+step.Title)
+	}
 	code := refusal.CodeApply
 	if strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "AuthorizationFailed") ||
 		strings.Contains(err.Error(), "Forbidden") {
@@ -413,7 +413,7 @@ func stepFailed(plan cloud.Plan, outcomes []string, stopped cloud.Step, err erro
 			"again checks each step and resumes here."
 	}
 	return refusal.Wrap(code, err,
-		"Setting up "+plan.Provisioner+" stopped at \""+stopped.Title+"\".", next).WithDetail(lines...)
+		"Setting up "+plan.Provisioner+" stopped at \""+pending[index].Title+"\".", next).WithDetail(lines...)
 }
 
 func askCloudChanges(ctx context.Context, s *session, plan cloud.Plan, changes int, yes bool, canceled string,
