@@ -48,3 +48,18 @@ func TestDisconnectCallsWithoutAnAnswerAreUnreachable(t *testing.T) {
 		t.Fatalf("closed server: %+v", got)
 	}
 }
+
+func TestFetchAgentSetupAsksForTheGuardLanesTurnedOn(t *testing.T) {
+	for guard, query := range map[string]string{"": "", GuardScanning: "guard=scanning", GuardFixing: "guard=fixing"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != InstallSetupPath || r.URL.RawQuery != query {
+				t.Errorf("guard %q: got %s?%s", guard, r.URL.Path, r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"setup":"kind: Namespace"}`))
+		}))
+		if _, err := New(server.URL, "key").FetchAgentSetup(context.Background(), guard); err != nil {
+			t.Errorf("guard %q: %v", guard, err)
+		}
+		server.Close()
+	}
+}

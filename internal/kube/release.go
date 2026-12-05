@@ -42,6 +42,7 @@ const (
 	releaseStepGrant             = "grant"
 	releaseStepAdmissionPolicy   = "admission-policy"
 	releaseStepNodeDaemon        = "node-daemon"
+	releaseStepGuard             = "guard"
 	releaseStepCRD               = "crd"
 	releaseStepHelm              = "helm"
 	releaseStepNamespace         = "namespace"
@@ -119,6 +120,7 @@ type ReleasePlan struct {
 	webhookWorkload bool
 	grants          []releaseGrant
 	nodeDaemon      bool
+	guard           bool
 	floors          []autoscalerFloor
 	hpas            []autoscalingv2.HorizontalPodAutoscaler
 	vpas            []unstructured.Unstructured
@@ -208,6 +210,9 @@ func (p *ReleasePlan) readActors(ctx context.Context, target *Target) error {
 	if p.grants, err = labelledGrants(ctx, target); err != nil {
 		return err
 	}
+	if p.guard, err = GuardInstalled(ctx, target); err != nil {
+		return err
+	}
 	p.nodeDaemon, err = NodeDaemonInstalled(ctx, target)
 	return err
 }
@@ -250,6 +255,9 @@ func (p *ReleasePlan) items() []ReleaseItem {
 	}
 	if p.nodeDaemon {
 		add(releaseStepNodeDaemon, kindNamespace, "", NodeDaemonNamespace, "the live-migration daemon: deleted")
+	}
+	if p.guard {
+		add(releaseStepGuard, kindNamespace, "", GuardNamespace, guardRemoved("deleted"))
 	}
 	items = append(items, p.handBackItems()...)
 	for _, name := range p.crds {
@@ -390,11 +398,19 @@ func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report f
 		report(ReleaseItem{Step: releaseStepNodeDaemon, Kind: kindNamespace, Name: NodeDaemonNamespace,
 			Detail: "the live-migration daemon: " + detail})
 	}
+	if p.guard {
+		detail, err := RemoveGuard(ctx, target)
+		if err != nil {
+			return err
+		}
+		report(ReleaseItem{Step: releaseStepGuard, Kind: kindNamespace, Name: GuardNamespace,
+			Detail: guardRemoved(detail)})
+	}
 	return nil
 }
 
 func (p *ReleasePlan) Refresh(ctx context.Context, target *Target, found func(ReleaseItem)) error {
-	if !p.agentPresent && !p.nodeDaemon {
+	if !p.agentPresent && !p.nodeDaemon && !p.guard {
 		return nil
 	}
 	fresh, err := PlanRelease(ctx, target)

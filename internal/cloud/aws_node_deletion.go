@@ -194,11 +194,21 @@ func agentRoleNames(cluster EKSCluster) []string {
 	}
 }
 
-func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
-	plan := Plan{Cloud: kube.CloudAWS, Provisioner: PermissionTitle, Credential: "your AWS CLI credentials (aws)"}
-	cluster, described, ok := signInEKS(ctx, runner, &plan, input, eksNodeDeletion)
+type agentRole struct {
+	cluster     EKSCluster
+	via         string
+	arn         string
+	name        string
+	reused      bool
+	exists      bool
+	autoMode    bool
+	association *podAssociation
+}
+
+func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentRole, bool) {
+	cluster, described, ok := signInEKS(ctx, runner, plan, input, p)
 	if !ok {
-		return NodeDeletion{Plan: plan}
+		return agentRole{}, false
 	}
 	info := described.Cluster
 	autoMode := described.autoModeOn()
@@ -210,7 +220,6 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 		plan.Found = append(plan.Found, "EKS Auto Mode is on; it runs the Pod Identity Agent itself")
 	}
 	agent := kube.AgentNamespace + "/" + kube.AgentServiceAccount
-	policy := nodeRemovalPolicyOf(cluster)
 
 	via, roleARN, reused := "", "", false
 	if name, ok := roleOfAccount(input.Occupant, cluster.Account); ok && hostPath != "" {
@@ -223,7 +232,7 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 					"OIDC provider, and nothing else")
 			case !pods:
 				plan.Found = append(plan.Found, "The agent's role "+role.Role.Arn+" may be assumed by more than "+agent+
-					" on this cluster, so node removal is not added to it")
+					" on this cluster, so "+p.gives+" is not added to it")
 			}
 		}
 	}
@@ -235,7 +244,7 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 				"Check that your credentials may list and describe the pod identity associations of "+cluster.ARN()+
 					" (eks:ListPodIdentityAssociations, eks:DescribePodIdentityAssociation), and run this again. "+
 					"Nothing has been changed.")
-			return NodeDeletion{Plan: plan}
+			return agentRole{}, false
 		}
 		association = found
 	}
@@ -245,7 +254,7 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 			plan.block("AWS would not read the role "+association.RoleArn+": "+err.Error(),
 				"Check that your credentials may read IAM roles in account "+cluster.Account+", and run this again. "+
 					"Nothing has been changed.")
-			return NodeDeletion{Plan: plan}
+			return agentRole{}, false
 		}
 		if usable {
 			via, roleARN, reused = ViaPodIdentity, association.RoleArn, true
@@ -264,7 +273,7 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 			plan.block("AWS would not read the role "+strings.Join(agentRoleNames(cluster), " or ")+": "+err.Error(),
 				"Check that your credentials may read IAM roles in account "+cluster.Account+", and run this again. "+
 					"Nothing has been changed.")
-			return NodeDeletion{Plan: plan}
+			return agentRole{}, false
 		}
 		if own.name == "" {
 			names := strings.Join(agentRoleNames(cluster), " and ")
@@ -272,7 +281,7 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 				clusterTagValue(cluster.ARN())+", so zoorikctl will not use either for this cluster.",
 				"Check what they are for, then delete or rename one of them, and run this again. Nothing has been "+
 					"changed.")
-			return NodeDeletion{Plan: plan}
+			return agentRole{}, false
 		}
 		ownExists = own.exists
 		roleARN = "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + own.name
@@ -294,39 +303,56 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 					"Upgrade the cluster to a Kubernetes version EKS offers the eks-pod-identity-agent add-on for "+
 						"and run this again, or create an IAM role for IRSA yourself and connect with "+
 						"--cloud-identity-client-id naming it. Nothing has been changed.")
-				return NodeDeletion{Plan: plan}
+				return agentRole{}, false
 			}
 			via = ViaPodIdentity
 		}
 	}
-	boundName := roleNameOf(roleARN)
+	return agentRole{cluster: cluster, via: via, arn: roleARN, name: roleNameOf(roleARN), reused: reused,
+		exists: ownExists, autoMode: autoMode, association: association}, true
+}
 
-	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, " +
-		"read the region's spot vCPU quota, and terminate an instance in a group tagged for this cluster. It cannot " +
-		"launch a machine or change a group's sizes.")
-
-	if via == ViaPodIdentity && !autoMode {
-		plan.Steps = append(plan.Steps, podIdentityAddonStep(runner, cluster,
+func (a agentRole) steps(runner *Runner, grant Step) []Step {
+	var steps []Step
+	if a.via == ViaPodIdentity && !a.autoMode {
+		steps = append(steps, podIdentityAddonStep(runner, a.cluster,
 			"It hands the agent its role. It is an AWS-managed DaemonSet in kube-system."))
 	}
-	if !reused {
-		plan.Steps = append(plan.Steps, agentRoleStep(runner, cluster, boundName, ownExists))
+	if !a.reused {
+		steps = append(steps, agentRoleStep(runner, a.cluster, a.name, a.exists))
 	}
-	plan.Steps = append(plan.Steps, nodeRemovalPolicyStep(runner, cluster, boundName, policy))
-	if via == ViaPodIdentity {
-		plan.Steps = append(plan.Steps, agentAssociationStep(runner, cluster, roleARN, boundName, association))
+	steps = append(steps, grant)
+	if a.via == ViaPodIdentity {
+		steps = append(steps, agentAssociationStep(runner, a.cluster, a.arn, a.name, a.association))
 	}
+	return steps
+}
 
-	return NodeDeletion{Plan: plan, Bind: func(ctx context.Context) (Binding, error) {
-		role, exists, err := getRole(ctx, runner, cluster, boundName)
+func (a agentRole) bind(runner *Runner) func(ctx context.Context) (Binding, error) {
+	return func(ctx context.Context) (Binding, error) {
+		role, exists, err := getRole(ctx, runner, a.cluster, a.name)
 		if err != nil {
 			return Binding{}, err
 		}
 		if !exists || role.Role.Arn == "" {
-			return Binding{}, fmt.Errorf("the role %s was not found", boundName)
+			return Binding{}, fmt.Errorf("the role %s was not found", a.name)
 		}
-		return Binding{Identity: role.Role.Arn, Via: via, Annotate: via == ViaIRSA}, nil
-	}}
+		return Binding{Identity: role.Role.Arn, Via: a.via, Annotate: a.via == ViaIRSA}, nil
+	}
+}
+
+func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeDeletion {
+	plan := Plan{Cloud: kube.CloudAWS, Provisioner: PermissionTitle, Credential: "your AWS CLI credentials (aws)"}
+	agent, ok := agentRoleEKS(ctx, runner, &plan, input, eksNodeDeletion)
+	if !ok {
+		return NodeDeletion{Plan: plan}
+	}
+	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, " +
+		"read the region's spot vCPU quota, and terminate an instance in a group tagged for this cluster. It cannot " +
+		"launch a machine or change a group's sizes.")
+	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name,
+		nodeRemovalPolicyOf(agent.cluster)))
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
 
 func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, occupant string) {
@@ -376,7 +402,21 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 		plan.Found = append(plan.Found, "Role "+name+", which the agent used, may hold the inline policy "+policy)
 	}
 	for _, name := range holders {
-		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, policy))
+		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, policy,
+			"It let the role terminate instances in this cluster's Auto Scaling groups."))
+	}
+	guard := guardPolicyOf(cluster)
+	var checked stringList
+	for _, name := range append(append([]string{}, holders...), others...) {
+		if checked.has(name) {
+			continue
+		}
+		checked = append(checked, name)
+		if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard); err == nil && !present {
+			continue
+		}
+		plan.Found = append(plan.Found, "Role "+name+" holds the inline policy "+guard)
+		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, guard, guardPolicyRemoved))
 	}
 	switch {
 	case own.exists && own.role.tag(createdByTag) == createdByZoorikctl:
@@ -389,7 +429,7 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 		"them. A role zoorikctl did not create keeps everything else it holds.")
 }
 
-func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy string) Step {
+func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy, why string) Step {
 	deletePolicy := Cmd(awsCLI, awsArgs(cluster, "iam", "delete-role-policy", "--role-name", roleName,
 		"--policy-name", policy)...)
 	policyGone := func(ctx context.Context) (bool, error) {
@@ -398,7 +438,7 @@ func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy stri
 	}
 	return Step{
 		Title:    "Remove the inline policy " + policy + " from " + roleName,
-		Why:      "It let the role terminate instances in this cluster's Auto Scaling groups.",
+		Why:      why,
 		Commands: []string{deletePolicy.String()},
 		Check:    policyGone,
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -621,7 +661,7 @@ func associationUsable(ctx context.Context, runner *Runner, cluster EKSCluster, 
 func agentRoleStep(runner *Runner, cluster EKSCluster, roleName string, exists bool) Step {
 	agent := kube.AgentNamespace + "/" + kube.AgentServiceAccount
 	trust := agentPodIdentityTrust(cluster)
-	why := "The role the agent removes drained nodes with. Only EKS Pod Identity may assume it, and only for " +
+	why := "The role the agent signs in to AWS with. Only EKS Pod Identity may assume it, and only for " +
 		agent + " on this cluster: its trust checks the session tags EKS sets for the cluster, namespace and " +
 		"service account."
 	tag := clusterTagValue(cluster.ARN())
@@ -666,7 +706,18 @@ func agentRoleStep(runner *Runner, cluster EKSCluster, roleName string, exists b
 }
 
 func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName string) Step {
-	policy := nodeRemovalPolicy(cluster, roleName)
+	return inlinePolicyStep(runner, cluster, roleName, policyName, nodeRemovalPolicy(cluster, roleName),
+		"Allow "+roleName+" to remove drained machines of "+cluster.Name+" only",
+		"The inline policy "+policyName+" lets it describe Auto Scaling groups, EC2 instances and "+
+			"their EBS volumes, confirm its own grant with a policy simulation, and terminate an instance "+
+			"only in a group of this region tagged kubernetes.io/cluster/"+cluster.Name+"=owned or "+
+			"eks:cluster-name="+cluster.Name+". It may also read the account's standard spot vCPU quota in "+
+			"this region, before Zoorik plans spot machines. It cannot launch a machine or change a group's sizes. "+
+			"IAM cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is "+
+			"named for this cluster, so it never replaces another cluster's.")
+}
+
+func inlinePolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName, policy, title, why string) Step {
 	put := Cmd(awsCLI, awsArgs(cluster, "iam", "put-role-policy", "--role-name", roleName, "--policy-name",
 		policyName, "--policy-document", policy)...)
 	current := func(ctx context.Context) (bool, error) {
@@ -684,14 +735,8 @@ func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyN
 		return sameDocument(got.PolicyDocument, policy), nil
 	}
 	return Step{
-		Title: "Allow " + roleName + " to remove drained machines of " + cluster.Name + " only",
-		Why: "The inline policy " + policyName + " lets it describe Auto Scaling groups, EC2 instances and " +
-			"their EBS volumes, confirm its own grant with a policy simulation, and terminate an instance " +
-			"only in a group of this region tagged kubernetes.io/cluster/" + cluster.Name + "=owned or " +
-			"eks:cluster-name=" + cluster.Name + ". It may also read the account's standard spot vCPU quota in " +
-			"this region, before Zoorik plans spot machines. It cannot launch a machine or change a group's sizes. " +
-			"IAM cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is " +
-			"named for this cluster, so it never replaces another cluster's.",
+		Title:    title,
+		Why:      why,
 		Commands: []string{put.String()},
 		Check:    current,
 		Apply: func(ctx context.Context, note func(string)) error {
