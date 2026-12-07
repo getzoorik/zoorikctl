@@ -52,7 +52,7 @@ func TestConnectOpensTheSystemPoolsAnEarlierRunLeftClosed(t *testing.T) {
 		options := &connectOptions{}
 		options.DryRun = test.dryRun
 		if _, err := askNodeManager(context.Background(), &session{out: ui.New(&printed)}, target,
-			kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, options); err != nil {
+			kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, options, true); err != nil {
 			t.Fatalf("%s: %v", test.name, err)
 		}
 		pool, err := client.Resource(nodePools).Get(context.Background(), "system-surge", metav1.GetOptions{})
