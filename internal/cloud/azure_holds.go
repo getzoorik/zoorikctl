@@ -388,7 +388,11 @@ func reservationGroupStep(runner *Runner, cluster AzureCluster, name, location s
 		"a new machine "
 	if len(zones) > 0 {
 		args = append(append(args, "--zones"), zones...)
-		why += "in zone " + strings.Join(zones, ", ") + "."
+		where := "zone "
+		if len(zones) > 1 {
+			where = "zones "
+		}
+		why += "in " + where + strings.Join(zones, ", ") + "."
 	} else {
 		why += "with no zone."
 	}
