@@ -28,6 +28,13 @@ const (
 	offerReaderReads = "read the machine sizes on offer, the compute quotas and their use and spot placement " +
 		"scores, and ask Azure Policy whether a size is allowed"
 
+	offerReaderDefineWhy = "It reads the machine sizes the subscription can buy in a region, the compute quotas and " +
+		"their use and spot placement scores, and asks Azure Policy whether a size is allowed, before Zoorik plans " +
+		"new machines. It changes nothing. It is defined once per subscription."
+
+	offerReaderAssignWhy = "Azure offers these reads only on the subscription, so the assignment is on the " +
+		"subscription. It changes nothing."
+
 	offersLeft = "the rest is set up without it, and Coral plans new machines from its own catalogue of sizes"
 )
 
@@ -293,17 +300,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 			plan.Steps = append(plan.Steps, legacyAssignmentRemovalStep(runner, cluster, chosen, identityShow, role, ids))
 		}
 	}
-	plan.Steps = append(plan.Steps, roleGrantSteps(runner, subscription, chosen, identityShow, roleGrant{
-		role:     offerReader,
-		extended: offersExtended,
-		scope:    "/subscriptions/" + subscription,
-		where:    "subscription " + subscription,
-		defineWhy: "It reads the machine sizes the subscription can buy in a region, the compute quotas and their " +
-			"use and spot placement scores, and asks Azure Policy whether a size is allowed, before Zoorik plans new " +
-			"machines. It changes nothing. It is defined once per subscription.",
-		assignWhy: "Azure offers these reads only on the subscription, so the assignment is on the subscription. " +
-			"It changes nothing.",
-	}, &grantGap{left: offersLeft})...)
+	plan.Steps = append(plan.Steps, offerReaderSteps(runner, cluster, chosen, identityShow, offersExtended)...)
 	if chosen.PrincipalID != "" && !legacyReaderRemoval(ctx, runner, &plan, cluster, []string{chosen.PrincipalID}) {
 		return NodeDeletion{Plan: plan}
 	}
@@ -1043,66 +1040,38 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 	}
 }
 
-type grantGap struct {
-	missing string
-	left    string
-}
-
-func (g *grantGap) refuse(why string) string {
-	g.missing = why
-	return "not granted, as " + why + "; " + g.left
-}
-
-func (g *grantGap) skipped() string {
-	if g.missing == "" {
-		return ""
-	}
-	return "not granted, as " + g.missing
-}
-
-type roleGrant struct {
-	role      customRole
-	extended  *roleDefinition
-	scope     string
-	where     string
-	defineWhy string
-	assignWhy string
-}
-
-func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, identityShow Command, grant roleGrant,
-	gap *grantGap) []Step {
-	name := grant.role.name
+func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
+	extended *roleDefinition) []Step {
+	subscription := cluster.Subscription
+	scope := "/subscriptions/" + subscription
 	ready := func(ctx context.Context) (bool, error) {
-		return customRoleReady(ctx, runner, subscription, name, grant.role.actions)
+		return customRoleReady(ctx, runner, subscription, offerReaderRole, offerReaderActions)
 	}
-	title := "Define the role \"" + name + "\" in subscription " + subscription
+	title := "Define the role \"" + offerReaderRole + "\" in subscription " + subscription
 	define := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
-		grant.role.definition(subscription), "-o", "none")
-	if grant.extended != nil {
-		title = "Make the role \"" + name + "\" assignable in subscription " + subscription
+		offerReader.definition(subscription), "-o", "none")
+	if extended != nil {
+		title = "Make the role \"" + offerReaderRole + "\" assignable in subscription " + subscription
 		define = Cmd(azureCLI, "role", "definition", "update", "--role-definition",
-			grant.role.extension(*grant.extended, subscription), "-o", "none")
+			offerReader.extension(*extended, subscription), "-o", "none")
 	}
 	assign := func(principal, role string) Command {
 		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
 			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
-			role, "--scope", grant.scope, "-o", "none")
+			role, "--scope", scope, "-o", "none")
 	}
 	principal := principalOf(runner, identityShow)
 	lookupRole := rememberRole(func(ctx context.Context) (string, error) {
-		return grant.role.id(ctx, runner, subscription)
+		return offerReader.id(ctx, runner, subscription)
 	})
-	defineKept, assignKept := "", ""
+	undefined, unassigned := "", ""
 	return []Step{
 		{
 			Title:    title,
-			Why:      grant.defineWhy,
+			Why:      offerReaderDefineWhy,
 			Commands: []string{define.String()},
 			Check:    ready,
 			Apply: func(ctx context.Context, note func(string)) error {
-				if defineKept = gap.skipped(); defineKept != "" {
-					return nil
-				}
 				present, err := ready(ctx)
 				if err != nil || present {
 					return err
@@ -1111,7 +1080,8 @@ func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, i
 				exists := stderrHas(err, "RoleDefinitionWithSameNameExists")
 				switch {
 				case stderrHas(err, "AuthorizationFailed"):
-					defineKept = gap.refuse("your sign-in may not define the role \"" + name + "\" on the subscription")
+					undefined = "not granted, as your sign-in may not define the role \"" + offerReaderRole +
+						"\" on the subscription; " + offersLeft
 					return nil
 				case err != nil && !exists:
 					return err
@@ -1123,20 +1093,20 @@ func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, i
 				case listed:
 					return nil
 				case exists:
-					defineKept = gap.refuse("a role named \"" + name + "\" is defined in a subscription your sign-in " +
-						"cannot list")
+					undefined = "not granted, as a role named \"" + offerReaderRole + "\" is defined in a " +
+						"subscription your sign-in cannot list; " + offersLeft
 					return nil
 				}
 				return fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
-					name, subscription, crdWait)
+					offerReaderRole, subscription, crdWait)
 			},
-			Kept: func() string { return defineKept },
+			Kept: func() string { return undefined },
 		},
 		{
-			Title: "Assign \"" + name + "\" to " + chosen.Name + " on " + grant.where,
-			Why:   grant.assignWhy,
+			Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
+			Why:   offerReaderAssignWhy,
 			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-				name).String()},
+				offerReaderRole).String()},
 			Check: func(ctx context.Context) (bool, error) {
 				role, err := lookupRole(ctx)
 				if err != nil || role == "" {
@@ -1146,14 +1116,15 @@ func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, i
 				if err != nil || id == "" {
 					return false, err
 				}
-				held, err := holdsRole(ctx, runner, subscription, grant.scope, role, id)
+				held, err := holdsRole(ctx, runner, subscription, scope, role, id)
 				if stderrHas(err, "AuthorizationFailed") {
 					return false, nil
 				}
 				return held, err
 			},
 			Apply: func(ctx context.Context, note func(string)) error {
-				if assignKept = gap.skipped(); assignKept != "" {
+				if undefined != "" {
+					unassigned = "not granted, as the role above is not defined"
 					return nil
 				}
 				id, err := principal(ctx)
@@ -1166,7 +1137,8 @@ func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, i
 				note("assigning; Azure can take a few minutes to see a new identity or role")
 				done, err := assignWhenListed(ctx, runner, lookupRole, func(role string) Command { return assign(id, role) })
 				if stderrHas(err, "AuthorizationFailed") {
-					assignKept = gap.refuse("your sign-in may not assign \"" + name + "\" on " + grant.where)
+					unassigned = "not granted, as your sign-in may not assign \"" + offerReaderRole +
+						"\" on subscription " + subscription + "; " + offersLeft
 					return nil
 				}
 				if err != nil {
@@ -1177,7 +1149,7 @@ func roleGrantSteps(runner *Runner, subscription string, chosen azureIdentity, i
 				}
 				return nil
 			},
-			Kept: func() string { return assignKept },
+			Kept: func() string { return unassigned },
 		},
 	}
 }
