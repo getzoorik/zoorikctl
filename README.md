@@ -56,7 +56,7 @@ zoorikctl vm connect --connect-token="<token>" --api-region="us"
 |---|---|
 | `zoorikctl cluster prepare` | Reads the cluster, says what adds its nodes, and reports whether each node pool is ready for live migration. It changes nothing. |
 | `zoorikctl cluster connect` | Installs the Zoorik agent with the install the connect token was opened for, and lets Zoorik run the cluster's machines when the token has Node optimization on. |
-| `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and remove machines, for a cluster that is already connected. |
+| `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, and remove machines, for a cluster that is already connected. |
 | `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
 | `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
 | `zoorikctl version` | Prints the version. |
@@ -120,13 +120,19 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   machines without stopping. It writes how every pool was to the ConfigMap `zoorik-connect-record`,
   which `disconnect` uses to put them back. Where Node Auto Provisioning cannot run (for example
   kubenet or Calico on AKS), `connect` says why and changes nothing.
-- **The cloud permission** (`connect` with Node optimization on, or `grant-node-manager`): read the pools and remove
-  machines. On AKS: it turns on workload identity and the OIDC issuer if they are off, and creates a
-  managed identity `zoorik-agent-<cluster>` with the custom role "Zoorik Node Manager v1" on this
-  cluster only. On EKS: an IAM role `zoorik-agent-<cluster>` whose policy may describe Auto Scaling
-  groups, instances and their volumes, check its own grant, and terminate an instance only in this
-  cluster's groups, bound with EKS Pod Identity. The agent may also read the region's spot vCPU quota:
-  on AKS with the read-only role "Zoorik Spot Quota Reader v1" on the subscription, on EKS in that policy.
+- **The cloud permission** (`connect` with Node optimization on, or `grant-node-manager`): read the pools and the
+  machine offers, and remove machines. On AKS: it turns on workload identity and the OIDC issuer if
+  they are off, and creates a managed identity `zoorik-agent-<cluster>` with the custom role
+  "Zoorik Node Manager v1" on this cluster only and the read-only role
+  "Zoorik Machine Offer Reader v2" on the subscription (the machine sizes on offer, the compute
+  quotas and their use, spot placement scores, and whether Azure Policy allows a size). A re-connect
+  removes the older "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1". On EKS: an
+  IAM role `zoorik-agent-<cluster>` whose policy may describe Auto Scaling groups, instances and
+  their volumes, the instance types on offer and the zones, read spot placement scores and every
+  vCPU class's on-demand and spot quota, check its own grant and Karpenter's role (the controller's
+  role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
+  groups, bound with EKS Pod Identity. On EKS, `connect` and `grant-node-manager` write Karpenter's
+  role to `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the

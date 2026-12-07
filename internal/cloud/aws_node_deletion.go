@@ -29,11 +29,16 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
-
-	standardSpotVCPUQuota = "L-34B43A08"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
+
+var vcpuQuotaCodes = []string{
+	"L-1216C47A", "L-43DA4232", "L-6E869C2A", "L-74FC7D96", "L-DB2E81BA",
+	"L-F7808C92", "L-1945791B", "L-417A185B", "L-2C3B7624", "L-7295265B",
+	"L-34B43A08", "L-85EED4F7", "L-88CF9481", "L-3819A6DF", "L-B5D1601B",
+	"L-7212CCBC", "L-6B0D517C", "L-E3A00192",
+}
 
 type iamRole struct {
 	Role struct {
@@ -141,30 +146,44 @@ func (s trustStatement) requires(operator, key, want string) bool {
 	return false
 }
 
-func nodeRemovalPolicy(cluster EKSCluster, roleName string) string {
+func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []string) string {
 	groups := "arn:" + cluster.Partition + ":autoscaling:" + cluster.Region + ":" + cluster.Account +
 		":autoScalingGroup:*:autoScalingGroupName/*"
 	role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + roleName
-	spotQuota := "arn:" + cluster.Partition + ":servicequotas:" + cluster.Region + ":" + cluster.Account + ":ec2/" +
-		standardSpotVCPUQuota
+	quotas := make([]string, 0, len(vcpuQuotaCodes))
+	for _, code := range vcpuQuotaCodes {
+		quotas = append(quotas, "arn:"+cluster.Partition+":servicequotas:"+cluster.Region+":"+cluster.Account+
+			":ec2/"+code)
+	}
 	ownedGroup := map[string]any{"autoscaling:ResourceTag/kubernetes.io/cluster/" + cluster.Name: "owned"}
 	namedGroup := map[string]any{"autoscaling:ResourceTag/eks:cluster-name": cluster.Name}
-	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{
+	statements := []any{
 		map[string]any{"Sid": "DescribeGroupsAndInstances", "Effect": "Allow",
 			"Action": []string{"autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups",
 				"ec2:DescribeInstances", "ec2:DescribeVolumes"},
 			"Resource": "*"},
+		map[string]any{"Sid": "ReadMachineOffers", "Effect": "Allow",
+			"Action": []string{"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",
+				"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones"},
+			"Resource": "*"},
 		map[string]any{"Sid": "ConfirmOwnGrant", "Effect": "Allow",
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": role},
+	}
+	if len(provisionerRoles) > 0 {
+		statements = append(statements, map[string]any{"Sid": "CheckKarpenterRole", "Effect": "Allow",
+			"Action": "iam:SimulatePrincipalPolicy", "Resource": provisionerRoles})
+	}
+	statements = append(statements,
 		map[string]any{"Sid": "TerminateInThisClustersGroups", "Effect": "Allow",
 			"Action": "autoscaling:TerminateInstanceInAutoScalingGroup", "Resource": groups,
 			"Condition": map[string]any{"StringEquals": ownedGroup}},
 		map[string]any{"Sid": "TerminateInThisClustersNodeGroups", "Effect": "Allow",
 			"Action": "autoscaling:TerminateInstanceInAutoScalingGroup", "Resource": groups,
 			"Condition": map[string]any{"StringEquals": namedGroup}},
-		map[string]any{"Sid": "ReadSpotQuota", "Effect": "Allow",
-			"Action": "servicequotas:GetServiceQuota", "Resource": spotQuota},
-	}})
+		map[string]any{"Sid": "ReadVCPUQuotas", "Effect": "Allow",
+			"Action": "servicequotas:GetServiceQuota", "Resource": quotas},
+	)
+	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
 }
 
 func nodeRemovalPolicyOf(cluster EKSCluster) string {
@@ -347,12 +366,94 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
-	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, check its own grant, " +
-		"read the region's spot vCPU quota, and terminate an instance in a group tagged for this cluster. It cannot " +
-		"launch a machine or change a group's sizes.")
+	roles, ok := provisionerRolesEKS(ctx, runner, &plan, input.Target, agent.cluster, agent.autoMode)
+	if !ok {
+		return NodeDeletion{Plan: plan}
+	}
+	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, the instance types on " +
+		"offer and the zones, read spot placement scores and the region's vCPU quotas, check its own grant and " +
+		"Karpenter's, and terminate an instance in a group tagged for this cluster. It cannot launch a machine or " +
+		"change a group's sizes.")
 	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name,
-		nodeRemovalPolicyOf(agent.cluster)))
-	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
+		nodeRemovalPolicyOf(agent.cluster), roles))
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), roles: roles}
+}
+
+func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,
+	autoMode bool) ([]string, bool) {
+	if autoMode {
+		var described struct {
+			Cluster struct {
+				RoleArn string `json:"roleArn"`
+			} `json:"cluster"`
+		}
+		describe := Cmd(awsCLI, awsArgs(cluster, "eks", "describe-cluster", "--name", cluster.Name)...)
+		if err := runner.JSON(ctx, describe, &described); err != nil {
+			plan.block("AWS would not describe the cluster: "+err.Error(),
+				"Check that your credentials may read "+cluster.ARN()+" (`"+describe.String()+"`), and run this "+
+					"again. Nothing has been changed.")
+			return nil, false
+		}
+		if described.Cluster.RoleArn == "" {
+			plan.note("AWS names no cluster role for " + cluster.Name + ", so the agent cannot check the customer's " +
+				"rules on the role EKS Auto Mode starts machines with.")
+			return nil, true
+		}
+		plan.Found = append(plan.Found, "EKS Auto Mode starts machines with the cluster role "+
+			described.Cluster.RoleArn)
+		return []string{described.Cluster.RoleArn}, true
+	}
+	accounts, err := kube.KarpenterAccounts(ctx, target)
+	if err != nil {
+		plan.block("Karpenter's controllers on this cluster could not be read: "+err.Error(),
+			"Check that your kube credentials may read Deployments and ServiceAccounts, and run this again. "+
+				"Nothing has been changed.")
+		return nil, false
+	}
+	if len(accounts) == 0 {
+		role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + namesFor(cluster).controllerRole
+		plan.Found = append(plan.Found, "No Karpenter controller runs yet, so Karpenter's role is "+role+
+			", the one connect creates")
+		return []string{role}, true
+	}
+	var roles []string
+	for _, account := range accounts {
+		subject := account.Namespace + "/" + account.Name
+		role := account.RoleARN
+		if role == "" {
+			associated, err := serviceAccountRole(ctx, runner, cluster, account.Namespace, account.Name)
+			if err != nil {
+				plan.block("AWS would not read the EKS Pod Identity association of "+subject+": "+err.Error(),
+					"Check that your credentials may list and describe the pod identity associations of "+
+						cluster.ARN()+", and run this again. Nothing has been changed.")
+				return nil, false
+			}
+			role = associated
+		}
+		if role == "" {
+			plan.note("Karpenter runs as " + subject + ", which has no IAM role through IRSA or EKS Pod Identity, " +
+				"so the agent cannot check the customer's rules on Karpenter's role.")
+			continue
+		}
+		plan.Found = append(plan.Found, "Karpenter runs as "+subject+" with the role "+role)
+		if !stringList(roles).has(role) {
+			roles = append(roles, role)
+		}
+	}
+	return roles, true
+}
+
+func serviceAccountRole(ctx context.Context, runner *Runner, cluster EKSCluster, namespace, name string) (string,
+	error) {
+	ids, err := associationIDs(ctx, runner, cluster, namespace, name)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	association, err := describeAssociation(ctx, runner, cluster, ids[0])
+	if err != nil {
+		return "", err
+	}
+	return association.RoleArn, nil
 }
 
 func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, occupant string) {
@@ -705,16 +806,23 @@ func agentRoleStep(runner *Runner, cluster EKSCluster, roleName string, exists b
 	}
 }
 
-func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName string) Step {
-	return inlinePolicyStep(runner, cluster, roleName, policyName, nodeRemovalPolicy(cluster, roleName),
-		"Allow "+roleName+" to remove drained machines of "+cluster.Name+" only",
+func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName string,
+	provisionerRoles []string) Step {
+	checks := "confirm its own grant with a policy simulation"
+	if len(provisionerRoles) > 0 {
+		checks = "confirm its own grant and check Karpenter's role " + strings.Join(provisionerRoles, ", ") +
+			" with a policy simulation"
+	}
+	return inlinePolicyStep(runner, cluster, roleName, policyName, nodeRemovalPolicy(cluster, roleName,
+		provisionerRoles),
+		"Allow "+roleName+" to read machine offers and remove drained machines of "+cluster.Name+" only",
 		"The inline policy "+policyName+" lets it describe Auto Scaling groups, EC2 instances and "+
-			"their EBS volumes, confirm its own grant with a policy simulation, and terminate an instance "+
-			"only in a group of this region tagged kubernetes.io/cluster/"+cluster.Name+"=owned or "+
-			"eks:cluster-name="+cluster.Name+". It may also read the account's standard spot vCPU quota in "+
-			"this region, before Zoorik plans spot machines. It cannot launch a machine or change a group's sizes. "+
-			"IAM cannot require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is "+
-			"named for this cluster, so it never replaces another cluster's.")
+			"their EBS volumes, "+checks+", and terminate an instance only in a group of this region tagged "+
+			"kubernetes.io/cluster/"+cluster.Name+"=owned or eks:cluster-name="+cluster.Name+". Before Zoorik plans "+
+			"new machines it may read the instance types on offer, the zones, spot placement scores and the "+
+			"account's vCPU quotas in this region. It cannot launch a machine or change a group's sizes. IAM cannot "+
+			"require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is named for "+
+			"this cluster, so it never replaces another cluster's.")
 }
 
 func inlinePolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName, policy, title, why string) Step {
@@ -821,14 +929,19 @@ func hasInlinePolicy(ctx context.Context, runner *Runner, cluster EKSCluster, ro
 }
 
 func agentAssociations(ctx context.Context, runner *Runner, cluster EKSCluster) ([]string, error) {
+	return associationIDs(ctx, runner, cluster, kube.AgentNamespace, kube.AgentServiceAccount)
+}
+
+func associationIDs(ctx context.Context, runner *Runner, cluster EKSCluster, namespace, serviceAccount string) (
+	[]string, error) {
 	var listed struct {
 		Associations []struct {
 			AssociationID string `json:"associationId"`
 		} `json:"associations"`
 	}
 	if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "eks", "list-pod-identity-associations",
-		"--cluster-name", cluster.Name, "--namespace", kube.AgentNamespace, "--service-account",
-		kube.AgentServiceAccount)...), &listed); err != nil {
+		"--cluster-name", cluster.Name, "--namespace", namespace, "--service-account", serviceAccount)...),
+		&listed); err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(listed.Associations))

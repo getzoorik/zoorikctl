@@ -39,6 +39,8 @@ const (
 
 	recordRecordedAt = "recordedAt"
 
+	recordProvisionerRole = "provisionerRole"
+
 	provisionerPending = "pending"
 
 	provisionerReady = "ready"
@@ -63,10 +65,11 @@ const (
 )
 
 type ConnectRecord struct {
-	Answer  string
-	Blocker string
-	Key     string
-	Pools   string
+	Answer          string
+	Blocker         string
+	Key             string
+	Pools           string
+	ProvisionerRole string
 }
 
 func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
@@ -106,6 +109,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 		recordBlocker:    record.Blocker,
 		recordRecordedAt: now.UTC().Format(time.RFC3339),
 	}
+	if record.ProvisionerRole != "" {
+		data[recordProvisionerRole] = record.ProvisionerRole
+	}
 	if provisioner, written := previous[recordProvisioner]; written {
 		data[recordProvisioner] = provisioner
 		if pools, held := previous[record.Key]; held && record.Answer == AnswerYes {
@@ -115,6 +121,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 			if _, set := data[key]; !set {
 				data[key] = value
 			}
+		}
+		if record.ProvisionerRole == "" {
+			delete(data, recordProvisionerRole)
 		}
 		return data
 	}
@@ -204,6 +213,19 @@ func NotePoolSize(ctx context.Context, target *Target, pool, left, asked string)
 	_, err = target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Patch(ctx, ConnectRecordName,
 		types.MergePatchType, body, metav1.PatchOptions{FieldManager: FieldManager})
 	return err
+}
+
+func NoteProvisionerRole(ctx context.Context, target *Target, role string) (bool, error) {
+	body, err := json.Marshal(map[string]any{"data": map[string]string{recordProvisionerRole: role}})
+	if err != nil {
+		return false, err
+	}
+	_, err = target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Patch(ctx, ConnectRecordName,
+		types.MergePatchType, body, metav1.PatchOptions{FieldManager: FieldManager})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func DeleteConnectRecord(ctx context.Context, target *Target) error {
@@ -444,6 +466,47 @@ func KarpenterNodeGroups(ctx context.Context, target *Target) ([]string, []strin
 		}
 	}
 	return groups, instances, nil
+}
+
+type ControllerAccount struct {
+	Namespace string
+	Name      string
+	RoleARN   string
+}
+
+func KarpenterAccounts(ctx context.Context, target *Target) ([]ControllerAccount, error) {
+	controllers, err := karpenterControllers(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	var accounts []ControllerAccount
+	for _, controller := range controllers {
+		deployment, err := target.Clientset.AppsV1().Deployments(controller.Namespace).Get(ctx, controller.Name,
+			metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		name := deployment.Spec.Template.Spec.ServiceAccountName
+		if name == "" {
+			name = "default"
+		}
+		if slices.ContainsFunc(accounts, func(account ControllerAccount) bool {
+			return account.Namespace == controller.Namespace && account.Name == name
+		}) {
+			continue
+		}
+		account := ControllerAccount{Namespace: controller.Namespace, Name: name}
+		serviceAccount, err := target.Clientset.CoreV1().ServiceAccounts(controller.Namespace).Get(ctx, name,
+			metav1.GetOptions{})
+		switch {
+		case err == nil:
+			account.RoleARN = strings.TrimSpace(serviceAccount.Annotations[EKSRoleARNAnnotation])
+		case !apierrors.IsNotFound(err):
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	return accounts, nil
 }
 
 func appendNew(list []string, value string) []string {

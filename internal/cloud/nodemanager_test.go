@@ -23,8 +23,9 @@ func intPointer(value int) *int {
 	return &value
 }
 
-func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
-	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop")
+func TestNodeRemovalPolicyKeepsSevenStatements(t *testing.T) {
+	karpenter := "arn:aws:iam::111122223333:role/KarpenterControllerRole-shop"
+	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop", []string{karpenter})
 	var policy struct {
 		Statement []struct {
 			Sid      string `json:"Sid"`
@@ -39,22 +40,32 @@ func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
 	for _, statement := range policy.Statement {
 		sids = append(sids, statement.Sid)
 	}
-	want := []string{"DescribeGroupsAndInstances", "ConfirmOwnGrant", "TerminateInThisClustersGroups",
-		"TerminateInThisClustersNodeGroups", "ReadSpotQuota"}
+	want := []string{"DescribeGroupsAndInstances", "ReadMachineOffers", "ConfirmOwnGrant", "CheckKarpenterRole",
+		"TerminateInThisClustersGroups", "TerminateInThisClustersNodeGroups", "ReadVCPUQuotas"}
 	if !reflect.DeepEqual(sids, want) {
 		t.Fatalf("statements = %v, want %v", sids, want)
 	}
-	quota := policy.Statement[4]
-	if quota.Action != "servicequotas:GetServiceQuota" ||
-		quota.Resource != "arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08" {
-		t.Fatalf("spot quota statement = %+v", quota)
+	reads := policy.Statement[1]
+	if !reflect.DeepEqual(reads.Action, []any{"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",
+		"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones"}) || reads.Resource != "*" {
+		t.Fatalf("read statement = %+v", reads)
 	}
-	if strings.Contains(document, "GetSpotPlacementScores") {
-		t.Fatal("the policy asks for spot placement scores")
+	if check := policy.Statement[3]; check.Action != "iam:SimulatePrincipalPolicy" ||
+		!reflect.DeepEqual(check.Resource, []any{karpenter}) {
+		t.Fatalf("Karpenter role statement = %+v", check)
+	}
+	quotas, _ := policy.Statement[6].Resource.([]any)
+	if policy.Statement[6].Action != "servicequotas:GetServiceQuota" || len(quotas) != 18 ||
+		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-1216C47A")) ||
+		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08")) {
+		t.Fatalf("quota statement = %+v", policy.Statement[6])
+	}
+	if strings.Contains(nodeRemovalPolicy(testEKS, "zoorik-agent-shop", nil), "CheckKarpenterRole") {
+		t.Fatal("the policy checks a Karpenter role it was not given")
 	}
 }
 
-func TestSpotQuotaRoleOnlyReadsUsages(t *testing.T) {
+func TestOfferReaderRoleOnlyReads(t *testing.T) {
 	var role struct {
 		Name             string
 		Actions          []string
@@ -63,18 +74,20 @@ func TestSpotQuotaRoleOnlyReadsUsages(t *testing.T) {
 		NotDataActions   []string
 		AssignableScopes []string
 	}
-	if err := json.Unmarshal([]byte(spotQuota.definition("sub")), &role); err != nil {
+	if err := json.Unmarshal([]byte(offerReader.definition("sub")), &role); err != nil {
 		t.Fatal(err)
 	}
-	if role.Name != "Zoorik Spot Quota Reader v1" ||
-		!reflect.DeepEqual(role.Actions, []string{"Microsoft.Compute/locations/usages/read"}) ||
+	if role.Name != "Zoorik Machine Offer Reader v2" ||
+		!reflect.DeepEqual(role.Actions, []string{"Microsoft.Compute/skus/read",
+			"Microsoft.Compute/locations/usages/read", "Microsoft.Compute/locations/placementScores/generate/action",
+			"Microsoft.PolicyInsights/checkPolicyRestrictions/read"}) ||
 		!reflect.DeepEqual(role.AssignableScopes, []string{"/subscriptions/sub"}) ||
 		len(role.NotActions)+len(role.DataActions)+len(role.NotDataActions) != 0 {
 		t.Fatalf("role = %+v", role)
 	}
 }
 
-func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
+func TestConnectAssignsTheOfferReaderRoleOnTheSubscriptionByID(t *testing.T) {
 	const subscription = "00000000-0000-0000-0000-000000000000"
 	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/" + subscription +
 		"/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
@@ -86,8 +99,8 @@ func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
 "aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
 "securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
-"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo "${QUOTA_ROLE:-[]}" ;;
-"role assignment list"*"--role def-quota "*) echo "${QUOTA_ASSIGNED:-[]}" ;;
+"role definition list"*"--name Zoorik Machine Offer Reader v2 "*) echo "${OFFER_ROLE:-[]}" ;;
+"role assignment list"*"--role def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
 *) echo '[]' ;;
 esac`)
@@ -103,8 +116,8 @@ esac`)
 	want := []string{
 		`Define the role "Zoorik Node Manager v1" in subscription ` + subscription,
 		`Assign "Zoorik Node Manager v1" to zoorik-agent-shop on shop only`,
-		`Define the role "Zoorik Spot Quota Reader v1" in subscription ` + subscription,
-		`Assign "Zoorik Spot Quota Reader v1" to zoorik-agent-shop on subscription ` + subscription,
+		`Define the role "Zoorik Machine Offer Reader v2" in subscription ` + subscription,
+		`Assign "Zoorik Machine Offer Reader v2" to zoorik-agent-shop on subscription ` + subscription,
 	}
 	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
@@ -114,7 +127,9 @@ esac`)
 		t.Fatalf("assignment command = %s", assign.Commands[0])
 	}
 
-	t.Setenv("QUOTA_ROLE", `[{"id":"def-quota","permissions":[{"actions":["Microsoft.Compute/locations/usages/read"]}]}]`)
+	t.Setenv("OFFER_ROLE", `[{"id":"def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
+		`"Microsoft.Compute/locations/usages/read","Microsoft.Compute/locations/placementScores/generate/action",`+
+		`"Microsoft.PolicyInsights/checkPolicyRestrictions/read"]}]}]`)
 	ran = nil
 	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
 		t.Fatal(err)
@@ -125,7 +140,7 @@ esac`)
 			created = &ran[i]
 		}
 	}
-	if created == nil || argAfter(*created, "--role") != "def-quota" ||
+	if created == nil || argAfter(*created, "--role") != "def-offer" ||
 		argAfter(*created, "--scope") != "/subscriptions/"+subscription ||
 		argAfter(*created, "--assignee-object-id") != "agent" {
 		t.Fatalf("assigned with %v", created)
@@ -133,8 +148,8 @@ esac`)
 	if kept := assign.Kept(); kept != "" {
 		t.Fatalf("kept = %q", kept)
 	}
-	t.Setenv("QUOTA_ROLE", "[]") // Azure's list by name drops a new role for some minutes
-	t.Setenv("QUOTA_ASSIGNED", `[{"principalId":"agent","scope":"/subscriptions/`+subscription+`"}]`)
+	t.Setenv("OFFER_ROLE", "[]")
+	t.Setenv("OFFER_ASSIGNED", `[{"principalId":"agent","scope":"/subscriptions/`+subscription+`"}]`)
 	if inPlace, err := assign.Check(context.Background()); err != nil || !inPlace {
 		t.Fatalf("in place = %v, %v after assigning, while Azure does not list the role by name", inPlace, err)
 	}
@@ -143,8 +158,8 @@ esac`)
 	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
 		t.Fatalf("a sign-in that may not assign on the subscription stopped the grant: %v", err)
 	}
-	if kept := assign.Kept(); !strings.HasPrefix(kept, "not granted, as your sign-in may not assign it on the "+
-		"subscription") {
+	if kept := assign.Kept(); !strings.HasPrefix(kept, "not granted, as your sign-in may not assign \"Zoorik "+
+		"Machine Offer Reader v2\" on subscription "+subscription) {
 		t.Fatalf("kept = %q", kept)
 	}
 }

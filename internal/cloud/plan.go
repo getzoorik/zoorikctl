@@ -44,6 +44,8 @@ const (
 
 	nodeManagerRole = "Zoorik Node Manager v1"
 
+	offerReaderRole = "Zoorik Machine Offer Reader v2"
+
 	spotQuotaRole = "Zoorik Spot Quota Reader v1"
 
 	spotCapacityRole = "Zoorik Spot Capacity Reader v1"
@@ -142,7 +144,15 @@ func (b Binding) InjectedEnv() (string, string) {
 
 type NodeDeletion struct {
 	Plan
-	Bind func(ctx context.Context) (Binding, error)
+	Bind  func(ctx context.Context) (Binding, error)
+	roles []string
+}
+
+func (d NodeDeletion) ProvisionerRole() string {
+	if len(d.roles) == 0 {
+		return ""
+	}
+	return d.roles[0]
 }
 
 type VMDisks struct {

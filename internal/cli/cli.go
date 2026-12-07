@@ -261,25 +261,30 @@ CONNECT
   empties every other pool onto zoorik, one machine at a time, each app's new copy first. The AKS
   system pool keeps one machine. No pool is deleted, and disconnect puts every pool back. With Node
   optimization on, connect:
-    1. grants one cloud permission: read the pools and remove machines.
+    1. grants one cloud permission: read the pools and the machine offers, and remove machines.
        AKS   turns on workload identity and the OIDC issuer if they are off; creates the managed
              identity zoorik-agent-<cluster> with the federated credential zoorik-agent for
              zoorik-agent/zoorik-agent; defines the role "Zoorik Node Manager v1" (read the cluster,
              its agent pools and machines and its own permissions there; delete machines) and assigns
-             it on this cluster only; defines the read-only role "Zoorik Spot Quota Reader v1" (read
-             the region's compute quotas, the spot vCPU quota among them) and assigns it on the
+             it on this cluster only; defines the read-only role "Zoorik Machine Offer Reader v2"
+             (read the machine sizes on offer, the compute quotas and their use and spot placement
+             scores, and ask Azure Policy whether a size is allowed) and assigns it on the
              subscription, the only scope Azure offers it at. It removes the identity's
              "Zoorik Node Removal v1" and "v2" assignments on the cluster, and its
-             "Zoorik Spot Capacity Reader v1" assignment with that role's definition.
+             "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1" assignments with
+             those roles' definitions.
        EKS   creates the IAM role zoorik-agent-<cluster> (zoorik-agent-<cluster>-<region> when
              another cluster holds that name) whose inline policy ZoorikNodeRemoval-<cluster>-<hash>
-             may describe Auto Scaling groups, instances and their volumes, check its own grant, read
-             the region's spot vCPU quota, and terminate an instance only in a group tagged for this
-             cluster, bound with EKS Pod Identity.
+             may describe Auto Scaling groups, instances and their volumes, the instance types on
+             offer and the zones; read spot placement scores and every vCPU class's on-demand and
+             spot quota; check its own grant and Karpenter's role (the controller's role, or the
+             cluster role on EKS Auto Mode) with a policy simulation; and terminate an instance only
+             in a group tagged for this cluster, bound with EKS Pod Identity.
     2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: whether
-       Node optimization is on, any blocker, and how every pool is, for disconnect, each system
-       pool's machine size among it. A later connect keeps the pool values written with Node
-       optimization on, and a later connect with it on adds the pools made since.
+       Node optimization is on, any blocker, how every pool is, for disconnect, each system pool's
+       machine size among it, and on EKS Karpenter's role as provisionerRole. A later connect keeps
+       the pool values written with Node optimization on, and a later connect with it on adds the
+       pools made since.
     3. AKS   turns the cluster autoscaler off on each autoscaled pool (the pool keeps its machines),
              changes each system pool to the cheapest machine size with the same CPU and memory,
              when one is cheaper at Azure's list price (az aks nodepool update --node-vm-size, Azure
@@ -414,11 +419,12 @@ DISCONNECT
        deletes the Recommendation and ActionRequest definitions with their records. On a yes, with
        your own az or aws sign-in, it removes what zoorikctl created for the cloud permission. On
        AKS: the "Zoorik Node Manager v1", "Zoorik Node Removal v2" and "v1" assignments on the
-       cluster, the "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1" assignments
-       of the agent's identity on the subscription, the federated credential and the managed
-       identity zoorik-agent-<cluster>, only when zoorikctl created that identity, and the five
-       roles, unless something else is still assigned them or your sign-in may not delete them, and
-       Guard's "AcrPull" and "AcrPush" assignments described "Zoorik Guard for <cluster id>". On
+       cluster; the "Zoorik Machine Offer Reader v2", "Zoorik Spot Quota Reader v1" and
+       "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription;
+       the federated credential and the managed identity zoorik-agent-<cluster>, only when
+       zoorikctl created that identity; the six roles, unless something else is still assigned
+       them or your sign-in may not delete them; and Guard's "AcrPull" and "AcrPush" assignments
+       described "Zoorik Guard for <cluster id>". On
        EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
        ZoorikGuardRegistry-<cluster>-<hash>, and the pod identity association and the IAM role
        zoorik-agent-<cluster>, only when zoorikctl created that role.
@@ -455,11 +461,12 @@ DISCONNECT
 
 GRANT-NODE-MANAGER
   Grants connect's cloud permission for a cluster that is already connected, with no connect token:
-  read the pools and remove machines. It reads the cluster and your own az or aws sign-in, prints
-  every change, and asks "Let Zoorik read the pools and remove machines in <cluster>, with
-  <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed agent (the
-  azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its service account;
-  EKS Pod Identity needs neither) and restarts the agent so its credentials are injected. Running it
+  read the pools and the machine offers, and remove machines. It reads the cluster and your own az
+  or aws sign-in, prints every change, and asks "Let Zoorik read the pools and remove machines in
+  <cluster>, with <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed
+  agent (the azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its
+  service account; EKS Pod Identity needs neither) and restarts the agent so its credentials are
+  injected. On EKS it writes Karpenter's role to the connect record as provisionerRole. Running it
   again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
