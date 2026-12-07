@@ -461,12 +461,13 @@ DISCONNECT
 
 GRANT-NODE-MANAGER
   Grants connect's cloud permission for a cluster that is already connected, with no connect token:
-  read the pools and remove machines. It reads the cluster and your own az or aws sign-in, prints
-  every change, and asks "Let Zoorik read the pools and remove machines in <cluster>, with
-  <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed agent (the
-  azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its service account;
-  EKS Pod Identity needs neither) and restarts the agent so its credentials are injected. Running it
-  again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
+  read the pools and the machine offers, and remove machines. It reads the cluster and your own az
+  or aws sign-in, prints every change, and asks "Let Zoorik read the pools and remove machines in
+  <cluster>, with <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed
+  agent (the azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its
+  service account; EKS Pod Identity needs neither) and restarts the agent so its credentials are
+  injected. Running it again changes nothing. A local cluster has no machine to remove, so nothing
+  is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
