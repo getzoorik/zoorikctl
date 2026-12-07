@@ -46,17 +46,20 @@ func (u *unfinished) Error() string {
 // unread why Zoorik's access cannot be looked for.
 type cloudChanges struct {
 	cloud.Disconnect
-	putBack []cloud.Step
-	blocked string
-	pending []cloud.Step
-	unread  string
-	agreed  bool
-	unasked bool
-	left    []cloud.Step
+	ending   cloud.Plan
+	endHolds []cloud.Step
+	putBack  []cloud.Step
+	blocked  string
+	pending  []cloud.Step
+	unread   string
+	agreed   bool
+	unasked  bool
+	left     []cloud.Step
 }
 
 func (c cloudChanges) clean() bool {
-	return c.blocked == "" && c.unread == "" && len(c.putBack) == 0 && len(c.pending) == 0
+	return c.blocked == "" && c.unread == "" && len(c.endHolds) == 0 && len(c.putBack) == 0 &&
+		len(c.pending) == 0
 }
 
 func (c cloudChanges) done() bool {
@@ -143,7 +146,8 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	}
 	changes := planCloud(ctx, out, target, identity, identifyErr, occupant, recorded, lost)
 	deletes := coral && !lost && plan.Undeletable() == ""
-	leaving := plan.Untold() == "" && (len(changes.putBack) > 0 || len(plan.PutBack) > 0 || deletes)
+	leaving := plan.Untold() == "" && (len(changes.endHolds) > 0 || len(changes.putBack) > 0 ||
+		len(plan.PutBack) > 0 || deletes)
 	printDisconnectPlan(out, plan, holds, changes, leaving, deletes, lost)
 	tells := !plan.Empty()
 	if !tells && changes.clean() && holds.Empty() {
@@ -169,7 +173,7 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 			return err
 		}
 	}
-	if !tells && !changes.agreed && holds.Empty() {
+	if !tells && !changes.agreed && holds.Empty() && len(changes.endHolds) == 0 {
 		out.Blank()
 		printCloudLeft(out, changes, false)
 		return &unfinished{code: changes.code()}
@@ -190,6 +194,16 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 		return disconnectRefused(target, err, "Every step already done stays done, and running the same "+
 			"command again resumes where this one stopped.")
 	}
+	apply := func(plan cloud.Plan, steps []cloud.Step) error {
+		if err := applySteps(ctx, out, plan, steps); err != nil {
+			if ctx.Err() != nil {
+				return stopped(ctx.Err())
+			}
+			warnings.flush()
+			return err
+		}
+		return nil
+	}
 	zoorik := zoorikAt(plan)
 	if err := plan.WakeCluster(ctx, target, time.Now(), report); err != nil {
 		return stopped(err)
@@ -204,12 +218,13 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 		}
 		out.Success(zoorik + ": told that this cluster is leaving; it stops changing its machines")
 	}
+	if len(changes.endHolds) > 0 {
+		if err := apply(changes.ending, changes.endHolds); err != nil {
+			return err
+		}
+	}
 	if len(changes.putBack) > 0 {
-		if err := applySteps(ctx, out, changes.PutBack, changes.putBack); err != nil {
-			if ctx.Err() != nil {
-				return stopped(ctx.Err())
-			}
-			warnings.flush()
+		if err := apply(changes.PutBack, changes.putBack); err != nil {
 			return err
 		}
 	}
@@ -432,9 +447,11 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 		}
 		return plan.Pending()
 	}
-	if signedIn {
-		changes.PutBack.Steps = append(append([]cloud.Step{}, changes.Undo.EndHolds...), changes.PutBack.Steps...)
-	}
+	changes.ending = cloud.Plan{Cloud: changes.Undo.Cloud, Provisioner: changes.Undo.Provisioner,
+		Credential: changes.Undo.Credential, Cluster: changes.Undo.Cluster, Steps: changes.Undo.EndHolds}
+	unended := ""
+	changes.endHolds = checked(&changes.ending, &unended)
+	changes.unread = cmp.Or(changes.unread, unended)
 	changes.putBack = checked(&changes.PutBack, &changes.blocked)
 	changes.pending = checked(&changes.Undo, &changes.unread)
 	return changes
@@ -448,7 +465,8 @@ func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, holds *kube.Ho
 			out.Item(item.Describe())
 		}
 	}
-	if leaving || lost || len(changes.PutBack.Steps) > 0 || len(changes.PutBack.Notes) > 0 || len(plan.PutBack) > 0 {
+	if leaving || lost || len(changes.ending.Steps) > 0 || len(changes.PutBack.Steps) > 0 ||
+		len(changes.PutBack.Notes) > 0 || len(plan.PutBack) > 0 {
 		if len(changes.Undo.EndHolds) > 0 {
 			out.Section("Step 1: End the Holds and Put the Node Pools Back")
 		} else {
@@ -469,6 +487,7 @@ func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, holds *kube.Ho
 				out.Item(line)
 			}
 		}
+		printSetupPlan(out, changes.ending)
 		printSetupPlan(out, changes.PutBack)
 		for _, item := range plan.PutBack {
 			out.Item(item.Describe())
