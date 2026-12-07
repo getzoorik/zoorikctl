@@ -56,7 +56,7 @@ zoorikctl vm connect --connect-token="<token>" --api-region="us"
 |---|---|
 | `zoorikctl cluster prepare` | Reads the cluster, says what adds its nodes, and reports whether each node pool is ready for live migration. It changes nothing. |
 | `zoorikctl cluster connect` | Installs the Zoorik agent with the install the connect token was opened for, and lets Zoorik run the cluster's machines when the token has Node optimization on. |
-| `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, hold capacity and remove machines, for a cluster that is already connected. |
+| `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, and remove machines, for a cluster that is already connected. |
 | `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
 | `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
 | `zoorikctl version` | Prints the version. |
@@ -121,27 +121,18 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   which `disconnect` uses to put them back. Where Node Auto Provisioning cannot run (for example
   kubenet or Calico on AKS), `connect` says why and changes nothing.
 - **The cloud permission** (`connect` with Node optimization on, or `grant-node-manager`): read the pools and the
-  machine offers, hold capacity for new machines, and remove machines. On AKS: it turns on workload
-  identity and the OIDC issuer if they are off, and creates a managed identity
-  `zoorik-agent-<cluster>` with the custom role "Zoorik Node Manager v1" on this cluster only and the
-  read-only role "Zoorik Machine Offer Reader v2" on the subscription (the machine sizes on offer,
-  the compute quotas and their use, spot placement scores, and whether Azure Policy allows a size).
-  It creates the resource group `zoorik-hold-<cluster>` in the cluster's region with the Targeted
-  capacity reservation groups `zoorik-hold-zonal` (every zone; none in a region without zones) and
-  `zoorik-hold-regional`, and gives the identity the role "Zoorik Machine Holder v1" on that
-  resource group only: read the groups, and read, create, change and delete their members. When
-  the cluster's control-plane identity is user-assigned, it gets "Contributor" on that resource
-  group only, so AKS can link machines to the groups; `zoorikctl` changes no cluster's identity.
-  A re-connect removes the older "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1".
-  On EKS: an IAM role `zoorik-agent-<cluster>` whose policy may describe Auto Scaling groups,
-  instances and their volumes, the instance types on offer, the zones and the capacity
-  reservations, read spot placement scores and every vCPU class's on-demand and spot quota, check
-  its own grant and Karpenter's role (the controller's role, or the cluster role on EKS Auto Mode),
-  create a targeted capacity reservation with an end date only when it is tagged
-  `zoorik.com/cluster=<cluster>`, cancel only a reservation with that tag, and terminate an
-  instance only in this cluster's groups, bound with EKS Pod Identity. Once these rights are
-  granted, `connect` writes `holds=yes` to `zoorik-connect-record`, and on EKS the role it granted
-  as `provisionerRole`.
+  machine offers, and remove machines. On AKS: it turns on workload identity and the OIDC issuer if
+  they are off, and creates a managed identity `zoorik-agent-<cluster>` with the custom role
+  "Zoorik Node Manager v1" on this cluster only and the read-only role
+  "Zoorik Machine Offer Reader v2" on the subscription (the machine sizes on offer, the compute
+  quotas and their use, spot placement scores, and whether Azure Policy allows a size). A re-connect
+  removes the older "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1". On EKS: an
+  IAM role `zoorik-agent-<cluster>` whose policy may describe Auto Scaling groups, instances and
+  their volumes, the instance types on offer and the zones, read spot placement scores and every
+  vCPU class's on-demand and spot quota, check its own grant and Karpenter's role (the controller's
+  role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
+  groups, bound with EKS Pod Identity. On EKS, `connect` writes Karpenter's role to
+  `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the
@@ -160,10 +151,7 @@ asks one question only when `zoorikctl` left Zoorik's access in the cloud.
 
 1. **It puts your node pools back.** It tells Zoorik that the cluster is leaving, so Zoorik stops
    changing its machines; if Zoorik cannot be reached, it stops there and changes nothing. Then,
-   with your `az` or `aws` sign-in and without asking, it ends Zoorik's holds (on AKS each member of
-   `zoorik-hold-zonal` and `zoorik-hold-regional` goes to 0; on EKS each open capacity reservation
-   tagged `zoorik.com/cluster=<cluster>` is cancelled; a machine already linked keeps running), and
-   it puts each pool back as
+   with your `az` or `aws` sign-in and without asking, it puts each pool back as
    `zoorik-connect-record` holds it, turns the built-in pools back on if they were on, and scales a
    cluster autoscaler that `connect` stopped back to what it was. On AKS a system pool that `connect`
    moved to a cheaper machine size gets its old size back first. On AKS each pool gets its machine
@@ -176,11 +164,7 @@ asks one question only when `zoorikctl` left Zoorik's access in the cloud.
 3. **It removes the rest.** It tells Zoorik that the cluster leaves the console, stops the agent, and
    removes the lock, the copy-first gate, the webhook, roles and policies. It hands back what Zoorik
    changed on your autoscalers, workloads and nodes, each field only if it is still as Zoorik left
-   it. It deletes the hold NodePools and AKSNodeClasses `zoorik-hold-zonal` and
-   `zoorik-hold-regional` that have no linked machine. On a yes, it removes the access `zoorikctl`
-   granted in the cloud: on AKS also the capacity reservation groups with no linked machine, and
-   the resource group `zoorik-hold-<cluster>` once nothing is left in it. One with a linked machine
-   stays, with its node class and pool. Last, it deletes the
+   it. On a yes, it removes the access `zoorikctl` granted in the cloud. Last, it deletes the
    resource definitions, the Helm release and the namespace. Node Auto Provisioning and Karpenter
    stay installed. Where the live-migration daemon ran, the `zoorik-runc` runtime in containerd's
    configuration and the daemon's files on the nodes stay, and so does the RuntimeClass `zoorik-runc`

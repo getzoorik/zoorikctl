@@ -261,8 +261,7 @@ CONNECT
   empties every other pool onto zoorik, one machine at a time, each app's new copy first. The AKS
   system pool keeps one machine. No pool is deleted, and disconnect puts every pool back. With Node
   optimization on, connect:
-    1. grants one cloud permission: read the pools and the machine offers, hold capacity for new
-       machines, and remove machines.
+    1. grants one cloud permission: read the pools and the machine offers, and remove machines.
        AKS   turns on workload identity and the OIDC issuer if they are off; creates the managed
              identity zoorik-agent-<cluster> with the federated credential zoorik-agent for
              zoorik-agent/zoorik-agent; defines the role "Zoorik Node Manager v1" (read the cluster,
@@ -270,31 +269,22 @@ CONNECT
              it on this cluster only; defines the read-only role "Zoorik Machine Offer Reader v2"
              (read the machine sizes on offer, the compute quotas and their use and spot placement
              scores, and ask Azure Policy whether a size is allowed) and assigns it on the
-             subscription, the only scope Azure offers it at. It creates the resource group
-             zoorik-hold-<cluster> in the cluster's region with the Targeted capacity reservation
-             groups zoorik-hold-zonal (every zone of the region; left out in a region without zones)
-             and zoorik-hold-regional; defines the role "Zoorik Machine Holder v1" (read the groups;
-             read, create, change and delete their members) and assigns it on that resource group
-             only; and, when the cluster's control-plane identity is user-assigned, assigns it
-             "Contributor" on that resource group only, so AKS may link machines to the groups. It
-             changes no cluster's identity. It removes the identity's "Zoorik Node Removal v1" and
-             "v2" assignments on the cluster, and its "Zoorik Spot Quota Reader v1" and
-             "Zoorik Spot Capacity Reader v1" assignments with those roles' definitions.
+             subscription, the only scope Azure offers it at. It removes the identity's
+             "Zoorik Node Removal v1" and "v2" assignments on the cluster, and its
+             "Zoorik Spot Quota Reader v1" and "Zoorik Spot Capacity Reader v1" assignments with
+             those roles' definitions.
        EKS   creates the IAM role zoorik-agent-<cluster> (zoorik-agent-<cluster>-<region> when
              another cluster holds that name) whose inline policy ZoorikNodeRemoval-<cluster>-<hash>
              may describe Auto Scaling groups, instances and their volumes, the instance types on
-             offer, the zones and the capacity reservations; read spot placement scores and every
-             vCPU class's on-demand and spot quota; check its own grant and Karpenter's role (the
-             controller's role, or the cluster role on EKS Auto Mode) with a policy simulation;
-             create a targeted capacity reservation with an end date only when it is tagged
-             zoorik.com/cluster=<cluster>, and cancel only a reservation with that tag; and terminate
-             an instance only in a group tagged for this cluster, bound with EKS Pod Identity.
+             offer and the zones; read spot placement scores and every vCPU class's on-demand and
+             spot quota; check its own grant and Karpenter's role (the controller's role, or the
+             cluster role on EKS Auto Mode) with a policy simulation; and terminate an instance only
+             in a group tagged for this cluster, bound with EKS Pod Identity.
     2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: whether
        Node optimization is on, any blocker, how every pool is, for disconnect, each system pool's
-       machine size among it, and holds=yes once the rights to hold capacity are granted, with
-       the role they were granted to on EKS. A later
-       connect keeps the pool values written with Node optimization on, and a later connect with it
-       on adds the pools made since.
+       machine size among it, and on EKS Karpenter's role as provisionerRole. A later connect keeps
+       the pool values written with Node optimization on, and a later connect with it on adds the
+       pools made since.
     3. AKS   turns the cluster autoscaler off on each autoscaled pool (the pool keeps its machines),
              changes each system pool to the cheapest machine size with the same CPU and memory,
              when one is cheaper at Azure's list price (az aks nodepool update --node-vm-size, Azure
@@ -400,10 +390,7 @@ DISCONNECT
        machine count, with its cluster autoscaler off, since AKS refuses the autoscaler while Node
        Auto Provisioning is on (while it is off, the autoscaler comes back on with its range from
        connect); and Node Auto Provisioning's built-in pools default and system-surge
-       back on, when they were on at connect or connect turned Node Auto Provisioning on. Before
-       that, it ends Zoorik's holds: on AKS each member of zoorik-hold-zonal and
-       zoorik-hold-regional goes to 0, and on EKS each open capacity reservation tagged
-       zoorik.com/cluster=<cluster> is cancelled; a machine already linked keeps running. NodePool
+       back on, when they were on at connect or connect turned Node Auto Provisioning on. NodePool
        system-surge gets its CPU limit back if a connect that stopped part-way left it at 0. On EKS:
        each node group's and Auto Scaling group's minimum, maximum and desired size (a larger
        desired size now is kept, up to that maximum), and EKS Auto Mode's built-in pools, with the
@@ -429,18 +416,13 @@ DISCONNECT
        update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
        notes on your workloads, and its taints, cordons, pins and notes on your nodes. A
        HorizontalPodAutoscaler Zoorik created is held at its current replicas and deleted. It
-       deletes the Recommendation and ActionRequest definitions with their records. It deletes the
-       hold NodePools and AKSNodeClasses zoorik-hold-zonal and zoorik-hold-regional that have no
-       linked machine; one with a linked machine stays. On a yes, with your own az or aws sign-in,
-       it removes what zoorikctl created for the cloud permission. On AKS: each capacity reservation
-       group in zoorik-hold-<cluster> with no linked machine, with its members; the
-       "Zoorik Machine Holder v1" assignments on that resource group; the resource group itself,
-       with its "Contributor" assignments, once no group is left in it and zoorikctl created it;
-       the "Zoorik Node Manager v1", "Zoorik Node Removal v2" and "v1" assignments on the cluster;
-       the "Zoorik Machine Offer Reader v2", "Zoorik Spot Quota Reader v1" and
+       deletes the Recommendation and ActionRequest definitions with their records. On a yes, with
+       your own az or aws sign-in, it removes what zoorikctl created for the cloud permission. On
+       AKS: the "Zoorik Node Manager v1", "Zoorik Node Removal v2" and "v1" assignments on the
+       cluster; the "Zoorik Machine Offer Reader v2", "Zoorik Spot Quota Reader v1" and
        "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription;
        the federated credential and the managed identity zoorik-agent-<cluster>, only when
-       zoorikctl created that identity; the seven roles, unless something else is still assigned
+       zoorikctl created that identity; the six roles, unless something else is still assigned
        them or your sign-in may not delete them; and Guard's "AcrPull" and "AcrPush" assignments
        described "Zoorik Guard for <cluster id>". On
        EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
@@ -484,9 +466,7 @@ GRANT-NODE-MANAGER
   <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed agent (the
   azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its service account;
   EKS Pod Identity needs neither) and restarts the agent so its credentials are injected. Running it
-  again changes nothing. A local cluster has no machine to remove, so nothing is set up there. The
-  rights to read machine offers and hold capacity come with it; Coral holds capacity for new
-  machines only once a connect has written holds=yes to the connect record.
+  again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
