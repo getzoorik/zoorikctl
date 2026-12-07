@@ -248,7 +248,7 @@ func TestConnectRecordAnswerWithoutRecord(t *testing.T) {
 	}
 }
 
-func TestWithoutNodeManagerGrant(t *testing.T) {
+func TestWithoutGrant(t *testing.T) {
 	doc := func(name, grant string) setup.Document {
 		item := &unstructured.Unstructured{}
 		item.SetName(name)
@@ -257,14 +257,17 @@ func TestWithoutNodeManagerGrant(t *testing.T) {
 		}
 		return item
 	}
-	kept := WithoutNodeManagerGrant([]setup.Document{doc("agent", ""), doc("manager", NodeManagerGrant),
-		doc("daemon", LiveMigrationGrant)})
-	var names []string
-	for _, item := range kept {
-		names = append(names, item.GetName())
-	}
-	if !reflect.DeepEqual(names, []string{"agent", "daemon"}) {
-		t.Fatalf("kept %v", names)
+	docs := []setup.Document{doc("agent", ""), doc("manager", NodeManagerGrant), doc("daemon", LiveMigrationGrant),
+		doc("patch", GuardGrant)}
+	for grant, want := range map[string][]string{NodeManagerGrant: {"agent", "daemon", "patch"},
+		GuardGrant: {"agent", "manager", "daemon"}} {
+		var names []string
+		for _, item := range WithoutGrant(docs, grant) {
+			names = append(names, item.GetName())
+		}
+		if !reflect.DeepEqual(names, want) {
+			t.Fatalf("without %s kept %v", grant, names)
+		}
 	}
 }
 

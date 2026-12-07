@@ -49,17 +49,12 @@ func TestDisconnectCallsWithoutAnAnswerAreUnreachable(t *testing.T) {
 	}
 }
 
-func TestFetchAgentSetupAsksForTheGuardLanesTurnedOn(t *testing.T) {
-	for guard, query := range map[string]string{"": "", GuardScanning: "guard=scanning", GuardFixing: "guard=fixing"} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != InstallSetupPath || r.URL.RawQuery != query {
-				t.Errorf("guard %q: got %s?%s", guard, r.URL.Path, r.URL.RawQuery)
-			}
-			_, _ = w.Write([]byte(`{"setup":"kind: Namespace"}`))
-		}))
-		if _, err := New(server.URL, "key").FetchAgentSetup(context.Background(), guard); err != nil {
-			t.Errorf("guard %q: %v", guard, err)
-		}
-		server.Close()
+func TestFetchAgentSetupReadsTheTokensGuardSwitch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"setup":"kind: Namespace","guard":true}`))
+	}))
+	defer server.Close()
+	if install, err := New(server.URL, "key").FetchAgentSetup(context.Background()); err != nil || !install.Guard {
+		t.Fatalf("install = %+v, err = %v", install, err)
 	}
 }

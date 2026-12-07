@@ -69,10 +69,10 @@ type ConnectRecord struct {
 	Pools   string
 }
 
-func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
+func WithoutGrant(docs []setup.Document, grant string) []setup.Document {
 	kept := make([]setup.Document, 0, len(docs))
 	for _, doc := range docs {
-		if doc.GetLabels()[GrantLabel] != NodeManagerGrant {
+		if doc.GetLabels()[GrantLabel] != grant {
 			kept = append(kept, doc)
 		}
 	}

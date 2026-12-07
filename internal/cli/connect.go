@@ -32,7 +32,6 @@ type connectOptions struct {
 	ClusterResourceGiven bool
 	CloudIdentity        string
 	WebhookHostNetwork   bool
-	GuardScanning        bool
 	Guard                bool
 	GuardRegistry        string
 	Verbose              bool
@@ -48,7 +47,8 @@ var (
 func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error) {
 	options := &connectOptions{}
 	set := flag.NewFlagSet("zoorikctl cluster connect", flag.ContinueOnError)
-	commonFlags(set, &options.commonOptions)
+	targetFlags(set, &options.commonOptions)
+	set.BoolVar(&options.DryRun, "dry-run", false, "print the plan and exit")
 	set.StringVar(&options.ConnectToken, "connect-token", "", "connect token from the Connect dialog")
 	set.StringVar(&options.APIRegion, "api-region", "us", "which control plane to ask")
 	set.StringVar(&options.APIURL, "api-url", "", "control plane address, instead of --api-region")
@@ -64,10 +64,8 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 			"removes nodes with")
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
 		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
-	set.BoolVar(&options.GuardScanning, "guard-scanning", false,
-		"let Guard scan the images your pods run for known flaws")
 	set.BoolVar(&options.Guard, "guard", false,
-		"let Guard also patch flawed images and move pods onto them; turns on --guard-scanning and needs "+
+		"let Guard also patch flawed images and move pods onto them; needs Guard on in the connect token and "+
 			"--guard-registry")
 	set.StringVar(&options.GuardRegistry, "guard-registry", "",
 		"the registry Guard pushes patched images to: <name>.azurecr.io[/path] or "+
@@ -88,7 +86,6 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 			"(arn:aws:iam::<account>:role/<name>).", options.CloudIdentity))
 	}
 	if options.Guard {
-		options.GuardScanning = true
 		options.GuardRegistry = strings.Trim(strings.ToLower(strings.TrimSpace(options.GuardRegistry)), "/")
 		if cloud.GuardRegistryCloud(options.GuardRegistry) == "" {
 			return nil, usageError(set.Name(), fmt.Sprintf("--guard needs --guard-registry, the registry Guard "+
@@ -156,19 +153,17 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	out.Section("API Verification")
 	spinner := out.Spin("Verifying the connect token...")
 	client := api.New(baseURL, options.ConnectToken)
-	guardLanes := ""
-	switch {
-	case options.Guard:
-		guardLanes = api.GuardFixing
-	case options.GuardScanning:
-		guardLanes = api.GuardScanning
-	}
-	install, err := client.FetchAgentSetup(ctx, guardLanes)
+	install, err := client.FetchAgentSetup(ctx)
 	if err != nil {
 		spinner.Fail("Connect token could not be verified")
 		return err
 	}
 	spinner.Success("Connect token verified")
+	if options.Guard && !install.Guard {
+		return refusal.New(refusal.CodeUsage, "--guard needs Guard on, and this connect token has Guard off.",
+			"Turn Guard on in the Connect dialog and run its new command with --guard and --guard-registry. "+
+				"Nothing has been applied.")
+	}
 	out.Extra(func() {
 		out.Field("Organization ID", text.OrText(install.OrganizationID,
 			"none yet; one is created when the agent registers"))
@@ -178,10 +173,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	docs, err := setup.Split(install.Setup)
 	if err != nil {
 		return err
-	}
-	if options.Guard {
-		kube.RenderGuardFixing(docs)
-		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)
 	}
 	if name := clusterNameFor(options, target); name != "" {
 		setAgentConfig(docs, kube.AgentClusterNameKey, name)
@@ -209,16 +200,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 			return err
 		}
 	}
-	summary := setup.Summarize(docs)
-	out.Extra(func() {
-		printPlan(out, target, summary, options.DryRun)
-		printWebhookPlan(out, summary, hostNetwork)
-		printLiveMigrationPlan(out, liveMigration)
-	})
-	if out.Quiet() {
-		printShortPlan(out, target, summary, liveMigration)
-	}
-	printGuardPlan(out, options)
 
 	out.Section("Cluster Access")
 	connecting := "Connecting to " + target.ServerURL + "..."
@@ -257,8 +238,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if occupantErr != nil {
 		occupant = kube.Occupant{}
 		out.Warn("The existing agent configuration could not be read, so nothing it holds is kept")
-		out.Detail("Reason: " + text.OneLine(occupantErr.Error()) + ". Pass --cluster-resource-id or " +
-			"--cloud-identity-client-id to set either again.")
+		out.Detail("Reason: " + text.OneLine(occupantErr.Error()) + ". Pass --cluster-resource-id, " +
+			"--cloud-identity-client-id or --guard with --guard-registry to set them again.")
 	}
 	dropped := ""
 	if occupant.Present {
@@ -273,14 +254,33 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 				out.Extra(func() { out.Detail("Cluster resource kept from the existing install: " + kept + ".") })
 			}
 		}
+		if kept := keptGuardRegistry(options, occupant, install.Guard); kept != "" {
+			options.Guard, options.GuardRegistry = true, kept
+			out.Extra(func() { out.Detail("Guard registry kept from the existing install: " + kept + ".") })
+		}
 	} else if occupantErr == nil {
 		out.Success("No existing Zoorik agent found")
+	}
+	if options.Guard {
+		kube.RenderGuardFixing(docs)
+		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)
+	} else {
+		docs = kube.WithoutGrant(docs, kube.GuardGrant)
+	}
+	summary := setup.Summarize(docs)
+	out.Extra(func() {
+		printPlan(out, target, summary, options.DryRun)
+		printWebhookPlan(out, summary, hostNetwork)
+		printLiveMigrationPlan(out, liveMigration)
+	})
+	if out.Quiet() {
+		printShortPlan(out, target, summary, liveMigration)
 	}
 	manager, err := askNodeManager(ctx, s, target, identity, occupant, options, install.NodeOptimization)
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager)
+	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, install.Guard)
 	if err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		binding = guard.binding
 	}
 	if !manager.grantKept {
-		docs = kube.WithoutNodeManagerGrant(docs)
+		docs = kube.WithoutGrant(docs, kube.NodeManagerGrant)
 		summary = setup.Summarize(docs)
 	}
 	switch {
@@ -388,7 +388,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	pruned := pruneStaleGrants(ctx, out, target, docs)
 	pruneStaleObjects(ctx, out, target, docs)
-	if !options.GuardScanning && pruned {
+	if !install.Guard && pruned {
 		removeStaleGuard(ctx, out, target)
 	}
 	if !liveMigration {
@@ -946,6 +946,13 @@ func keptClusterResource(options *connectOptions, occupant kube.Occupant) string
 		return ""
 	}
 	return occupant.ClusterResourceID
+}
+
+func keptGuardRegistry(options *connectOptions, occupant kube.Occupant, guard bool) string {
+	if options.Guard || !guard {
+		return ""
+	}
+	return occupant.GuardRegistry
 }
 
 func keptCloudIdentity(options *connectOptions, occupant kube.Occupant) string {

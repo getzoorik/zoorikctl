@@ -17,6 +17,8 @@ const (
 
 	AgentGuardRegistryKey = "guardRegistry"
 
+	GuardGrant = "guard"
+
 	dockerHubRegistry = "docker.io"
 )
 

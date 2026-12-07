@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -18,26 +17,27 @@ type guardGrant struct {
 	unfinished bool
 }
 
-func printGuardPlan(out *ui.Printer, options *connectOptions) {
-	switch {
-	case options.Guard:
-		out.Info("Turns on Guard: it scans the images your pods run, patches flawed ones into " +
-			options.GuardRegistry + " and moves pods onto them, with its patch pods in namespace " +
-			kube.GuardNamespace + " at the privileged Pod Security level")
-	case options.GuardScanning:
-		out.Info("Turns on Guard's scanning: it scans the images your pods run for known flaws, in namespace " +
-			kube.GuardNamespace)
-	}
-}
-
 func askGuard(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
-	occupant kube.Occupant, options *connectOptions, manager *nodeManager) (*guardGrant, error) {
+	occupant kube.Occupant, options *connectOptions, manager *nodeManager, guard bool) (*guardGrant, error) {
 	g := &guardGrant{}
-	if !options.GuardScanning || identity.Cloud == kube.CloudLocal {
-		return g, nil
-	}
 	out := s.out
 	out.Section("Guard")
+	switch {
+	case !guard:
+		out.Info("Guard is off, so Zoorik does not scan the images your pods run")
+		out.Detail("To turn it on, connect again from the console with Guard on.")
+		return g, nil
+	case options.Guard:
+		out.Info("Guard is on, so Zoorik scans the images your pods run, patches flawed ones into " +
+			options.GuardRegistry + " and moves pods onto them, with its patch pods in namespace " +
+			kube.GuardNamespace + " at the privileged Pod Security level")
+	default:
+		out.Info("Guard is on, so Zoorik scans the images your pods run for known flaws, in namespace " +
+			kube.GuardNamespace)
+	}
+	if identity.Cloud == kube.CloudLocal {
+		return g, nil
+	}
 	reads := "the registries your apps' images come from"
 	if options.Guard {
 		reads += ", and push patched images to " + options.GuardRegistry
@@ -95,25 +95,8 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	if options.DryRun {
 		return g, nil
 	}
-	if pending := g.grant.Pending(); len(pending) > 0 {
-		out.Blank()
-		err := askCloudChanges(ctx, s, g.grant.Plan, len(pending), options.Yes, "Guard gets no registry access.",
-			true, fmt.Sprintf("Let Guard read %s, with %s? [Y/n]", reads, g.grant.Credential))
-		var stopped *declined
-		switch {
-		case err == nil:
-		case ctx.Err() != nil || (errors.As(err, &stopped) && stopped.interrupted):
-			return g, err
-		case stopped != nil:
-			out.Info("Guard gets no registry access, so it scans only public images. Run zoorikctl cluster connect " +
-				"again to change this.")
-			return g, nil
-		default:
-			return g, g.unread(ctx, out, err)
-		}
-		if err := applySteps(ctx, out, g.grant.Plan, pending); err != nil {
-			return g, err
-		}
+	if err := applySteps(ctx, out, g.grant.Plan, g.grant.Pending()); err != nil {
+		return g, err
 	}
 	if g.binding, err = bindNodeDeletion(ctx, g.grant); err != nil {
 		return g, err
