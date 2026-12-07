@@ -215,6 +215,19 @@ func NotePoolSize(ctx context.Context, target *Target, pool, left, asked string)
 	return err
 }
 
+func NoteProvisionerRole(ctx context.Context, target *Target, role string) (bool, error) {
+	body, err := json.Marshal(map[string]any{"data": map[string]string{recordProvisionerRole: role}})
+	if err != nil {
+		return false, err
+	}
+	_, err = target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Patch(ctx, ConnectRecordName,
+		types.MergePatchType, body, metav1.PatchOptions{FieldManager: FieldManager})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func DeleteConnectRecord(ctx context.Context, target *Target) error {
 	return deleteConfigMap(ctx, target, ConnectRecordName)
 }

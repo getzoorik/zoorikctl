@@ -466,8 +466,8 @@ GRANT-NODE-MANAGER
   <cluster>, with <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed
   agent (the azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its
   service account; EKS Pod Identity needs neither) and restarts the agent so its credentials are
-  injected. Running it again changes nothing. A local cluster has no machine to remove, so nothing
-  is set up there.
+  injected. On EKS it writes Karpenter's role to the connect record as provisionerRole. Running it
+  again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.

@@ -132,6 +132,17 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	if err := ensureCredentialsInjected(ctx, out, target, *binding, restart, agentWait, later); err != nil {
 		return err
 	}
+	if role := plan.ProvisionerRole(); role != "" {
+		noted, err := kube.NoteProvisionerRole(ctx, target, role)
+		if err != nil {
+			return refusal.Wrap(refusal.CodeApply, err, "The connect record "+kube.AgentNamespace+"/"+
+				kube.ConnectRecordName+" could not name the role "+role+".", "The cloud side is set up and stays. "+
+				"Run this again.")
+		}
+		if noted {
+			out.Success("The connect record names " + role + " as provisionerRole")
+		}
+	}
 	warnings.flush()
 
 	out.Blank()

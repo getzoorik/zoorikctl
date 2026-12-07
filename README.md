@@ -131,8 +131,8 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   their volumes, the instance types on offer and the zones, read spot placement scores and every
   vCPU class's on-demand and spot quota, check its own grant and Karpenter's role (the controller's
   role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
-  groups, bound with EKS Pod Identity. On EKS, `connect` writes Karpenter's role to
-  `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
+  groups, bound with EKS Pod Identity. On EKS, `connect` and `grant-node-manager` write Karpenter's
+  role to `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the
