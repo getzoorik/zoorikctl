@@ -46,20 +46,17 @@ func (u *unfinished) Error() string {
 // unread why Zoorik's access cannot be looked for.
 type cloudChanges struct {
 	cloud.Disconnect
-	ending   cloud.Plan
-	endHolds []cloud.Step
-	putBack  []cloud.Step
-	blocked  string
-	pending  []cloud.Step
-	unread   string
-	agreed   bool
-	unasked  bool
-	left     []cloud.Step
+	putBack []cloud.Step
+	blocked string
+	pending []cloud.Step
+	unread  string
+	agreed  bool
+	unasked bool
+	left    []cloud.Step
 }
 
 func (c cloudChanges) clean() bool {
-	return c.blocked == "" && c.unread == "" && len(c.endHolds) == 0 && len(c.putBack) == 0 &&
-		len(c.pending) == 0
+	return c.blocked == "" && c.unread == "" && len(c.putBack) == 0 && len(c.pending) == 0
 }
 
 func (c cloudChanges) done() bool {
@@ -119,13 +116,9 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	spinner := out.Spin("Reading what Zoorik holds on this cluster...")
 	plan, err := kube.PlanRelease(ctx, target)
 	var recorded map[string]string
-	var holds *kube.HoldObjects
 	recordFound := false
 	if err == nil {
 		recorded, recordFound, err = kube.RecordedPools(ctx, target)
-	}
-	if err == nil {
-		holds, err = kube.PlanHoldObjects(ctx, target)
 	}
 	if err != nil {
 		spinner.Fail("The cluster could not be read")
@@ -146,11 +139,10 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	}
 	changes := planCloud(ctx, out, target, identity, identifyErr, occupant, recorded, lost)
 	deletes := coral && !lost && plan.Undeletable() == ""
-	leaving := plan.Untold() == "" && (len(changes.endHolds) > 0 || len(changes.putBack) > 0 ||
-		len(plan.PutBack) > 0 || deletes)
-	printDisconnectPlan(out, plan, holds, changes, leaving, deletes, lost)
+	leaving := plan.Untold() == "" && (len(changes.putBack) > 0 || len(plan.PutBack) > 0 || deletes)
+	printDisconnectPlan(out, plan, changes, leaving, deletes, lost)
 	tells := !plan.Empty()
-	if !tells && changes.clean() && holds.Empty() {
+	if !tells && changes.clean() {
 		out.Blank()
 		nothingLeft(out, target)
 		return nil
@@ -173,7 +165,7 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 			return err
 		}
 	}
-	if !tells && !changes.agreed && holds.Empty() && len(changes.endHolds) == 0 {
+	if !tells && !changes.agreed {
 		out.Blank()
 		printCloudLeft(out, changes, false)
 		return &unfinished{code: changes.code()}
@@ -194,16 +186,6 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 		return disconnectRefused(target, err, "Every step already done stays done, and running the same "+
 			"command again resumes where this one stopped.")
 	}
-	apply := func(plan cloud.Plan, steps []cloud.Step) error {
-		if err := applySteps(ctx, out, plan, steps); err != nil {
-			if ctx.Err() != nil {
-				return stopped(ctx.Err())
-			}
-			warnings.flush()
-			return err
-		}
-		return nil
-	}
 	zoorik := zoorikAt(plan)
 	if err := plan.WakeCluster(ctx, target, time.Now(), report); err != nil {
 		return stopped(err)
@@ -218,13 +200,12 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 		}
 		out.Success(zoorik + ": told that this cluster is leaving; it stops changing its machines")
 	}
-	if len(changes.endHolds) > 0 {
-		if err := apply(changes.ending, changes.endHolds); err != nil {
-			return err
-		}
-	}
 	if len(changes.putBack) > 0 {
-		if err := apply(changes.PutBack, changes.putBack); err != nil {
+		if err := applySteps(ctx, out, changes.PutBack, changes.putBack); err != nil {
+			if ctx.Err() != nil {
+				return stopped(ctx.Err())
+			}
+			warnings.flush()
 			return err
 		}
 	}
@@ -280,9 +261,6 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 		return stopped(err)
 	}
 	if err := plan.DeleteDefinitions(ctx, target, report); err != nil {
-		return stopped(err)
-	}
-	if err := holds.Delete(ctx, target, report); err != nil {
 		return stopped(err)
 	}
 	if changes.agreed {
@@ -403,16 +381,13 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 		changes.Disconnect = cloud.PlanDisconnectAKS(ctx, runner, input, recorded, lost)
 		created = "the \"Zoorik Node Manager v1\", \"Zoorik Node Removal v2\" or \"Zoorik Node Removal v1\" role " +
 			"assignments on the cluster, the \"Zoorik Machine Offer Reader v2\", \"Zoorik Spot Quota Reader v1\" or " +
-			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the resource group " +
-			"zoorik-hold-<cluster> with the capacity reservation groups zoorik-hold-zonal and zoorik-hold-regional, " +
-			"the \"Zoorik Machine Holder v1\" and \"Contributor\" assignments on it, the \"AcrPull\" and \"AcrPush\" " +
+			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the \"AcrPull\" and \"AcrPush\" " +
 			"assignments described \"Zoorik Guard for <cluster id>\" on container registries and the managed " +
 			"identity zoorik-agent-<cluster> in its resource group"
 	case kube.CloudAWS:
 		changes.Disconnect = cloud.PlanDisconnectEKS(ctx, runner, input, recorded, lost)
 		created = "the inline policies ZoorikNodeRemoval-<cluster>-<hash> and ZoorikGuardRegistry-<cluster>-<hash> " +
-			"on the agent's role and the IAM role zoorik-agent-<cluster>; the agent made the capacity reservations " +
-			"tagged zoorik.com/cluster=<cluster>"
+			"on the agent's role and the IAM role zoorik-agent-<cluster>"
 	}
 	spinner.Stop()
 	if changes.Undo.Cluster != "" {
@@ -447,31 +422,21 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 		}
 		return plan.Pending()
 	}
-	changes.ending = cloud.Plan{Cloud: changes.Undo.Cloud, Provisioner: changes.Undo.Provisioner,
-		Credential: changes.Undo.Credential, Cluster: changes.Undo.Cluster, Steps: changes.Undo.EndHolds}
-	unended := ""
-	changes.endHolds = checked(&changes.ending, &unended)
-	changes.unread = cmp.Or(changes.unread, unended)
 	changes.putBack = checked(&changes.PutBack, &changes.blocked)
 	changes.pending = checked(&changes.Undo, &changes.unread)
 	return changes
 }
 
-func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, holds *kube.HoldObjects, changes cloudChanges,
-	leaving, deletes, lost bool) {
+func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, changes cloudChanges, leaving, deletes,
+	lost bool) {
 	if len(plan.Wake) > 0 {
 		out.Section("First: Wake the Cluster")
 		for _, item := range plan.Wake {
 			out.Item(item.Describe())
 		}
 	}
-	if leaving || lost || len(changes.ending.Steps) > 0 || len(changes.PutBack.Steps) > 0 ||
-		len(changes.PutBack.Notes) > 0 || len(plan.PutBack) > 0 {
-		if len(changes.Undo.EndHolds) > 0 {
-			out.Section("Step 1: End the Holds and Put the Node Pools Back")
-		} else {
-			out.Section("Step 1: Put the Node Pools Back")
-		}
+	if leaving || lost || len(changes.PutBack.Steps) > 0 || len(changes.PutBack.Notes) > 0 || len(plan.PutBack) > 0 {
+		out.Section("Step 1: Put the Node Pools Back")
 		if leaving {
 			out.Item(zoorikAt(plan) + ": told that this cluster is leaving, so it stops changing its machines")
 		}
@@ -487,7 +452,6 @@ func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, holds *kube.Ho
 				out.Item(line)
 			}
 		}
-		printSetupPlan(out, changes.ending)
 		printSetupPlan(out, changes.PutBack)
 		for _, item := range plan.PutBack {
 			out.Item(item.Describe())
@@ -506,18 +470,11 @@ func printDisconnectPlan(out *ui.Printer, plan *kube.ReleasePlan, holds *kube.Ho
 			out.Warn("They stay: Zoorik cannot be asked to delete them, because " + plan.Undeletable() + ".")
 		}
 	}
-	if len(plan.Items) == 0 && len(holds.Items) == 0 && changes.Undo.Cloud == "" {
+	if len(plan.Items) == 0 && changes.Undo.Cloud == "" {
 		return
 	}
 	out.Section("Step 3: Remove the Lock, the Gate, the Agent and Zoorik's Cloud Access")
 	for _, item := range plan.Items {
-		out.Item(item.Describe())
-	}
-	for _, item := range holds.Items {
-		if item.Left {
-			out.Warn(item.Describe())
-			continue
-		}
 		out.Item(item.Describe())
 	}
 	if len(plan.Items) > 0 {

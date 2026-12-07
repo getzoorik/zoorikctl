@@ -39,8 +39,6 @@ const (
 
 	recordRecordedAt = "recordedAt"
 
-	recordHolds = "holds"
-
 	recordProvisionerRole = "provisionerRole"
 
 	provisionerPending = "pending"
@@ -71,7 +69,6 @@ type ConnectRecord struct {
 	Blocker         string
 	Key             string
 	Pools           string
-	Holds           bool
 	ProvisionerRole string
 }
 
@@ -112,9 +109,6 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 		recordBlocker:    record.Blocker,
 		recordRecordedAt: now.UTC().Format(time.RFC3339),
 	}
-	if record.Holds {
-		data[recordHolds] = AnswerYes
-	}
 	if record.ProvisionerRole != "" {
 		data[recordProvisionerRole] = record.ProvisionerRole
 	}
@@ -127,9 +121,6 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 			if _, set := data[key]; !set {
 				data[key] = value
 			}
-		}
-		if !record.Holds {
-			delete(data, recordHolds)
 		}
 		if record.ProvisionerRole == "" {
 			delete(data, recordProvisionerRole)

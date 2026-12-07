@@ -46,17 +46,9 @@ const (
 
 	offerReaderRole = "Zoorik Machine Offer Reader v2"
 
-	machineHolderRole = "Zoorik Machine Holder v1"
-
 	spotQuotaRole = "Zoorik Spot Quota Reader v1"
 
 	spotCapacityRole = "Zoorik Spot Capacity Reader v1"
-
-	contributorRoleID = "b24988ac-6189-4e1f-a8f6-4ca6e9ce2e1b"
-
-	holdGroupPrefix = "zoorik-hold-"
-
-	holdClusterTag = "zoorik.com/cluster"
 
 	nodeRemovalPolicyName = "ZoorikNodeRemoval"
 
@@ -132,7 +124,6 @@ type Plan struct {
 	RecordPools string
 	BuiltIn     []string
 	SwitchOff   func(pinned []string) []Step
-	EndHolds    []Step
 }
 
 type Binding struct {
@@ -154,12 +145,7 @@ func (b Binding) InjectedEnv() (string, string) {
 type NodeDeletion struct {
 	Plan
 	Bind  func(ctx context.Context) (Binding, error)
-	holds func() bool
 	roles []string
-}
-
-func (d NodeDeletion) HoldsGranted() bool {
-	return d.holds != nil && d.holds()
 }
 
 func (d NodeDeletion) ProvisionerRole() string {
@@ -201,12 +187,12 @@ var (
 	aksProvisioner = purpose{aim: "Zoorik cannot run the machines", allowed: "update the cluster and its node pools"}
 
 	aksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create managed identities, " +
-		"resource groups, capacity reservation groups, custom roles and role assignments in the cluster's " +
-		"subscription (Owner, or Contributor with User Access Administrator)", gives: "node removal"}
+		"custom roles and role assignments in the cluster's subscription (Owner, or Contributor with User Access " +
+		"Administrator)", gives: "node removal"}
 
 	aksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
-		allowed: "update the cluster and its agent pools, change and delete capacity reservations and resource " +
-			"groups, and delete managed identities and role assignments in the cluster's subscription", removal: true}
+		allowed: "update the cluster and its agent pools and delete managed identities and role assignments in " +
+			"the cluster's subscription", removal: true}
 
 	eksProvisioner = purpose{aim: "Zoorik cannot run the machines", allowed: "create IAM roles, OIDC providers, " +
 		"SQS queues, EventBridge rules and Fargate profiles, and update the cluster, its node groups and Auto " +
@@ -223,8 +209,8 @@ var (
 		"policies and EKS pod identity associations in the cluster's account", gives: "registry access"}
 
 	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
-		allowed: "update the cluster, its node groups and Auto Scaling groups, cancel capacity reservations, and " +
-			"delete IAM roles and EKS pod identity associations in the cluster's account", removal: true}
+		allowed: "update the cluster, its node groups and Auto Scaling groups and delete IAM roles and EKS pod " +
+			"identity associations in the cluster's account", removal: true}
 )
 
 func (s Step) InPlace(ctx context.Context) (bool, error) {

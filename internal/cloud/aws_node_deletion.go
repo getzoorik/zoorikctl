@@ -29,8 +29,6 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
-
-	openReservationStates = "active,pending"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
@@ -152,8 +150,6 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []s
 	groups := "arn:" + cluster.Partition + ":autoscaling:" + cluster.Region + ":" + cluster.Account +
 		":autoScalingGroup:*:autoScalingGroupName/*"
 	role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + roleName
-	reservations := "arn:" + cluster.Partition + ":ec2:" + cluster.Region + ":" + cluster.Account +
-		":capacity-reservation/*"
 	quotas := make([]string, 0, len(vcpuQuotaCodes))
 	for _, code := range vcpuQuotaCodes {
 		quotas = append(quotas, "arn:"+cluster.Partition+":servicequotas:"+cluster.Region+":"+cluster.Account+
@@ -166,9 +162,9 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []s
 			"Action": []string{"autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups",
 				"ec2:DescribeInstances", "ec2:DescribeVolumes"},
 			"Resource": "*"},
-		map[string]any{"Sid": "ReadMachineOffersAndHolds", "Effect": "Allow",
+		map[string]any{"Sid": "ReadMachineOffers", "Effect": "Allow",
 			"Action": []string{"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",
-				"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones", "ec2:DescribeCapacityReservations"},
+				"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones"},
 			"Resource": "*"},
 		map[string]any{"Sid": "ConfirmOwnGrant", "Effect": "Allow",
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": role},
@@ -186,20 +182,6 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []s
 			"Condition": map[string]any{"StringEquals": namedGroup}},
 		map[string]any{"Sid": "ReadVCPUQuotas", "Effect": "Allow",
 			"Action": "servicequotas:GetServiceQuota", "Resource": quotas},
-		map[string]any{"Sid": "HoldCapacityForThisCluster", "Effect": "Allow",
-			"Action": "ec2:CreateCapacityReservation", "Resource": reservations,
-			"Condition": map[string]any{"StringEquals": map[string]any{
-				"aws:RequestTag/" + holdClusterTag: cluster.Name,
-				"ec2:InstanceMatchCriteria":        "targeted",
-				"ec2:EndDateType":                  "limited"}}},
-		map[string]any{"Sid": "TagNewHolds", "Effect": "Allow",
-			"Action": "ec2:CreateTags", "Resource": reservations,
-			"Condition": map[string]any{"StringEquals": map[string]any{
-				"ec2:CreateAction": "CreateCapacityReservation"}}},
-		map[string]any{"Sid": "EndThisClustersHolds", "Effect": "Allow",
-			"Action": "ec2:CancelCapacityReservation", "Resource": reservations,
-			"Condition": map[string]any{"StringEquals": map[string]any{
-				"aws:ResourceTag/" + holdClusterTag: cluster.Name}}},
 	)
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
 }
@@ -389,14 +371,12 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 		return NodeDeletion{Plan: plan}
 	}
 	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, the instance types on " +
-		"offer, the zones and the capacity reservations, read spot placement scores and the region's vCPU quotas, " +
-		"check its own grant and Karpenter's, hold capacity for this cluster's new machines and end those holds, " +
-		"and terminate an instance in a group tagged for this cluster. It cannot launch a machine or change a " +
-		"group's sizes.")
+		"offer and the zones, read spot placement scores and the region's vCPU quotas, check its own grant and " +
+		"Karpenter's, and terminate an instance in a group tagged for this cluster. It cannot launch a machine or " +
+		"change a group's sizes.")
 	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name,
 		nodeRemovalPolicyOf(agent.cluster), roles))
-	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), holds: func() bool { return len(roles) > 0 },
-		roles: roles}
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), roles: roles}
 }
 
 func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,
@@ -415,8 +395,8 @@ func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target
 			return nil, false
 		}
 		if described.Cluster.RoleArn == "" {
-			plan.note("AWS names no cluster role for " + cluster.Name + ", so the agent cannot check the role EKS " +
-				"Auto Mode starts machines with, and Coral holds no capacity for this cluster's new machines.")
+			plan.note("AWS names no cluster role for " + cluster.Name + ", so the agent cannot check the customer's " +
+				"rules on the role EKS Auto Mode starts machines with.")
 			return nil, true
 		}
 		plan.Found = append(plan.Found, "EKS Auto Mode starts machines with the cluster role "+
@@ -452,8 +432,7 @@ func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target
 		}
 		if role == "" {
 			plan.note("Karpenter runs as " + subject + ", which has no IAM role through IRSA or EKS Pod Identity, " +
-				"so the agent cannot check Karpenter's role, and Coral holds no capacity for this cluster's new " +
-				"machines.")
+				"so the agent cannot check the customer's rules on Karpenter's role.")
 			continue
 		}
 		plan.Found = append(plan.Found, "Karpenter runs as "+subject+" with the role "+role)
@@ -478,18 +457,6 @@ func serviceAccountRole(ctx context.Context, runner *Runner, cluster EKSCluster,
 }
 
 func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKSCluster, occupant string) {
-	held, err := openHolds(ctx, runner, cluster)
-	if err != nil {
-		plan.block("AWS would not list the capacity reservations tagged "+holdClusterTag+"="+cluster.Name+": "+
-			err.Error(), "Check that your credentials may describe capacity reservations in "+cluster.Region+
-			", and run this disconnect again. Nothing has been changed.")
-		return
-	}
-	if len(held) > 0 {
-		plan.Found = append(plan.Found, fmt.Sprintf("%d open capacity reservation(s) tagged %s=%s", len(held),
-			holdClusterTag, cluster.Name))
-		plan.EndHolds = append(plan.EndHolds, holdCancelStep(runner, cluster, held))
-	}
 	policy := nodeRemovalPolicyOf(cluster)
 	own, _, err := agentOwnRole(ctx, runner, cluster)
 	if err != nil {
@@ -561,56 +528,6 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 	}
 	plan.note("The EKS Pod Identity Agent add-on and the cluster's IAM OIDC provider stay; other workloads may use " +
 		"them. A role zoorikctl did not create keeps everything else it holds.")
-}
-
-func openHolds(ctx context.Context, runner *Runner, cluster EKSCluster) ([]string, error) {
-	var described struct {
-		CapacityReservations []struct {
-			CapacityReservationID string `json:"CapacityReservationId"`
-		} `json:"CapacityReservations"`
-	}
-	if err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "ec2", "describe-capacity-reservations", "--filters",
-		"Name=tag:"+holdClusterTag+",Values="+cluster.Name, "Name=state,Values="+openReservationStates)...),
-		&described); err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(described.CapacityReservations))
-	for _, reservation := range described.CapacityReservations {
-		ids = append(ids, reservation.CapacityReservationID)
-	}
-	return ids, nil
-}
-
-func holdCancelStep(runner *Runner, cluster EKSCluster, idsAtPlan []string) Step {
-	cancel := func(id string) Command {
-		return Cmd(awsCLI, awsArgs(cluster, "ec2", "cancel-capacity-reservation", "--capacity-reservation-id", id)...)
-	}
-	commands := make([]string, 0, len(idsAtPlan))
-	for _, id := range idsAtPlan {
-		commands = append(commands, cancel(id).String())
-	}
-	return Step{
-		Title: "Cancel the capacity reservations held for " + cluster.Name,
-		Why: "The agent held capacity for this cluster's new machines in them, tagged " + holdClusterTag + "=" +
-			cluster.Name + ". Each is cancelled, so nothing more is held; a machine started into one keeps running.",
-		Commands: commands,
-		Check: func(ctx context.Context) (bool, error) {
-			ids, err := openHolds(ctx, runner, cluster)
-			return err == nil && len(ids) == 0, err
-		},
-		Apply: func(ctx context.Context, note func(string)) error {
-			ids, err := openHolds(ctx, runner, cluster)
-			if err != nil {
-				return err
-			}
-			for _, id := range ids {
-				if err := runner.Run(ctx, cancel(id)); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
-	}
 }
 
 func policyRemovalStep(runner *Runner, cluster EKSCluster, roleName, policy, why string) Step {
@@ -898,15 +815,12 @@ func nodeRemovalPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyN
 	}
 	return inlinePolicyStep(runner, cluster, roleName, policyName, nodeRemovalPolicy(cluster, roleName,
 		provisionerRoles),
-		"Allow "+roleName+" to read machine offers, hold capacity and remove drained machines of "+cluster.Name+
-			" only",
+		"Allow "+roleName+" to read machine offers and remove drained machines of "+cluster.Name+" only",
 		"The inline policy "+policyName+" lets it describe Auto Scaling groups, EC2 instances and "+
 			"their EBS volumes, "+checks+", and terminate an instance only in a group of this region tagged "+
 			"kubernetes.io/cluster/"+cluster.Name+"=owned or eks:cluster-name="+cluster.Name+". Before Zoorik plans "+
-			"new machines it may read the instance types on offer, the zones, spot placement scores, the capacity "+
-			"reservations and the account's vCPU quotas in this region. It may create a targeted capacity "+
-			"reservation with an end date only when it is tagged "+holdClusterTag+"="+cluster.Name+", and cancel "+
-			"only a reservation with that tag. It cannot launch a machine or change a group's sizes. IAM cannot "+
+			"new machines it may read the instance types on offer, the zones, spot placement scores and the "+
+			"account's vCPU quotas in this region. It cannot launch a machine or change a group's sizes. IAM cannot "+
 			"require ShouldDecrementDesiredCapacity; the agent always sends it as true. The policy is named for "+
 			"this cluster, so it never replaces another cluster's.")
 }

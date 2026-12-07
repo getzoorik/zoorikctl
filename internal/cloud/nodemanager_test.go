@@ -23,15 +23,14 @@ func intPointer(value int) *int {
 	return &value
 }
 
-func TestNodeRemovalPolicyKeepsTenStatements(t *testing.T) {
+func TestNodeRemovalPolicyKeepsSevenStatements(t *testing.T) {
 	karpenter := "arn:aws:iam::111122223333:role/KarpenterControllerRole-shop"
 	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop", []string{karpenter})
 	var policy struct {
 		Statement []struct {
-			Sid       string         `json:"Sid"`
-			Action    any            `json:"Action"`
-			Resource  any            `json:"Resource"`
-			Condition map[string]any `json:"Condition"`
+			Sid      string `json:"Sid"`
+			Action   any    `json:"Action"`
+			Resource any    `json:"Resource"`
 		} `json:"Statement"`
 	}
 	if err := json.Unmarshal([]byte(document), &policy); err != nil {
@@ -41,16 +40,14 @@ func TestNodeRemovalPolicyKeepsTenStatements(t *testing.T) {
 	for _, statement := range policy.Statement {
 		sids = append(sids, statement.Sid)
 	}
-	want := []string{"DescribeGroupsAndInstances", "ReadMachineOffersAndHolds", "ConfirmOwnGrant",
-		"CheckKarpenterRole", "TerminateInThisClustersGroups", "TerminateInThisClustersNodeGroups", "ReadVCPUQuotas",
-		"HoldCapacityForThisCluster", "TagNewHolds", "EndThisClustersHolds"}
+	want := []string{"DescribeGroupsAndInstances", "ReadMachineOffers", "ConfirmOwnGrant", "CheckKarpenterRole",
+		"TerminateInThisClustersGroups", "TerminateInThisClustersNodeGroups", "ReadVCPUQuotas"}
 	if !reflect.DeepEqual(sids, want) {
 		t.Fatalf("statements = %v, want %v", sids, want)
 	}
 	reads := policy.Statement[1]
 	if !reflect.DeepEqual(reads.Action, []any{"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",
-		"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones", "ec2:DescribeCapacityReservations"}) ||
-		reads.Resource != "*" {
+		"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones"}) || reads.Resource != "*" {
 		t.Fatalf("read statement = %+v", reads)
 	}
 	if check := policy.Statement[3]; check.Action != "iam:SimulatePrincipalPolicy" ||
@@ -62,23 +59,6 @@ func TestNodeRemovalPolicyKeepsTenStatements(t *testing.T) {
 		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-1216C47A")) ||
 		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08")) {
 		t.Fatalf("quota statement = %+v", policy.Statement[6])
-	}
-	reservations := "arn:aws:ec2:eu-west-1:111122223333:capacity-reservation/*"
-	hold := policy.Statement[7]
-	if hold.Action != "ec2:CreateCapacityReservation" || hold.Resource != reservations ||
-		!reflect.DeepEqual(hold.Condition, map[string]any{"StringEquals": map[string]any{
-			"aws:RequestTag/zoorik.com/cluster": "shop", "ec2:InstanceMatchCriteria": "targeted",
-			"ec2:EndDateType": "limited"}}) {
-		t.Fatalf("hold statement = %+v", hold)
-	}
-	if tag := policy.Statement[8]; tag.Action != "ec2:CreateTags" || !reflect.DeepEqual(tag.Condition,
-		map[string]any{"StringEquals": map[string]any{"ec2:CreateAction": "CreateCapacityReservation"}}) {
-		t.Fatalf("tag statement = %+v", tag)
-	}
-	if end := policy.Statement[9]; end.Action != "ec2:CancelCapacityReservation" || end.Resource != reservations ||
-		!reflect.DeepEqual(end.Condition, map[string]any{"StringEquals": map[string]any{
-			"aws:ResourceTag/zoorik.com/cluster": "shop"}}) {
-		t.Fatalf("end statement = %+v", end)
 	}
 	if strings.Contains(nodeRemovalPolicy(testEKS, "zoorik-agent-shop", nil), "CheckKarpenterRole") {
 		t.Fatal("the policy checks a Karpenter role it was not given")
@@ -116,10 +96,9 @@ func TestConnectAssignsTheOfferReaderRoleOnTheSubscriptionByID(t *testing.T) {
 	}
 	fakeCLI(t, azureCLI, `case "$*" in
 "account show"*) echo '{}' ;;
-"aks show"*) echo '{"fqdn":"shop.example","location":"eastus","oidcIssuerProfile":{"enabled":true,
-"issuerUrl":"https://issuer/"},"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
+"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
-"group show"*) echo "ERROR: (ResourceGroupNotFound) Resource group 'zoorik-hold-shop' could not be found." >&2; exit 3 ;;
 "role definition list"*"--name Zoorik Machine Offer Reader v2 "*) echo "${OFFER_ROLE:-[]}" ;;
 "role assignment list"*"--role def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
@@ -139,21 +118,13 @@ esac`)
 		`Assign "Zoorik Node Manager v1" to zoorik-agent-shop on shop only`,
 		`Define the role "Zoorik Machine Offer Reader v2" in subscription ` + subscription,
 		`Assign "Zoorik Machine Offer Reader v2" to zoorik-agent-shop on subscription ` + subscription,
-		`Create the resource group zoorik-hold-shop in eastus`,
-		`Create the capacity reservation group zoorik-hold-regional in zoorik-hold-shop`,
-		`Define the role "Zoorik Machine Holder v1" in subscription ` + subscription,
-		`Assign "Zoorik Machine Holder v1" to zoorik-agent-shop on resource group zoorik-hold-shop`,
 	}
 	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
 	}
-	assign := grant.Steps[len(grant.Steps)-5]
+	assign := grant.Steps[len(grant.Steps)-1]
 	if !strings.HasSuffix(assign.Commands[0], "--scope /subscriptions/"+subscription+" -o none") {
 		t.Fatalf("assignment command = %s", assign.Commands[0])
-	}
-	if holder := grant.Steps[len(grant.Steps)-1]; !strings.HasSuffix(holder.Commands[0],
-		"--scope /subscriptions/"+subscription+"/resourceGroups/zoorik-hold-shop -o none") {
-		t.Fatalf("holder assignment command = %s", holder.Commands[0])
 	}
 
 	t.Setenv("OFFER_ROLE", `[{"id":"def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
@@ -209,7 +180,6 @@ case "$*" in
 	echo '[{"id":"as-capacity","principalId":"agent","scope":"/subscriptions/sub"}]' ;;
 "role assignment list"*"--role def-quota --all"*) echo "$QUOTA_ALL" ;;
 "identity show"*) echo "ERROR: (ResourceNotFound) was not found" >&2; exit 3 ;;
-"group show"*) echo "ERROR: (ResourceGroupNotFound) Resource group 'zoorik-hold-shop' could not be found." >&2; exit 3 ;;
 *) echo '[]' ;;
 esac`)
 	quotaRemoval := `Remove the "Zoorik Spot Quota Reader v1" assignment of the agent's identity on subscription sub`
