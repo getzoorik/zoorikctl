@@ -23,13 +23,15 @@ func intPointer(value int) *int {
 	return &value
 }
 
-func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
-	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop")
+func TestNodeRemovalPolicyKeepsTenStatements(t *testing.T) {
+	karpenter := "arn:aws:iam::111122223333:role/KarpenterControllerRole-shop"
+	document := nodeRemovalPolicy(testEKS, "zoorik-agent-shop", []string{karpenter})
 	var policy struct {
 		Statement []struct {
-			Sid      string `json:"Sid"`
-			Action   any    `json:"Action"`
-			Resource any    `json:"Resource"`
+			Sid       string         `json:"Sid"`
+			Action    any            `json:"Action"`
+			Resource  any            `json:"Resource"`
+			Condition map[string]any `json:"Condition"`
 		} `json:"Statement"`
 	}
 	if err := json.Unmarshal([]byte(document), &policy); err != nil {
@@ -39,18 +41,47 @@ func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
 	for _, statement := range policy.Statement {
 		sids = append(sids, statement.Sid)
 	}
-	want := []string{"DescribeGroupsAndInstances", "ConfirmOwnGrant", "TerminateInThisClustersGroups",
-		"TerminateInThisClustersNodeGroups", "ReadSpotQuota"}
+	want := []string{"DescribeGroupsAndInstances", "ReadMachineOffersAndHolds", "ConfirmOwnGrant",
+		"CheckKarpenterRole", "TerminateInThisClustersGroups", "TerminateInThisClustersNodeGroups", "ReadVCPUQuotas",
+		"HoldCapacityForThisCluster", "TagNewHolds", "EndThisClustersHolds"}
 	if !reflect.DeepEqual(sids, want) {
 		t.Fatalf("statements = %v, want %v", sids, want)
 	}
-	quota := policy.Statement[4]
-	if quota.Action != "servicequotas:GetServiceQuota" ||
-		quota.Resource != "arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08" {
-		t.Fatalf("spot quota statement = %+v", quota)
+	reads := policy.Statement[1]
+	if !reflect.DeepEqual(reads.Action, []any{"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",
+		"ec2:GetSpotPlacementScores", "ec2:DescribeAvailabilityZones", "ec2:DescribeCapacityReservations"}) ||
+		reads.Resource != "*" {
+		t.Fatalf("read statement = %+v", reads)
 	}
-	if strings.Contains(document, "GetSpotPlacementScores") {
-		t.Fatal("the policy asks for spot placement scores")
+	if check := policy.Statement[3]; check.Action != "iam:SimulatePrincipalPolicy" ||
+		!reflect.DeepEqual(check.Resource, []any{karpenter}) {
+		t.Fatalf("Karpenter role statement = %+v", check)
+	}
+	quotas, _ := policy.Statement[6].Resource.([]any)
+	if policy.Statement[6].Action != "servicequotas:GetServiceQuota" || len(quotas) != 18 ||
+		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-1216C47A")) ||
+		!slices.Contains(quotas, any("arn:aws:servicequotas:eu-west-1:111122223333:ec2/L-34B43A08")) {
+		t.Fatalf("quota statement = %+v", policy.Statement[6])
+	}
+	reservations := "arn:aws:ec2:eu-west-1:111122223333:capacity-reservation/*"
+	hold := policy.Statement[7]
+	if hold.Action != "ec2:CreateCapacityReservation" || hold.Resource != reservations ||
+		!reflect.DeepEqual(hold.Condition, map[string]any{"StringEquals": map[string]any{
+			"aws:RequestTag/zoorik.com/cluster": "shop", "ec2:InstanceMatchCriteria": "targeted",
+			"ec2:EndDateType": "limited"}}) {
+		t.Fatalf("hold statement = %+v", hold)
+	}
+	if tag := policy.Statement[8]; tag.Action != "ec2:CreateTags" || !reflect.DeepEqual(tag.Condition,
+		map[string]any{"StringEquals": map[string]any{"ec2:CreateAction": "CreateCapacityReservation"}}) {
+		t.Fatalf("tag statement = %+v", tag)
+	}
+	if end := policy.Statement[9]; end.Action != "ec2:CancelCapacityReservation" || end.Resource != reservations ||
+		!reflect.DeepEqual(end.Condition, map[string]any{"StringEquals": map[string]any{
+			"aws:ResourceTag/zoorik.com/cluster": "shop"}}) {
+		t.Fatalf("end statement = %+v", end)
+	}
+	if strings.Contains(nodeRemovalPolicy(testEKS, "zoorik-agent-shop", nil), "CheckKarpenterRole") {
+		t.Fatal("the policy checks a Karpenter role it was not given")
 	}
 }
 
