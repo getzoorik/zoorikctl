@@ -232,8 +232,8 @@ CONNECT
   --api-url          A control plane address, instead of --api-region. For development.
 
   --kube-context     The kubeconfig context to install into. Without it, the current context.
-  --yes, -y          Answer yes to the machines and Guard questions below without asking. With no
-                     terminal and no --yes, the install goes ahead and nothing changes in the cloud.
+  --yes, -y          Answer yes to the Guard question below without asking. With no terminal and
+                     no --yes, the install goes ahead and Guard changes nothing in the cloud.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
   --cluster-name     The name the console shows for this cluster. Defaults to the kubeconfig's
                      cluster entry. An AKS cluster whose node resource group is the managed
@@ -253,13 +253,14 @@ CONNECT
                      written to the agent's service account's azure.workload.identity/client-id
                      or eks.amazonaws.com/role-arn annotation. A later run keeps it.
 
-  Machines. On AKS or EKS, connect reads the cluster with your own az or aws sign-in before it
-  installs, prints one plan with every command, and asks one question: "Let Zoorik run the machines
-  in <cluster>, with <sign-in>? [Y/n]". Enter answers yes. Zoorik sets up its own node pool, zoorik,
-  and decides its machine types, spot and when idle machines go; node auto provisioning, Karpenter
-  or EKS Auto Mode starts, replaces and removes its machines. Zoorik then empties every other pool
-  onto zoorik, one machine at a time, each app's new copy first. The AKS system pool keeps one
-  machine. No pool is deleted, and disconnect puts every pool back. On a yes, connect:
+  Machines. The connect token carries the Connect dialog's Node optimization switch. On AKS or EKS
+  with Node optimization on, connect reads the cluster with your own az or aws sign-in before it
+  installs, prints one plan with every command, and makes the changes. Zoorik sets up its own node
+  pool, zoorik, and decides its machine types, spot and when idle machines go; node auto
+  provisioning, Karpenter or EKS Auto Mode starts, replaces and removes its machines. Zoorik then
+  empties every other pool onto zoorik, one machine at a time, each app's new copy first. The AKS
+  system pool keeps one machine. No pool is deleted, and disconnect puts every pool back. With Node
+  optimization on, connect:
     1. grants one cloud permission: read the pools and remove machines.
        AKS   turns on workload identity and the OIDC issuer if they are off; creates the managed
              identity zoorik-agent-<cluster> with the federated credential zoorik-agent for
@@ -275,10 +276,10 @@ CONNECT
              may describe Auto Scaling groups, instances and their volumes, check its own grant, read
              the region's spot vCPU quota, and terminate an instance only in a group tagged for this
              cluster, bound with EKS Pod Identity.
-    2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: the
-       answer, any blocker, and how every pool is, for disconnect, each system pool's machine size
-       among it. A later connect keeps the pool values a yes wrote, and a later yes adds the pools
-       made since.
+    2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: whether
+       Node optimization is on, any blocker, and how every pool is, for disconnect, each system
+       pool's machine size among it. A later connect keeps the pool values written with Node
+       optimization on, and a later connect with it on adds the pools made since.
     3. AKS   turns the cluster autoscaler off on each autoscaled pool (the pool keeps its machines),
              changes each system pool to the cheapest machine size with the same CPU and memory,
              when one is cheaper at Azure's list price (az aks nodepool update --node-vm-size, Azure
@@ -297,15 +298,16 @@ CONNECT
        built-in pool stays on while an app is pinned to it, or can't move off its machines without
        stopping (one copy that Zoorik can't add a second to); on AKS both stay on, as AKS switches
        them off only together. Once there is no such app, the next connect switches it off.
-  A later connect, once Zoorik has sized the pods, offers a smaller system machine when everything
+  A later connect, once Zoorik has sized the pods, picks a smaller system machine when everything
   on the pool fits on it by its requests. A size someone else set is left as it is. If Azure cannot
   make the change, the pool keeps its old size, and connect says so and goes on.
-  A no installs the agent without the node-manager grant and changes nothing in the cloud. On AKS,
-  kubenet, another network plugin, Calico, a service principal, Windows pools, IPv6-only, a Basic
-  Load Balancer in a custom VNet or a dynamic pod subnet stops node auto provisioning: connect
-  prints it and its fix, asks nothing, and the cluster autoscaler stays. Each step is checked first,
-  so running connect again changes nothing that is in place and carries on where a run stopped.
-  --cloud-identity-client-id leaves out the cloud permission. A local cluster gets no question.
+  With Node optimization off, connect installs the agent without the node-manager grant and changes
+  nothing in the cloud; it only reads it to find the cluster your sign-in matches. On AKS, kubenet,
+  another network plugin, Calico, a service principal, Windows pools, IPv6-only, a Basic Load
+  Balancer in a custom VNet or a dynamic pod subnet stops node auto provisioning: connect prints it
+  and its fix, changes nothing, and the cluster autoscaler stays. Each step is checked first, so
+  running connect again changes nothing that is in place and carries on where a run stopped.
+  --cloud-identity-client-id leaves out the cloud permission. A local cluster has no machine setup.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
   DaemonSet zoorik-node in the namespace zoorik-node, a privileged pod on each Linux node (not on
@@ -429,7 +431,8 @@ DISCONNECT
   If the connect record is gone, the node pools cannot be put back: the run names each pool with
   its machine count and leaves the counts to you, and Zoorik's NodePools stay, for you to delete
   once your apps run on your own pools. They stay too when the agent or its key is not on the
-  cluster, or the agent no longer has the right to delete them, after a connect answered no.
+  cluster, or the agent no longer has the right to delete them, after a connect with Node
+  optimization off.
   The zoorik-agent namespace stays while Zoorik could not be reached or the cloud changes are not
   undone: it holds the key and the settings a rerun needs, and the connect record until the node
   pools are back. Running the same command again resumes where a run stopped.

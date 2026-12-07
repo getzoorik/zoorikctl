@@ -71,6 +71,24 @@ func TestConnectRecordKeepsPoolsOnceAYesWroteThem(t *testing.T) {
 	}
 }
 
+func TestConnectRecordKeepsPoolsThroughANodeOffConnect(t *testing.T) {
+	target := &Target{Clientset: fake.NewSimpleClientset()}
+	ctx := context.Background()
+	if err := WriteConnectRecord(ctx, target, ConnectRecord{Answer: AnswerYes, Key: "aks.json", Pools: "first"},
+		recordTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkProvisionerReady(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteConnectRecord(ctx, target, ConnectRecord{Answer: AnswerNo}, recordTime); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRecord(t, target).Data; got["aks.json"] != "first" || got["answer"] != "no" {
+		t.Fatalf("after a Node-off connect: %v", got)
+	}
+}
+
 func TestConnectRecordAddsThePoolsALaterYesFinds(t *testing.T) {
 	target := &Target{Clientset: fake.NewSimpleClientset()}
 	ctx := context.Background()

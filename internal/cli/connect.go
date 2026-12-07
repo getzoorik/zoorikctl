@@ -276,7 +276,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	} else if occupantErr == nil {
 		out.Success("No existing Zoorik agent found")
 	}
-	manager, err := askNodeManager(ctx, s, target, identity, occupant, options)
+	manager, err := askNodeManager(ctx, s, target, identity, occupant, options, install.NodeOptimization)
 	if err != nil {
 		return err
 	}

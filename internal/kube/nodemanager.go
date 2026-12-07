@@ -79,8 +79,8 @@ func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
 	return kept
 }
 
-// WriteConnectRecord keeps the pool values once a Yes connect has written them: by then Coral may have emptied
-// the pools, and disconnect puts back what the record holds.
+// WriteConnectRecord keeps the pool values once a Yes connect has written them, through every later connect: by then
+// Coral may have emptied the pools, and disconnect puts back what the record holds.
 func WriteConnectRecord(ctx context.Context, target *Target, record ConnectRecord, now time.Time) error {
 	configMaps := target.Clientset.CoreV1().ConfigMaps(AgentNamespace)
 	existing, err := configMaps.Get(ctx, ConnectRecordName, metav1.GetOptions{})
@@ -108,15 +108,12 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 	}
 	if provisioner, written := previous[recordProvisioner]; written {
 		data[recordProvisioner] = provisioner
-		if pools, held := previous[record.Key]; held {
-			data[record.Key] = pools
-			if record.Answer == AnswerYes {
-				data[record.Key] = withNewPools(pools, record.Pools)
-			}
+		if pools, held := previous[record.Key]; held && record.Answer == AnswerYes {
+			data[record.Key] = withNewPools(pools, record.Pools)
 		}
-		for key, size := range previous {
-			if strings.HasPrefix(key, recordPoolSize) || strings.HasPrefix(key, recordPoolSizeTo) {
-				data[key] = size
+		for key, value := range previous {
+			if _, set := data[key]; !set {
+				data[key] = value
 			}
 		}
 		return data

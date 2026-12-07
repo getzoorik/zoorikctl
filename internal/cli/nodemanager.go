@@ -17,9 +17,8 @@ import (
 
 const connectAgain = "Run zoorikctl cluster connect again once this is fixed."
 
-// nodeManager carries connect's one question, "Let Zoorik run the machines", from the plan to the switch-off of the
-// built-in pools. answer is empty when the plan could not be read: then no record is written and nothing changes in
-// the cloud.
+// nodeManager carries the connect token's Node optimization choice from the plan to the switch-off of the built-in
+// pools. answer is empty when the plan could not be read: then no record is written and nothing changes in the cloud.
 type nodeManager struct {
 	plan       cloud.Plan
 	grant      cloud.NodeDeletion
@@ -30,7 +29,7 @@ type nodeManager struct {
 }
 
 func askNodeManager(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
-	occupant kube.Occupant, options *connectOptions) (*nodeManager, error) {
+	occupant kube.Occupant, options *connectOptions, nodeOptimization bool) (*nodeManager, error) {
 	manager := &nodeManager{}
 	if identity.Cloud == kube.CloudLocal {
 		return manager, nil
@@ -47,6 +46,18 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 		if err := openSystemPools(ctx, out, target); err != nil {
 			return manager, manager.unread(ctx, out, target, err)
 		}
+	}
+	name := text.OrText(clusterNameFor(options, target), "this cluster")
+	if !nodeOptimization {
+		// The read matches the cloud cluster your sign-in sees, so connect still pins it for the agent.
+		if options.CloudIdentity == "" {
+			manager.grant = planNodeDeletion(ctx, out, target, identity, resource, kept, occupant.CloudIdentityClientID)
+		}
+		out.Info("Node optimization is off, so Zoorik does not run the machines of " + name)
+		out.Detail("Nothing changes in the cloud. To turn it on, connect again from the console with Node " +
+			"optimization on.")
+		manager.answer = kube.AnswerNo
+		return manager, nil
 	}
 	found, err := kube.DetectAutoprovisioner(ctx, target)
 	if err != nil {
@@ -96,9 +107,8 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 		return manager, manager.unread(ctx, out, target, err)
 	}
 
-	name := text.OrText(clusterNameFor(options, target), "this cluster")
 	out.Blank()
-	out.Info("Let Zoorik run the machines of " + name)
+	out.Info("Node optimization is on, so Zoorik runs the machines of " + name)
 	out.Detail(plan.Summary)
 	out.Extra(func() {
 		printNotes(out, plan.Notes)
@@ -116,22 +126,6 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 		return manager, nil
 	}
 
-	out.Blank()
-	err = askCloudChanges(ctx, s, all, len(all.Pending()), options.Yes, "Zoorik does not run the machines.", true,
-		fmt.Sprintf("Let Zoorik run the machines in %s, with %s? [Y/n]", name, plan.Credential))
-	var stopped *declined
-	switch {
-	case err == nil:
-	case ctx.Err() != nil || (errors.As(err, &stopped) && stopped.interrupted):
-		return manager, err
-	case stopped != nil:
-		out.Info("Zoorik does not run the machines of " + name + ", and still sizes pods. Run zoorikctl cluster " +
-			"connect again to change this.")
-		manager.answer = kube.AnswerNo
-		return manager, nil
-	default:
-		return manager, manager.unread(ctx, out, target, err)
-	}
 	manager.answer = kube.AnswerYes
 	manager.grantKept = true
 	if pending := manager.grant.Pending(); len(pending) > 0 {

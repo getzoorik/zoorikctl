@@ -49,10 +49,11 @@ type ConnectTokenStatus struct {
 }
 
 type AgentSetup struct {
-	ImageRef       string `json:"imageRef"`
-	ExpiresAt      string `json:"expiresAt"`
-	OrganizationID string `json:"organizationId"`
-	Setup          string `json:"setup"`
+	ImageRef         string `json:"imageRef"`
+	ExpiresAt        string `json:"expiresAt"`
+	OrganizationID   string `json:"organizationId"`
+	Setup            string `json:"setup"`
+	NodeOptimization bool   `json:"nodeOptimization"`
 }
 
 type Problem struct {

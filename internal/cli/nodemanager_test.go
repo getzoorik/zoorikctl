@@ -128,3 +128,17 @@ func TestPrintPinned(t *testing.T) {
 		t.Fatalf("printed %q, want %q", got, want)
 	}
 }
+
+func TestNodeOptimizationOffChangesNothingInTheCloud(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	var printed bytes.Buffer
+	manager, err := askNodeManager(context.Background(), &session{out: ui.New(&printed)}, &kube.Target{},
+		kube.Identity{Cloud: kube.CloudAWS}, kube.Occupant{}, &connectOptions{}, false)
+	if err != nil || manager.answer != kube.AnswerNo || manager.grantKept {
+		t.Fatalf("answer %q, grant kept %v, %v", manager.answer, manager.grantKept, err)
+	}
+	line := "Node optimization is off, so Zoorik does not run the machines of this cluster"
+	if !strings.Contains(strings.Join(strings.Fields(printed.String()), " "), line) {
+		t.Fatalf("%q is not in\n%s", line, printed.String())
+	}
+}
