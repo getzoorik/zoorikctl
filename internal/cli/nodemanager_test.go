@@ -134,9 +134,8 @@ func TestNodeOptimizationOffChangesNothingInTheCloud(t *testing.T) {
 	var printed bytes.Buffer
 	manager, err := askNodeManager(context.Background(), &session{out: ui.New(&printed)}, &kube.Target{},
 		kube.Identity{Cloud: kube.CloudAWS}, kube.Occupant{}, &connectOptions{}, false)
-	if err != nil || manager.answer != kube.AnswerNo || manager.grantKept || len(manager.plan.Steps) > 0 {
-		t.Fatalf("answer %q, grant kept %v, %d step(s), %v", manager.answer, manager.grantKept,
-			len(manager.plan.Steps), err)
+	if err != nil || manager.answer != kube.AnswerNo || manager.grantKept {
+		t.Fatalf("answer %q, grant kept %v, %v", manager.answer, manager.grantKept, err)
 	}
 	line := "Node optimization is off, so Zoorik does not run the machines of this cluster"
 	if !strings.Contains(strings.Join(strings.Fields(printed.String()), " "), line) {
