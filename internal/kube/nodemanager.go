@@ -122,6 +122,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 				data[key] = value
 			}
 		}
+		if !record.Holds {
+			delete(data, recordHolds)
+		}
 		return data
 	}
 	if record.Key != "" {
