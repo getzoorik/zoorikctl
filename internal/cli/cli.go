@@ -291,7 +291,8 @@ CONNECT
              an instance only in a group tagged for this cluster, bound with EKS Pod Identity.
     2. installs the agent, and writes the ConfigMap zoorik-connect-record in zoorik-agent: whether
        Node optimization is on, any blocker, how every pool is, for disconnect, each system pool's
-       machine size among it, and holds=yes once the rights to hold capacity are granted. A later
+       machine size among it, and holds=yes once the rights to hold capacity are granted, with
+       the role they were granted to on EKS. A later
        connect keeps the pool values written with Node optimization on, and a later connect with it
        on adds the pools made since.
     3. AKS   turns the cluster autoscaler off on each autoscaled pool (the pool keeps its machines),

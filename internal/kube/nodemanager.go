@@ -41,6 +41,8 @@ const (
 
 	recordHolds = "holds"
 
+	recordProvisionerRole = "provisionerRole"
+
 	provisionerPending = "pending"
 
 	provisionerReady = "ready"
@@ -65,11 +67,12 @@ const (
 )
 
 type ConnectRecord struct {
-	Answer  string
-	Blocker string
-	Key     string
-	Pools   string
-	Holds   bool
+	Answer          string
+	Blocker         string
+	Key             string
+	Pools           string
+	Holds           bool
+	ProvisionerRole string
 }
 
 func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
@@ -112,6 +115,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 	if record.Holds {
 		data[recordHolds] = AnswerYes
 	}
+	if record.ProvisionerRole != "" {
+		data[recordProvisionerRole] = record.ProvisionerRole
+	}
 	if provisioner, written := previous[recordProvisioner]; written {
 		data[recordProvisioner] = provisioner
 		if pools, held := previous[record.Key]; held && record.Answer == AnswerYes {
@@ -124,6 +130,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 		}
 		if !record.Holds {
 			delete(data, recordHolds)
+		}
+		if record.ProvisionerRole == "" {
+			delete(data, recordProvisionerRole)
 		}
 		return data
 	}

@@ -395,7 +395,8 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 		"group's sizes.")
 	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name,
 		nodeRemovalPolicyOf(agent.cluster), roles))
-	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), holds: func() bool { return len(roles) > 0 }}
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), holds: func() bool { return len(roles) > 0 },
+		roles: roles}
 }
 
 func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,

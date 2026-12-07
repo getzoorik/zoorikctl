@@ -155,10 +155,18 @@ type NodeDeletion struct {
 	Plan
 	Bind  func(ctx context.Context) (Binding, error)
 	holds func() bool
+	roles []string
 }
 
 func (d NodeDeletion) HoldsGranted() bool {
 	return d.holds != nil && d.holds()
+}
+
+func (d NodeDeletion) ProvisionerRole() string {
+	if len(d.roles) == 0 {
+		return ""
+	}
+	return d.roles[0]
 }
 
 type VMDisks struct {

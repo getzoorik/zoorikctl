@@ -191,9 +191,13 @@ func (m *nodeManager) record(ctx context.Context, target *kube.Target) error {
 	if m.plan.CannotRun != nil {
 		blocker = m.plan.CannotRun.What
 	}
+	granted := m.answer == kube.AnswerYes && m.grant.HoldsGranted()
+	role := ""
+	if granted {
+		role = m.grant.ProvisionerRole()
+	}
 	err := kube.WriteConnectRecord(ctx, target, kube.ConnectRecord{Answer: m.answer, Blocker: blocker,
-		Key: m.plan.RecordKey, Pools: m.plan.RecordPools,
-		Holds: m.answer == kube.AnswerYes && m.grant.HoldsGranted()}, time.Now())
+		Key: m.plan.RecordKey, Pools: m.plan.RecordPools, Holds: granted, ProvisionerRole: role}, time.Now())
 	if err != nil {
 		return refusal.Wrap(refusal.CodeApply, err, "The connect record "+kube.AgentNamespace+"/"+
 			kube.ConnectRecordName+" could not be written.", "No node pool or provisioner has been changed. Run this "+

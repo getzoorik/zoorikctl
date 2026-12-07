@@ -140,7 +140,8 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   create a targeted capacity reservation with an end date only when it is tagged
   `zoorik.com/cluster=<cluster>`, cancel only a reservation with that tag, and terminate an
   instance only in this cluster's groups, bound with EKS Pod Identity. Once these rights are
-  granted, `connect` writes `holds=yes` to `zoorik-connect-record`.
+  granted, `connect` writes `holds=yes` to `zoorik-connect-record`, and on EKS the role it granted
+  as `provisionerRole`.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the
