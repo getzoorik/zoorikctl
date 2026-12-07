@@ -54,7 +54,7 @@ func TestNodeRemovalPolicyKeepsFiveStatements(t *testing.T) {
 	}
 }
 
-func TestSpotQuotaRoleOnlyReadsUsages(t *testing.T) {
+func TestOfferReaderRoleOnlyReads(t *testing.T) {
 	var role struct {
 		Name             string
 		Actions          []string
@@ -63,18 +63,20 @@ func TestSpotQuotaRoleOnlyReadsUsages(t *testing.T) {
 		NotDataActions   []string
 		AssignableScopes []string
 	}
-	if err := json.Unmarshal([]byte(spotQuota.definition("sub")), &role); err != nil {
+	if err := json.Unmarshal([]byte(offerReader.definition("sub")), &role); err != nil {
 		t.Fatal(err)
 	}
-	if role.Name != "Zoorik Spot Quota Reader v1" ||
-		!reflect.DeepEqual(role.Actions, []string{"Microsoft.Compute/locations/usages/read"}) ||
+	if role.Name != "Zoorik Machine Offer Reader v2" ||
+		!reflect.DeepEqual(role.Actions, []string{"Microsoft.Compute/skus/read",
+			"Microsoft.Compute/locations/usages/read", "Microsoft.Compute/locations/placementScores/generate/action",
+			"Microsoft.PolicyInsights/checkPolicyRestrictions/read"}) ||
 		!reflect.DeepEqual(role.AssignableScopes, []string{"/subscriptions/sub"}) ||
 		len(role.NotActions)+len(role.DataActions)+len(role.NotDataActions) != 0 {
 		t.Fatalf("role = %+v", role)
 	}
 }
 
-func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
+func TestConnectAssignsTheOfferReaderRoleOnTheSubscriptionByID(t *testing.T) {
 	const subscription = "00000000-0000-0000-0000-000000000000"
 	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/" + subscription +
 		"/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
@@ -83,11 +85,12 @@ func TestConnectAssignsTheSpotQuotaRoleOnTheSubscriptionByID(t *testing.T) {
 	}
 	fakeCLI(t, azureCLI, `case "$*" in
 "account show"*) echo '{}' ;;
-"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
-"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","location":"eastus","oidcIssuerProfile":{"enabled":true,
+"issuerUrl":"https://issuer/"},"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
-"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo "${QUOTA_ROLE:-[]}" ;;
-"role assignment list"*"--role def-quota "*) echo "${QUOTA_ASSIGNED:-[]}" ;;
+"group show"*) echo "ERROR: (ResourceGroupNotFound) Resource group 'zoorik-hold-shop' could not be found." >&2; exit 3 ;;
+"role definition list"*"--name Zoorik Machine Offer Reader v2 "*) echo "${OFFER_ROLE:-[]}" ;;
+"role assignment list"*"--role def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
 *) echo '[]' ;;
 esac`)
@@ -103,18 +106,28 @@ esac`)
 	want := []string{
 		`Define the role "Zoorik Node Manager v1" in subscription ` + subscription,
 		`Assign "Zoorik Node Manager v1" to zoorik-agent-shop on shop only`,
-		`Define the role "Zoorik Spot Quota Reader v1" in subscription ` + subscription,
-		`Assign "Zoorik Spot Quota Reader v1" to zoorik-agent-shop on subscription ` + subscription,
+		`Define the role "Zoorik Machine Offer Reader v2" in subscription ` + subscription,
+		`Assign "Zoorik Machine Offer Reader v2" to zoorik-agent-shop on subscription ` + subscription,
+		`Create the resource group zoorik-hold-shop in eastus`,
+		`Create the capacity reservation group zoorik-hold-regional in zoorik-hold-shop`,
+		`Define the role "Zoorik Machine Holder v1" in subscription ` + subscription,
+		`Assign "Zoorik Machine Holder v1" to zoorik-agent-shop on resource group zoorik-hold-shop`,
 	}
 	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
 	}
-	assign := grant.Steps[len(grant.Steps)-1]
+	assign := grant.Steps[len(grant.Steps)-5]
 	if !strings.HasSuffix(assign.Commands[0], "--scope /subscriptions/"+subscription+" -o none") {
 		t.Fatalf("assignment command = %s", assign.Commands[0])
 	}
+	if holder := grant.Steps[len(grant.Steps)-1]; !strings.HasSuffix(holder.Commands[0],
+		"--scope /subscriptions/"+subscription+"/resourceGroups/zoorik-hold-shop -o none") {
+		t.Fatalf("holder assignment command = %s", holder.Commands[0])
+	}
 
-	t.Setenv("QUOTA_ROLE", `[{"id":"def-quota","permissions":[{"actions":["Microsoft.Compute/locations/usages/read"]}]}]`)
+	t.Setenv("OFFER_ROLE", `[{"id":"def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
+		`"Microsoft.Compute/locations/usages/read","Microsoft.Compute/locations/placementScores/generate/action",`+
+		`"Microsoft.PolicyInsights/checkPolicyRestrictions/read"]}]}]`)
 	ran = nil
 	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
 		t.Fatal(err)
@@ -125,7 +138,7 @@ esac`)
 			created = &ran[i]
 		}
 	}
-	if created == nil || argAfter(*created, "--role") != "def-quota" ||
+	if created == nil || argAfter(*created, "--role") != "def-offer" ||
 		argAfter(*created, "--scope") != "/subscriptions/"+subscription ||
 		argAfter(*created, "--assignee-object-id") != "agent" {
 		t.Fatalf("assigned with %v", created)
@@ -133,8 +146,8 @@ esac`)
 	if kept := assign.Kept(); kept != "" {
 		t.Fatalf("kept = %q", kept)
 	}
-	t.Setenv("QUOTA_ROLE", "[]") // Azure's list by name drops a new role for some minutes
-	t.Setenv("QUOTA_ASSIGNED", `[{"principalId":"agent","scope":"/subscriptions/`+subscription+`"}]`)
+	t.Setenv("OFFER_ROLE", "[]")
+	t.Setenv("OFFER_ASSIGNED", `[{"principalId":"agent","scope":"/subscriptions/`+subscription+`"}]`)
 	if inPlace, err := assign.Check(context.Background()); err != nil || !inPlace {
 		t.Fatalf("in place = %v, %v after assigning, while Azure does not list the role by name", inPlace, err)
 	}
@@ -143,8 +156,8 @@ esac`)
 	if err := assign.Apply(context.Background(), func(string) {}); err != nil {
 		t.Fatalf("a sign-in that may not assign on the subscription stopped the grant: %v", err)
 	}
-	if kept := assign.Kept(); !strings.HasPrefix(kept, "not granted, as your sign-in may not assign it on the "+
-		"subscription") {
+	if kept := assign.Kept(); !strings.HasPrefix(kept, "not granted, as your sign-in may not assign \"Zoorik "+
+		"Machine Offer Reader v2\" on subscription "+subscription) {
 		t.Fatalf("kept = %q", kept)
 	}
 }
@@ -165,6 +178,7 @@ case "$*" in
 	echo '[{"id":"as-capacity","principalId":"agent","scope":"/subscriptions/sub"}]' ;;
 "role assignment list"*"--role def-quota --all"*) echo "$QUOTA_ALL" ;;
 "identity show"*) echo "ERROR: (ResourceNotFound) was not found" >&2; exit 3 ;;
+"group show"*) echo "ERROR: (ResourceGroupNotFound) Resource group 'zoorik-hold-shop' could not be found." >&2; exit 3 ;;
 *) echo '[]' ;;
 esac`)
 	quotaRemoval := `Remove the "Zoorik Spot Quota Reader v1" assignment of the agent's identity on subscription sub`
