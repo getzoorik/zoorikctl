@@ -39,6 +39,8 @@ const (
 
 	recordRecordedAt = "recordedAt"
 
+	recordHolds = "holds"
+
 	provisionerPending = "pending"
 
 	provisionerReady = "ready"
@@ -67,6 +69,7 @@ type ConnectRecord struct {
 	Blocker string
 	Key     string
 	Pools   string
+	Holds   bool
 }
 
 func WithoutNodeManagerGrant(docs []setup.Document) []setup.Document {
@@ -105,6 +108,9 @@ func recordData(previous map[string]string, record ConnectRecord, now time.Time)
 		recordAnswer:     record.Answer,
 		recordBlocker:    record.Blocker,
 		recordRecordedAt: now.UTC().Format(time.RFC3339),
+	}
+	if record.Holds {
+		data[recordHolds] = AnswerYes
 	}
 	if provisioner, written := previous[recordProvisioner]; written {
 		data[recordProvisioner] = provisioner
@@ -444,6 +450,47 @@ func KarpenterNodeGroups(ctx context.Context, target *Target) ([]string, []strin
 		}
 	}
 	return groups, instances, nil
+}
+
+type ControllerAccount struct {
+	Namespace string
+	Name      string
+	RoleARN   string
+}
+
+func KarpenterAccounts(ctx context.Context, target *Target) ([]ControllerAccount, error) {
+	controllers, err := karpenterControllers(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	var accounts []ControllerAccount
+	for _, controller := range controllers {
+		deployment, err := target.Clientset.AppsV1().Deployments(controller.Namespace).Get(ctx, controller.Name,
+			metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		name := deployment.Spec.Template.Spec.ServiceAccountName
+		if name == "" {
+			name = "default"
+		}
+		if slices.ContainsFunc(accounts, func(account ControllerAccount) bool {
+			return account.Namespace == controller.Namespace && account.Name == name
+		}) {
+			continue
+		}
+		account := ControllerAccount{Namespace: controller.Namespace, Name: name}
+		serviceAccount, err := target.Clientset.CoreV1().ServiceAccounts(controller.Namespace).Get(ctx, name,
+			metav1.GetOptions{})
+		switch {
+		case err == nil:
+			account.RoleARN = strings.TrimSpace(serviceAccount.Annotations[EKSRoleARNAnnotation])
+		case !apierrors.IsNotFound(err):
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	return accounts, nil
 }
 
 func appendNew(list []string, value string) []string {
