@@ -159,11 +159,11 @@ func printUsage(w io.Writer) {
 USAGE
   zoorikctl cluster prepare [--kube-context=<context>]
   zoorikctl cluster connect --connect-token=<connect-token> --api-region=<region>
-                            [--kube-context=<context>] [--yes] [--dry-run]
+                            [--kube-context=<context>] [--dry-run]
                             [--cluster-name=<name>] [--cluster-resource-id=<arm-id|eks-arn>]
                             [--cloud-identity-client-id=<client-id|role-arn>]
                             [--webhook-host-network]
-                            [--guard-scanning] [--guard --guard-registry=<registry>]
+                            [--guard --guard-registry=<registry>]
   zoorikctl cluster disconnect [--kube-context=<context>] [--yes] [--dry-run]
   zoorikctl cluster grant-node-manager [--kube-context=<context>] [--cluster-resource-id=<arm-id|eks-arn>]
                                        [--dry-run] [--yes]
@@ -232,8 +232,6 @@ CONNECT
   --api-url          A control plane address, instead of --api-region. For development.
 
   --kube-context     The kubeconfig context to install into. Without it, the current context.
-  --yes, -y          Answer yes to the Guard question below without asking. With no terminal and
-                     no --yes, the install goes ahead and Guard changes nothing in the cloud.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
   --cluster-name     The name the console shows for this cluster. Defaults to the kubeconfig's
                      cluster entry. An AKS cluster whose node resource group is the managed
@@ -331,13 +329,12 @@ CONNECT
   patches a flawed image, pushes the patched copy to a registry you own, and moves one of the app's
   pods onto it first. Only if that pod passes Guard's check do the rest follow; if it fails, Guard
   goes back by itself. Image contents stay with you; Zoorik gets only the image names and what
-  Guard finds. Guard is off unless you turn it on.
-  --guard-scanning   Turn on Guard's scanning. The agent gets the right to run Guard's scan pods
-                     in the namespace zoorik-guard, at the restricted Pod Security level. In the
-                     cloud, the agent's identity may pull images from the registries your running
-                     pods' images come from: on AKS the role AcrPull on each such Azure container
-                     registry, on EKS an inline policy that may read those ECR repositories.
-  --guard            Also let Guard fix what it finds. It turns on --guard-scanning and needs
+  Guard finds. The connect token carries the Connect dialog's Guard switch. With Guard on, the
+  agent gets the right to run Guard's scan pods in the namespace zoorik-guard, at the restricted
+  Pod Security level. In the cloud, the agent's identity may pull images from the registries your
+  running pods' images come from: on AKS the role AcrPull on each such Azure container registry,
+  on EKS an inline policy that may read those ECR repositories.
+  --guard            Also let Guard fix what it finds. It needs Guard on and
                      --guard-registry. The agent gets the right to create a pod as a dry run, to
                      evict and delete pods, to get, list and watch PodMonitors and ServiceMonitors
                      (in monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed
@@ -350,15 +347,14 @@ CONNECT
                      from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
                      registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go
                      under <registry>/guard/.
-  Connect sets up the cloud access with your own az or aws sign-in, creating the agent's identity
-  as for the machines when it is not there yet, prints every command, and asks: "Let Guard read
-  <registries>, with <sign-in>? [Y/n]". The AKS assignments carry the description "Zoorik Guard
-  for <cluster id>"; the EKS policy is ZoorikGuardRegistry-<cluster>-<hash>.
+  With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
+  agent's identity as for the machines when it is not there yet, prints every command, and makes
+  the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
+  policy is ZoorikGuardRegistry-<cluster>-<hash>.
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
-  yourself. A later connect without --guard removes Guard's fixing grants and sets zoorik-guard
-  back to restricted; one with neither flag also removes Guard's scanning grants and deletes the
-  namespace zoorik-guard. Guard's cloud access stays until disconnect. Patched images are never
-  deleted.
+  yourself. A later connect with Guard on and without --guard keeps Guard's fixing and its
+  registry; one with Guard off removes Guard's grants and deletes the namespace zoorik-guard.
+  Guard's cloud access stays until disconnect. Patched images are never deleted.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,

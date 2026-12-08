@@ -17,12 +17,6 @@ import (
 
 const InstallSetupPath = "/install/v1/setup"
 
-const (
-	GuardScanning = "scanning"
-
-	GuardFixing = "fixing"
-)
-
 const ConnectTokenPath = "/install/v1/connect-token"
 
 const RegisterPath = "/install/v1/register"
@@ -54,6 +48,7 @@ type AgentSetup struct {
 	OrganizationID   string `json:"organizationId"`
 	Setup            string `json:"setup"`
 	NodeOptimization bool   `json:"nodeOptimization"`
+	Guard            bool   `json:"guard"`
 }
 
 type Problem struct {
@@ -82,12 +77,8 @@ func New(baseURL, token string) *Client {
 	}
 }
 
-func (c *Client) FetchAgentSetup(ctx context.Context, guard string) (*AgentSetup, error) {
-	path := InstallSetupPath
-	if guard != "" {
-		path += "?guard=" + guard
-	}
-	status, body, header, err := c.get(ctx, path)
+func (c *Client) FetchAgentSetup(ctx context.Context) (*AgentSetup, error) {
+	status, body, header, err := c.get(ctx, InstallSetupPath)
 	if err != nil {
 		return nil, err
 	}

@@ -65,7 +65,8 @@ Every cluster command acts on your kubeconfig's current context, or on `--kube-c
 in kubectl), and prints that context first. `--dry-run` prints the full plan, with every command it would run, and changes nothing.
 Every change is printed before it is made, and nothing in your cloud account changes until you say yes
 (or pass `--yes`), except that `connect` sets up the machines when the connect token has Node
-optimization on, and `disconnect` puts your node pools back as connect found them, without asking. Run `zoorikctl --help` for every flag and exit code.
+optimization on and Guard's registry access when it has Guard on, and `disconnect` puts your node
+pools back as connect found them, without asking. Run `zoorikctl --help` for every flag and exit code.
 
 ## What it changes
 

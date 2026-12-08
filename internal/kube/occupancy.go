@@ -40,6 +40,7 @@ type Occupant struct {
 	ClusterName           string
 	ClusterResourceID     string
 	CloudIdentityClientID string
+	GuardRegistry         string
 }
 
 func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
@@ -55,6 +56,7 @@ func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
 		Present:           true,
 		ClusterName:       configMap.Data[AgentClusterNameKey],
 		ClusterResourceID: strings.TrimSpace(configMap.Data[AgentClusterResourceIDKey]),
+		GuardRegistry:     strings.TrimSpace(configMap.Data[AgentGuardRegistryKey]),
 	}
 	account, err := target.Clientset.CoreV1().ServiceAccounts(AgentNamespace).
 		Get(ctx, AgentServiceAccount, metav1.GetOptions{})
