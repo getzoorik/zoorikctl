@@ -41,7 +41,7 @@ const (
 	releaseStepWebhookWorkload   = "webhook-workload"
 	releaseStepGrant             = "grant"
 	releaseStepAdmissionPolicy   = "admission-policy"
-	releaseStepNodeDaemon        = "node-daemon"
+	releaseStepLiveMigration     = "live-migration"
 	releaseStepGuard             = "guard"
 	releaseStepCRD               = "crd"
 	releaseStepHelm              = "helm"
@@ -119,7 +119,7 @@ type ReleasePlan struct {
 	webhookPresent  bool
 	webhookWorkload bool
 	grants          []releaseGrant
-	nodeDaemon      bool
+	liveMigration   bool
 	guard           bool
 	floors          []autoscalerFloor
 	hpas            []autoscalingv2.HorizontalPodAutoscaler
@@ -213,7 +213,7 @@ func (p *ReleasePlan) readActors(ctx context.Context, target *Target) error {
 	if p.guard, err = GuardInstalled(ctx, target); err != nil {
 		return err
 	}
-	p.nodeDaemon, err = NodeDaemonInstalled(ctx, target)
+	p.liveMigration, err = LiveMigrationInstalled(ctx, target)
 	return err
 }
 
@@ -253,8 +253,8 @@ func (p *ReleasePlan) items() []ReleaseItem {
 	for _, grant := range p.grants {
 		items = append(items, grant.item("deleted"))
 	}
-	if p.nodeDaemon {
-		add(releaseStepNodeDaemon, kindNamespace, "", NodeDaemonNamespace, "the live-migration daemon: deleted")
+	if p.liveMigration {
+		add(releaseStepLiveMigration, kindNamespace, "", LiveMigrationNamespace, "the live-migration daemon: deleted")
 	}
 	if p.guard {
 		add(releaseStepGuard, kindNamespace, "", GuardNamespace, guardRemoved("deleted"))
@@ -390,12 +390,12 @@ func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report f
 		}
 		report(grant.item("deleted"))
 	}
-	if p.nodeDaemon {
-		detail, err := deleteNamespaceNamed(ctx, target, NodeDaemonNamespace)
+	if p.liveMigration {
+		detail, err := deleteNamespaceNamed(ctx, target, LiveMigrationNamespace)
 		if err != nil {
 			return err
 		}
-		report(ReleaseItem{Step: releaseStepNodeDaemon, Kind: kindNamespace, Name: NodeDaemonNamespace,
+		report(ReleaseItem{Step: releaseStepLiveMigration, Kind: kindNamespace, Name: LiveMigrationNamespace,
 			Detail: "the live-migration daemon: " + detail})
 	}
 	if p.guard {
@@ -410,7 +410,7 @@ func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report f
 }
 
 func (p *ReleasePlan) Refresh(ctx context.Context, target *Target, found func(ReleaseItem)) error {
-	if !p.agentPresent && !p.nodeDaemon && !p.guard {
+	if !p.agentPresent && !p.liveMigration && !p.guard {
 		return nil
 	}
 	fresh, err := PlanRelease(ctx, target)

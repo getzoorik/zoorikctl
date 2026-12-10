@@ -393,7 +393,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	if !liveMigration {
 		if pruned {
-			removeStaleNodeDaemon(ctx, out, target)
+			removeStaleLiveMigration(ctx, out, target)
 		} else {
 			out.Warn("The live-migration daemon from an earlier install was left in place")
 			out.Detail("Its admission policies could not all be removed first, and removing its " +
@@ -654,7 +654,7 @@ func enrolmentLog(target *kube.Target) string {
 
 func liveMigrationLabel(carried bool) string {
 	if carried {
-		return "on: installs the " + kube.NodeDaemonWorkload + " node daemon"
+		return "on: installs " + kube.LiveMigrationWorkload + " on each node"
 	}
 	return "off"
 }
@@ -663,8 +663,8 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 	if !carried {
 		return
 	}
-	out.Warn("Adds the live-migration daemon: DaemonSet " + kube.NodeDaemonNamespace + "/" +
-		kube.NodeDaemonWorkload + ", a privileged pod on each Linux node (not on Fargate, EKS Auto Mode or " +
+	out.Warn("Adds the live-migration daemon: DaemonSet " + kube.LiveMigrationNamespace + "/" +
+		kube.LiveMigrationWorkload + ", a privileged pod on each Linux node (not on Fargate, EKS Auto Mode or " +
 		"virtual nodes)")
 	out.Detail("On each node it places two files, each replaced atomically: a static CRIU that Zoorik builds from " +
 		"pinned upstream source and that needs no host libraries, at /usr/local/bin/criu (replaced only when " +
@@ -681,7 +681,7 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 		"can freeze, checkpoint, hold the network of and restore containers there. A node is used only after " +
 		"it proves itself: the CRIU at /usr/local/bin/criu hashes to the digest the daemon's image carries, " +
 		"and a short-lived Zoorik canary process in the " +
-		kube.NodeDaemonNamespace + " namespace is checkpointed from one pod and restored into a second " +
+		kube.LiveMigrationNamespace + " namespace is checkpointed from one pod and restored into a second " +
 		"through the zoorik-runc runtime, at daemon start and again when the node's CRIU, Zoorik's runc " +
 		"wrapper, containerd version or OS image changes. Those pods run the canary program of the daemon's " +
 		"own image as a non-root process with no privilege, no host access and no volume, and open no " +
@@ -705,26 +705,26 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 		"until they are replaced, so remove these only after those pods are gone.")
 }
 
-func removeStaleNodeDaemon(ctx context.Context, out *ui.Printer, target *kube.Target) {
-	installed, err := kube.NodeDaemonInstalled(ctx, target)
+func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target) {
+	installed, err := kube.LiveMigrationInstalled(ctx, target)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+
-			kube.NodeDaemonNamespace) + "` shows it; this setup does not contain it.")
+			kube.LiveMigrationNamespace) + "` shows it; this setup does not contain it.")
 		return
 	}
 	if !installed {
 		return
 	}
-	detail, err := kube.RemoveNodeDaemon(ctx, target)
+	detail, err := kube.RemoveLiveMigration(ctx, target)
 	if err != nil {
 		out.Warn("The live-migration daemon from an earlier install could not be removed")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This setup does not contain it; remove it with `" +
-			target.Kubectl("delete namespace "+kube.NodeDaemonNamespace) + "`.")
+			target.Kubectl("delete namespace "+kube.LiveMigrationNamespace) + "`.")
 		return
 	}
 	out.Success("Removed the live-migration daemon from an earlier install (namespace " +
-		kube.NodeDaemonNamespace + " " + detail + "), as this setup does not contain it")
+		kube.LiveMigrationNamespace + " " + detail + "), as this setup does not contain it")
 }
 
 func occupantSuffix(occupant kube.Occupant) string {

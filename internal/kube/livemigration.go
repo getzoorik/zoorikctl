@@ -11,8 +11,8 @@ import (
 
 const GrantLabel = ZoorikKeyPrefix + "grant"
 
-func NodeDaemonInstalled(ctx context.Context, target *Target) (bool, error) {
-	return zoorikNamespace(ctx, target, NodeDaemonNamespace)
+func LiveMigrationInstalled(ctx context.Context, target *Target) (bool, error) {
+	return zoorikNamespace(ctx, target, LiveMigrationNamespace)
 }
 
 func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, error) {
@@ -26,15 +26,15 @@ func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, er
 	return namespace.Labels[PartOfLabelKey] == PartOfLabelValue, nil
 }
 
-func RemoveNodeDaemon(ctx context.Context, target *Target) (string, error) {
-	return deleteNamespaceNamed(ctx, target, NodeDaemonNamespace)
+func RemoveLiveMigration(ctx context.Context, target *Target) (string, error) {
+	return deleteNamespaceNamed(ctx, target, LiveMigrationNamespace)
 }
 
 func SetupHasLiveMigration(docs []setup.Document) bool {
 	for _, doc := range docs {
 		if doc.GetLabels()[GrantLabel] == LiveMigrationGrant ||
-			doc.GetNamespace() == NodeDaemonNamespace ||
-			(doc.GetKind() == kindNamespace && doc.GetName() == NodeDaemonNamespace) {
+			doc.GetNamespace() == LiveMigrationNamespace ||
+			(doc.GetKind() == kindNamespace && doc.GetName() == LiveMigrationNamespace) {
 			return true
 		}
 	}

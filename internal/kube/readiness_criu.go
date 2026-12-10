@@ -23,9 +23,9 @@ const (
 
 	LiveMigrationKeyAnnotation = ZoorikKeyPrefix + "live-migration-key"
 
-	NodeDaemonNamespace = "zoorik-node"
+	LiveMigrationNamespace = "zoorik-live-migration"
 
-	NodeDaemonWorkload = "zoorik-node"
+	LiveMigrationWorkload = "zoorik-live-migration"
 
 	LiveMigrationGrant = "live-migration"
 

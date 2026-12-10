@@ -82,9 +82,10 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   labelled `app.kubernetes.io/part-of=zoorik-agent`;
 - two admission policies, `zoorik-agent-release` and `zoorik-agent-release-images`, that bound how the
   agent updates itself. It never widens its own permissions;
-- only when the connect token was opened with live migration: the DaemonSet `zoorik-node` in the
-  namespace `zoorik-node`, with the RuntimeClass `zoorik-runc`. It is privileged. On each Linux node
-  (not Fargate, EKS Auto Mode or virtual nodes) it places a static CRIU at `/usr/local/bin/criu` and
+- only when the connect token was opened with live migration: the DaemonSet
+  `zoorik-live-migration` in the namespace `zoorik-live-migration`, with the RuntimeClass
+  `zoorik-runc`. It is privileged. On each Linux node (not Fargate, EKS Auto Mode or virtual
+  nodes) it places a static CRIU at `/usr/local/bin/criu` and
   Zoorik's runc wrapper at `/usr/local/bin/zoorik-runc`, records the node's runc at
   `/etc/zoorik/runc-real`, rewrites `/etc/containerd/config.toml` with a second runtime,
   `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
