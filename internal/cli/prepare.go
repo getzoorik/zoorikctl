@@ -236,7 +236,7 @@ func printReadiness(out *ui.Printer, cloudName string, pools []kube.PoolCRIURead
 		"Once the live-migration daemon runs there, the node's own proof decides, source-only included (the " +
 		kube.LiveMigrationAnnotation + " node annotation), on any OS image: the CRIU placed at " +
 		"/usr/local/bin/criu hashes to the digest the daemon's image carries, and a short-lived Zoorik canary " +
-		"process in the " + kube.NodeDaemonNamespace + " namespace is checkpointed from one pod and restored " +
+		"process in the " + kube.LiveMigrationNamespace + " namespace is checkpointed from one pod and restored " +
 		"into a second through Zoorik's zoorik-runc runtime at daemon start, and again when the node's CRIU, " +
 		"Zoorik's runc wrapper, containerd version or OS image changes. Source and target of a move share the " +
 		"architecture, the CRIU build, the OS release and the exact kernel release, and the target's CPU offers " +

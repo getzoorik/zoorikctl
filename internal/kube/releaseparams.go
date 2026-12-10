@@ -19,7 +19,7 @@ const (
 
 	agentRepositoryPath = "/coral/agent"
 
-	nodeRepositoryPath = "/coral/node-daemon"
+	nodeRepositoryPath = "/coral/live-migration"
 )
 
 func AgentRegistry(imageRef string) string {
