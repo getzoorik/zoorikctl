@@ -313,13 +313,13 @@ CONNECT
   --cloud-identity-client-id leaves out the cloud permission. A local cluster has no machine setup.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
-  DaemonSet zoorik-live-migration in the namespace zoorik-live-migration, a privileged pod on
+  DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on
   each Linux node (not on Fargate, EKS Auto Mode or virtual nodes). It places a static CRIU Zoorik
   builds from pinned upstream source at /usr/local/bin/criu and Zoorik's runc wrapper at
   /usr/local/bin/zoorik-runc, adds a second runtime, zoorik-runc, to containerd and restarts
   containerd to load it (no packages are installed), and can checkpoint and restore containers.
   Each node proves itself before it is used: a short-lived canary process in the
-  zoorik-live-migration namespace is checkpointed from one pod and restored into a second, at
+  zoorik-lm namespace is checkpointed from one pod and restored into a second, at
   daemon start and again when the node's CRIU, runc wrapper, containerd or OS image changes (a
   failed proof is retried after about 1 to 36 minutes). Connect prints what
   it does before anything is applied. A later connect whose token was opened without it removes the
@@ -407,7 +407,7 @@ DISCONNECT
        zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
        and scales its Deployment to 0. It deletes the roles, bindings and admission policies
        labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools and Guard's
-       grants among them, and the namespaces zoorik-live-migration and zoorik-guard. It hands back
+       grants among them, and the namespaces zoorik-lm and zoorik-guard. It hands back
        what Zoorik changed on your objects, each field only if it is still as Zoorik left it: the
        bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA ScaledObjects, the
        update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
