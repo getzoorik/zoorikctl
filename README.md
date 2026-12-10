@@ -83,7 +83,7 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
 - two admission policies, `zoorik-agent-release` and `zoorik-agent-release-images`, that bound how the
   agent updates itself. It never widens its own permissions;
 - only when the connect token was opened with live migration: the DaemonSet
-  `zoorik-live-migration` in the namespace `zoorik-live-migration`, with the RuntimeClass
+  `zoorik-lm-daemon` in the namespace `zoorik-lm`, with the RuntimeClass
   `zoorik-runc`. It is privileged. On each Linux node (not Fargate, EKS Auto Mode or virtual
   nodes) it places a static CRIU at `/usr/local/bin/criu` and
   Zoorik's runc wrapper at `/usr/local/bin/zoorik-runc`, records the node's runc at
