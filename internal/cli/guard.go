@@ -77,6 +77,9 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 			out.Dim(line)
 		}
 	})
+	if blocker := g.grant.CannotRun; blocker != nil {
+		return g, refusal.New(refusal.CodeUsage, blocker.What, blocker.Remedy)
+	}
 	if len(g.grant.Blockers) > 0 {
 		printNotes(out, g.grant.Notes)
 		return g, g.unread(ctx, out, planBlocked(g.grant.Plan))

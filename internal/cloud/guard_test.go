@@ -80,8 +80,8 @@ func TestGuardRegistryPolicyWithoutPushOnlyReads(t *testing.T) {
 func TestPlanGuardEKSRefusesAnAzureRegistry(t *testing.T) {
 	grant := PlanGuardEKS(context.Background(), &Runner{}, Input{},
 		Registries{Push: "apps.azurecr.io", Images: []string{"apps.azurecr.io"}})
-	if len(grant.Blockers) != 1 || !strings.Contains(grant.Blockers[0].What, "not an ECR registry") {
-		t.Fatalf("blockers = %+v", grant.Blockers)
+	if grant.CannotRun == nil || !strings.Contains(grant.CannotRun.What, "not an ECR registry") {
+		t.Fatalf("cannot run = %+v", grant.CannotRun)
 	}
 }
 
@@ -108,8 +108,9 @@ func TestPlanGuardAKSPullsFromTheAppsRegistriesAndPushesToTheGuardRegistry(t *te
 	fakeCLI(t, azureCLI, `case "$*" in
 "account show"*) echo '{}' ;;
 "aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
-"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"securityProfile":{"workloadIdentity":{"enabled":true}},"identityProfile":{"kubeletidentity":{"objectId":"kubelet"}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
+"role assignment list"*"--assignee-object-id kubelet "*) echo '[{"roleDefinitionName":"AcrPull"}]' ;;
 "acr list"*) echo '[{"id":"`+registry+`apps","loginServer":"apps.azurecr.io"},
 {"id":"`+registry+`patched","loginServer":"Patched.azurecr.io"}]' ;;
 *) echo '[]' ;;

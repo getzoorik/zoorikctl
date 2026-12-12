@@ -81,11 +81,12 @@ type federatedCredential struct {
 }
 
 type roleAssignment struct {
-	ID            string `json:"id"`
-	PrincipalID   string `json:"principalId"`
-	PrincipalType string `json:"principalType"`
-	Scope         string `json:"scope"`
-	Description   string `json:"description"`
+	ID                 string `json:"id"`
+	PrincipalID        string `json:"principalId"`
+	PrincipalType      string `json:"principalType"`
+	Scope              string `json:"scope"`
+	Description        string `json:"description"`
+	RoleDefinitionName string `json:"roleDefinitionName"`
 }
 
 type rolePermission struct {
@@ -179,6 +180,7 @@ type agentIdentity struct {
 	chosen  azureIdentity
 	show    Command
 	steps   []Step
+	kubelet []string
 }
 
 func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentIdentity, bool) {
@@ -237,7 +239,8 @@ func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Inp
 		steps = append(steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
 			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
 	}
-	return agentIdentity{cluster: cluster, chosen: chosen, show: identityShow, steps: steps}, true
+	return agentIdentity{cluster: cluster, chosen: chosen, show: identityShow, steps: steps,
+		kubelet: shown.kubelet()}, true
 }
 
 func (a agentIdentity) bind(runner *Runner) func(ctx context.Context) (Binding, error) {

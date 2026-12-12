@@ -340,7 +340,10 @@ CONNECT
   --guard-registry   The registry Guard pushes patched images to, one the cluster already pulls
                      from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
                      registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go
-                     under <registry>/guard/.
+                     under <registry>/guard/. Connect stops before it installs the agent when the
+                     nodes cannot pull from it: on AKS their kubelet identity needs a pull role on
+                     it, or the registry allows anonymous pull; on EKS it must be a registry of
+                     the cluster's account that its pods already pull from.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
@@ -348,7 +351,8 @@ CONNECT
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
   yourself. A later connect with Guard on and without --guard keeps Guard's fixing and its
   registry; one with Guard off removes Guard's grants and deletes the namespace zoorik-guard.
-  Guard's cloud access stays until disconnect. Patched images are never deleted.
+  Guard's cloud access stays until disconnect, except that a connect on AKS removes the AcrPush
+  on a registry Guard no longer pushes to. Patched images are never deleted.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,

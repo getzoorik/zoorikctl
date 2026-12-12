@@ -68,8 +68,8 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		"let Guard also patch flawed images and move pods onto them; needs Guard on in the connect token and "+
 			"--guard-registry")
 	set.StringVar(&options.GuardRegistry, "guard-registry", "",
-		"the registry Guard pushes patched images to: <name>.azurecr.io[/path] or "+
-			"<account>.dkr.ecr.<region>.amazonaws.com[/path]")
+		"the registry Guard pushes patched images to, one the cluster's nodes pull from: "+
+			"<name>.azurecr.io[/path] or <account>.dkr.ecr.<region>.amazonaws.com[/path]")
 	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
 	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
@@ -445,7 +445,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished)
-	printLeftovers(out, manager.leftovers())
+	printLeftovers(out, append(manager.leftovers(), guard.grant.Leftovers()...))
 	return nil
 }
 

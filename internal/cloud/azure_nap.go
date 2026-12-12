@@ -105,6 +105,11 @@ type aksCluster struct {
 	ServicePrincipalProfile *struct {
 		ClientID string `json:"clientId"`
 	} `json:"servicePrincipalProfile"`
+	IdentityProfile struct {
+		Kubelet *struct {
+			ObjectID string `json:"objectId"`
+		} `json:"kubeletidentity"`
+	} `json:"identityProfile"`
 	AgentPoolProfiles []aksPoolProfile `json:"agentPoolProfiles"`
 }
 
@@ -189,6 +194,16 @@ func (c aksCluster) napReport() string {
 func (c aksCluster) servicePrincipal() bool {
 	return c.ServicePrincipalProfile != nil && c.ServicePrincipalProfile.ClientID != "" &&
 		!strings.EqualFold(c.ServicePrincipalProfile.ClientID, "msi")
+}
+
+func (c aksCluster) kubelet() []string {
+	switch {
+	case c.servicePrincipal():
+		return []string{"--assignee", c.ServicePrincipalProfile.ClientID}
+	case c.IdentityProfile.Kubelet != nil && c.IdentityProfile.Kubelet.ObjectID != "":
+		return []string{"--assignee-object-id", c.IdentityProfile.Kubelet.ObjectID}
+	}
+	return nil
 }
 
 func (c aksCluster) issuer() string {
