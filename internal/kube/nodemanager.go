@@ -47,10 +47,6 @@ const (
 
 	recordPoolName = "name"
 
-	recordPoolSize = "aks.size."
-
-	recordPoolSizeTo = "aks.sizeTo."
-
 	gateHoldKey = "hold"
 
 	gateMarkedKey = "marked"
@@ -193,26 +189,6 @@ func RecordedPools(ctx context.Context, target *Target) (map[string]string, bool
 		return nil, true, nil
 	}
 	return existing.Data, true, nil
-}
-
-// PoolSize is the machine size zoorikctl left on an AKS node pool and, while that change is not known to have ended,
-// the one it asked for. Both are empty when zoorikctl asked for none.
-func PoolSize(recorded map[string]string, pool string) (left, asked string) {
-	return recorded[recordPoolSize+pool], recorded[recordPoolSizeTo+pool]
-}
-
-func NotePoolSize(ctx context.Context, target *Target, pool, left, asked string) error {
-	data := map[string]any{recordPoolSize + pool: left, recordPoolSizeTo + pool: nil}
-	if asked != "" {
-		data[recordPoolSizeTo+pool] = asked
-	}
-	body, err := json.Marshal(map[string]any{"data": data})
-	if err != nil {
-		return err
-	}
-	_, err = target.Clientset.CoreV1().ConfigMaps(AgentNamespace).Patch(ctx, ConnectRecordName,
-		types.MergePatchType, body, metav1.PatchOptions{FieldManager: FieldManager})
-	return err
 }
 
 func NoteProvisionerRole(ctx context.Context, target *Target, role string) (bool, error) {

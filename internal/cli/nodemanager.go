@@ -42,11 +42,6 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	} else {
 		kept = clusterResourceOf(options.ClusterResourceID)
 	}
-	if identity.Cloud == kube.CloudAzure && !options.DryRun {
-		if err := openSystemPools(ctx, out, target); err != nil {
-			return manager, manager.unread(ctx, out, target, err)
-		}
-	}
 	name := text.OrText(clusterNameFor(options, target), "this cluster")
 	if !nodeOptimization {
 		// The read matches the cloud cluster your sign-in sees, so connect still pins it for the agent.
@@ -146,22 +141,6 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 // leftovers lists the old Zoorik access that a delete lock kept connect from removing.
 func (m *nodeManager) leftovers() []cloud.Leftover {
 	return append(m.grant.Plan.Leftovers(), m.plan.Leftovers()...)
-}
-
-// openSystemPools opens the pools that a connect which died during a machine-size change left closed.
-func openSystemPools(ctx context.Context, out *ui.Printer, target *kube.Target) error {
-	closed, err := kube.ClosedSystemPools(ctx, target)
-	if err != nil {
-		return err
-	}
-	if err := kube.OpenSystemPools(ctx, target, closed); err != nil {
-		out.Warn(err.Error())
-		return nil
-	}
-	for _, pool := range closed {
-		out.Success("NodePool " + pool.Name + " is open to new machines again, after a connect that stopped part-way")
-	}
-	return nil
 }
 
 func (m *nodeManager) unread(ctx context.Context, out *ui.Printer, target *kube.Target, err error) error {

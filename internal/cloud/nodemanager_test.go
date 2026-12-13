@@ -349,19 +349,6 @@ func TestAKSRecordLeavesOutNodeAutoProvisioningPools(t *testing.T) {
 	}
 }
 
-func TestAKSRecordHoldsTheSystemPoolSize(t *testing.T) {
-	_, value := aksRecord(aksCluster{AgentPoolProfiles: []aksPoolProfile{
-		{Name: "nodepool1", Mode: "System", VMSize: "Standard_D2s_v5", Count: intPointer(1)},
-		{Name: "userpool", Mode: "User", VMSize: "Standard_D4s_v5", Count: intPointer(1)},
-	}})
-	want := `{"napAtConnect":"off","defaultNodePools":"Auto","pools":[{"name":"nodepool1","mode":"System",` +
-		`"vmSize":"Standard_D2s_v5","count":1,"autoscaler":false},{"name":"userpool","mode":"User","count":1,` +
-		`"autoscaler":false}]}`
-	if value != want {
-		t.Fatalf("%s, want %s", value, want)
-	}
-}
-
 func TestEKSRecord(t *testing.T) {
 	groups := []managedNodegroup{{Name: "workers"}}
 	groups[0].ScalingConfig.MinSize, groups[0].ScalingConfig.MaxSize = intPointer(2), intPointer(6)
@@ -445,6 +432,14 @@ func TestNAPBlocker(t *testing.T) {
 	}
 }
 
+// onSystem has the texts be those zoorikctl prints on this operating system.
+func onSystem(t *testing.T, name string) {
+	t.Helper()
+	before := operatingSystem
+	operatingSystem = name
+	t.Cleanup(func() { operatingSystem = before })
+}
+
 func TestOldAzureCLIRemedies(t *testing.T) {
 	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/00000000-0000-0000-0000-000000000000/" +
 		"resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
@@ -484,6 +479,30 @@ func TestNAPOnStepLeavesBuiltInPoolsOff(t *testing.T) {
 		"--node-provisioning-default-pools None -o none"
 	if !reflect.DeepEqual(step.Commands, []string{want}) {
 		t.Fatalf("commands = %v", step.Commands)
+	}
+}
+
+func TestConnectChangesNoMachineOfTheSystemPool(t *testing.T) {
+	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/00000000-0000-0000-0000-000000000000/" +
+		"resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	fakeCLI(t, azureCLI, `case "$*" in
+*help*) echo '--node-provisioning-mode --node-provisioning-default-pools' ;;
+"aks show"*) echo '{"fqdn":"shop.example","networkProfile":{"networkPlugin":"azure","networkPluginMode":"overlay",
+"networkDataplane":"cilium"},"agentPoolProfiles":[{"name":"nodepool1","mode":"System","enableAutoScaling":true,
+"count":1,"minCount":1,"maxCount":3}]}' ;;
+*) echo '{}' ;;
+esac`)
+	plan := PlanAKS(context.Background(), &Runner{}, Input{Resource: &clusterResource,
+		Found:  kube.Autoprovisioner{ClusterAutoscaler: true, ClusterAutoscalerNamespace: "kube-system"},
+		Target: &kube.Target{ServerURL: "https://shop.example:443", Clientset: fake.NewSimpleClientset()}})
+	want := []string{"Turn off the cluster autoscaler on node pool nodepool1",
+		"Turn on node auto provisioning for shop, without its built-in pools",
+		"Delete the cluster autoscaler's last status kube-system/cluster-autoscaler-status"}
+	if got := titlesOf(plan.Steps); !reflect.DeepEqual(got, want) {
+		t.Fatalf("steps = %v, want %v", got, want)
 	}
 }
 

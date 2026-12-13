@@ -39,8 +39,6 @@ const (
 	aksManagedPoolPrefix = "aksmanaged"
 
 	aksMachinesMode = "Machines"
-
-	aksSystemMode = "System"
 )
 
 var operatingSystem = runtime.GOOS
@@ -78,12 +76,6 @@ func (c AzureCluster) autoscalerOffCommand(pool string) Command {
 		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, disableAutoscalerFlag, "-o", "none")
 }
 
-func (c AzureCluster) sizeCommand(pool, size string) Command {
-	return Cmd(azureCLI, "aks", "nodepool", "update", "--subscription", c.Subscription, "--resource-group",
-		c.ResourceGroup, "--cluster-name", c.Name, "--name", pool, "--node-vm-size", size, "--yes", "-o",
-		"none")
-}
-
 type aksCluster struct {
 	Location          string `json:"location"`
 	FQDN              string `json:"fqdn"`
@@ -117,28 +109,15 @@ type aksCluster struct {
 }
 
 type aksPoolProfile struct {
-	Name                       string   `json:"name"`
-	Mode                       string   `json:"mode"`
-	Type                       string   `json:"type"`
-	ProvisioningState          string   `json:"provisioningState"`
-	OSType                     string   `json:"osType"`
-	VMSize                     string   `json:"vmSize"`
-	OSDiskType                 string   `json:"osDiskType"`
-	KubeletDiskType            string   `json:"kubeletDiskType"`
-	AvailabilityZones          []string `json:"availabilityZones"`
-	MaxPods                    *int     `json:"maxPods"`
-	ScaleSetPriority           string   `json:"scaleSetPriority"`
-	CapacityReservationGroupID string   `json:"capacityReservationGroupId"`
-	HostGroupID                string   `json:"hostGroupId"`
-	VnetSubnetID               string   `json:"vnetSubnetId"`
-	PodSubnetID                string   `json:"podSubnetId"`
-	EnableAutoScaling          bool     `json:"enableAutoScaling"`
-	Count                      *int     `json:"count"`
-	MinCount                   *int     `json:"minCount"`
-	MaxCount                   *int     `json:"maxCount"`
-	UpgradeSettings            struct {
-		MaxSurge string `json:"maxSurge"`
-	} `json:"upgradeSettings"`
+	Name              string `json:"name"`
+	Mode              string `json:"mode"`
+	OSType            string `json:"osType"`
+	VnetSubnetID      string `json:"vnetSubnetId"`
+	PodSubnetID       string `json:"podSubnetId"`
+	EnableAutoScaling bool   `json:"enableAutoScaling"`
+	Count             *int   `json:"count"`
+	MinCount          *int   `json:"minCount"`
+	MaxCount          *int   `json:"maxCount"`
 }
 
 func (p aksPoolProfile) windows() bool {
@@ -289,7 +268,7 @@ func autoscalerOffStep(runner *Runner, cluster AzureCluster, showCommand Command
 	}
 }
 
-var aksBuiltInPools = []string{"default", kube.SystemSurgeNodePool}
+var aksBuiltInPools = []string{"default", "system-surge"}
 
 const aksSummary = "Zoorik sets up its own node pool, zoorik, and decides its machine types, spot and when idle " +
 	"machines go. Node auto provisioning starts, replaces and removes its machines. Zoorik switches off node auto " +
@@ -344,7 +323,6 @@ func PlanAKS(ctx context.Context, runner *Runner, input Input) Plan {
 			putBack = append(putBack, "`"+command+"`")
 		}
 	}
-	plan.Steps = append(plan.Steps, systemSizeSteps(ctx, runner, input.Target, cluster, shown, showCommand, &plan)...)
 	if !shown.napOn() {
 		plan.Steps = append(plan.Steps, napOnStep(runner, cluster, showCommand, putBack))
 	}
@@ -422,7 +400,6 @@ func napBuiltInPoolsOffStep(runner *Runner, cluster AzureCluster, showCommand Co
 type aksRecordPool struct {
 	Name       string `json:"name"`
 	Mode       string `json:"mode"`
-	VMSize     string `json:"vmSize,omitempty"`
 	Count      *int   `json:"count,omitempty"`
 	Autoscaler bool   `json:"autoscaler"`
 	MinCount   *int   `json:"minCount,omitempty"`
@@ -439,12 +416,8 @@ func aksRecord(shown aksCluster) (string, string) {
 	record := aksConnectRecord{NAPAtConnect: onOff(shown.napOn()), DefaultNodePools: shown.napDefaultPools(),
 		Pools: []aksRecordPool{}}
 	for _, pool := range shown.pools() {
-		recorded := aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
-			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount}
-		if pool.Mode == aksSystemMode {
-			recorded.VMSize = pool.VMSize
-		}
-		record.Pools = append(record.Pools, recorded)
+		record.Pools = append(record.Pools, aksRecordPool{Name: pool.Name, Mode: pool.Mode, Count: pool.Count,
+			Autoscaler: pool.EnableAutoScaling, MinCount: pool.MinCount, MaxCount: pool.MaxCount})
 	}
 	return aksRecordKey, compactJSON(record)
 }
