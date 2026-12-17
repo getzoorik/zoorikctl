@@ -284,6 +284,14 @@ func bindInstalledAgent(ctx context.Context, out *ui.Printer, target *kube.Targe
 	return restart, nil
 }
 
+// clusterResources is the --cluster-resource-id given, or else the one kept from the existing install.
+func clusterResources(options *connectOptions) (given, kept *kube.ClusterResource) {
+	if options.ClusterResourceGiven {
+		return clusterResourceOf(options.ClusterResourceID), nil
+	}
+	return nil, clusterResourceOf(options.ClusterResourceID)
+}
+
 func clusterResourceOf(pin string) *kube.ClusterResource {
 	if parsed, ok := kube.ParseClusterResource(pin); ok {
 		return &parsed

@@ -3,7 +3,10 @@ package cloud
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,19 +80,34 @@ func TestGuardRegistryPolicyWithoutPushOnlyReads(t *testing.T) {
 	}
 }
 
-func TestPlanGuardEKSRefusesAnAzureRegistry(t *testing.T) {
-	grant := PlanGuardEKS(context.Background(), &Runner{}, Input{},
-		Registries{Push: "apps.azurecr.io", Images: []string{"apps.azurecr.io"}})
-	if grant.CannotRun == nil || !strings.Contains(grant.CannotRun.What, "not an ECR registry") {
-		t.Fatalf("cannot run = %+v", grant.CannotRun)
+func TestOtherCloudGuardRegistryRefusesTheOtherCloud(t *testing.T) {
+	for _, test := range []struct {
+		cloud, registry, want string
+	}{
+		{kube.CloudAWS, "apps.azurecr.io/team", "is not an ECR registry, and this is an EKS cluster"},
+		{kube.CloudAzure, "111122223333.dkr.ecr.eu-west-1.amazonaws.com", "is not an Azure container registry, " +
+			"and this is an AKS cluster"},
+		{kube.CloudAzure, "apps.azurecr.io", ""},
+		{kube.CloudAWS, "111122223333.dkr.ecr.eu-west-1.amazonaws.com/team", ""},
+		{kube.CloudLocal, "apps.azurecr.io", ""},
+	} {
+		blocker := OtherCloudGuardRegistry(test.cloud, test.registry)
+		switch {
+		case test.want == "" && blocker != nil:
+			t.Errorf("%s, %s: refused: %+v", test.cloud, test.registry, blocker)
+		case test.want != "" && (blocker == nil || !strings.Contains(blocker.What, test.want) ||
+			!strings.HasSuffix(blocker.Remedy, "Nothing has been applied.")):
+			t.Errorf("%s, %s: %+v, want %q", test.cloud, test.registry, blocker, test.want)
+		}
 	}
 }
 
 func TestPlanGuardWithNothingPrivateChangesNothing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	registries := Registries{Images: []string{"docker.io", "ghcr.io"}}
-	if grant := PlanGuardAKS(context.Background(), &Runner{}, Input{}, registries); len(grant.Steps)+
-		len(grant.Blockers) != 0 || grant.Bind != nil {
-		t.Fatalf("AKS plan = %+v", grant.Plan)
+	grant, removal := PlanGuardAKS(context.Background(), &Runner{}, Input{}, registries)
+	if len(grant.Steps)+len(grant.Blockers)+len(removal.Steps)+len(removal.Notes) != 0 || grant.Bind != nil {
+		t.Fatalf("AKS plan = %+v, removal = %+v", grant.Plan, removal)
 	}
 	if grant := PlanGuardEKS(context.Background(), &Runner{}, Input{}, registries); len(grant.Steps)+
 		len(grant.Blockers) != 0 || grant.Bind != nil {
@@ -97,41 +115,198 @@ func TestPlanGuardWithNothingPrivateChangesNothing(t *testing.T) {
 	}
 }
 
-func TestPlanGuardAKSPullsFromTheAppsRegistriesAndPushesToTheGuardRegistry(t *testing.T) {
-	const subscription = "00000000-0000-0000-0000-000000000000"
-	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/" + subscription +
-		"/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
-	if !parsed {
-		t.Fatal("the cluster resource does not parse")
-	}
-	registry := "/subscriptions/" + subscription + "/resourceGroups/rg/providers/Microsoft.ContainerRegistry/registries/"
-	fakeCLI(t, azureCLI, `case "$*" in
+const guardSubscription = "00000000-0000-0000-0000-000000000000"
+
+var (
+	guardRegistries = "/subscriptions/" + guardSubscription + "/resourceGroups/rg/providers/" +
+		"Microsoft.ContainerRegistry/registries/"
+
+	guardCluster = AzureCluster{Subscription: guardSubscription, ResourceGroup: "rg", Name: "shop"}
+)
+
+func roleID(id string) string {
+	return "/subscriptions/" + guardSubscription + "/providers/Microsoft.Authorization/roleDefinitions/" + id
+}
+
+// guardAz puts a fake az alone on PATH, for the AKS cluster shop whose kubelet identity is kubelet and whose tenant
+// holds the registries apps, patched and old. cases answer before the defaults; every command is logged to the
+// returned file.
+func guardAz(t *testing.T, cases string) (Input, string) {
+	t.Helper()
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	script := `#!/bin/sh
+echo "$*" >> ` + ran + `
+case "$*" in
+` + cases + `
 "account show"*) echo '{}' ;;
 "aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
 "securityProfile":{"workloadIdentity":{"enabled":true}},"identityProfile":{"kubeletidentity":{"objectId":"kubelet"}}}' ;;
+"identity list"*) echo '[{"name":"zoorik-agent-shop","resourceGroup":"rg","principalId":"agent",
+"tags":{"zoorik-cluster":"` + guardCluster.ID() + `"}}]' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
-"role assignment list"*"--assignee-object-id kubelet "*) echo '[{"roleDefinitionName":"AcrPull"}]' ;;
-"acr list"*) echo '[{"id":"`+registry+`apps","loginServer":"apps.azurecr.io"},
-{"id":"`+registry+`patched","loginServer":"Patched.azurecr.io"}]' ;;
+"acr list"*) echo '[{"id":"` + guardRegistries + `apps","loginServer":"apps.azurecr.io"},
+{"id":"` + guardRegistries + `patched","loginServer":"patched.azurecr.io"},
+{"id":"` + guardRegistries + `old","loginServer":"old.azurecr.io"}]' ;;
 *) echo '[]' ;;
-esac`)
-	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, azureCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	resource, parsed := kube.ParseClusterResource(guardCluster.ID())
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	return Input{Resource: &resource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}, ran
+}
+
+func ranCommands(t *testing.T, ran string) string {
+	t.Helper()
+	commands, err := os.ReadFile(ran)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(commands)
+}
+
+func TestCheckGuardRegistryAKSAcceptsARegistryTheNodesPullFrom(t *testing.T) {
+	const kubeletOnPatched = `"role assignment list"*"--assignee-object-id kubelet "*"registries/patched "*`
+	for name, cases := range map[string]string{
+		"a direct AcrPull": kubeletOnPatched + `"--include-groups"*) echo '[{"roleDefinitionId":"` +
+			roleID("7f951dda-4ed3-4680-a7ca-43fe172d538d") + `"}]' ;;`,
+		"a role held through a group": kubeletOnPatched + `"--include-groups"*) echo '[{"principalId":"team",` +
+			`"roleDefinitionId":"` + roleID("b93aa761-3e63-49ed-ac28-beffa264f7ac") + `"}]' ;;`,
+		"a custom role that pulls": kubeletOnPatched + `) echo '[{"roleDefinitionId":"` + roleID("custom") + `"}]' ;;
+"role definition list"*"--name custom "*) echo '[{"permissions":[{"actions":["Microsoft.ContainerRegistry/*/read"],
+"notActions":[]}]}]' ;;`,
+		"anonymous pull": `"acr list"*) echo '[{"id":"` + guardRegistries + `patched","loginServer":"patched.azurecr.io",` +
+			`"anonymousPullEnabled":true}]' ;;`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, ran := guardAz(t, cases)
+			checked := CheckGuardRegistryAKS(context.Background(), &Runner{}, input, "patched.azurecr.io/team",
+				[]string{"apps.azurecr.io", "patched.azurecr.io"})
+			if checked.CannotRun != nil || len(checked.Blockers) > 0 {
+				t.Fatalf("refused %+v, blocked %+v", checked.CannotRun, checked.Blockers)
+			}
+			for _, command := range strings.Split(ranCommands(t, ran), "\n") {
+				if strings.Contains(command, " create ") || strings.Contains(command, " delete ") ||
+					strings.Contains(command, " update ") {
+					t.Fatalf("the check changed something: %s", command)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckGuardRegistryAKSRefusesARegistryTheNodesDoNotPullFrom(t *testing.T) {
+	input, _ := guardAz(t, `"role assignment list"*"--assignee-object-id kubelet "*"registries/apps "*)
+echo '[{"roleDefinitionId":"`+roleID("7f951dda-4ed3-4680-a7ca-43fe172d538d")+`"}]' ;;
+"role assignment list"*"--assignee-object-id kubelet "*"registries/patched "*)
+echo '[{"roleDefinitionId":"`+roleID("custom")+`"}]' ;;
+"role definition list"*"--name custom "*) echo '[{"permissions":[{"actions":["*"],
+"notActions":["Microsoft.ContainerRegistry/registries/pull/read"]}]}]' ;;`)
+	checked := CheckGuardRegistryAKS(context.Background(), &Runner{}, input, "patched.azurecr.io",
+		[]string{"apps.azurecr.io", "patched.azurecr.io"})
+	if checked.CannotRun == nil {
+		t.Fatalf("accepted; blocked %+v", checked.Blockers)
+	}
+	if want := "The nodes of shop cannot pull Guard's patched images from patched.azurecr.io."; checked.CannotRun.What !=
+		want {
+		t.Fatalf("what = %q, want %q", checked.CannotRun.What, want)
+	}
+	for _, want := range []string{"such as apps.azurecr.io", "az aks update --subscription " + guardSubscription +
+		" --resource-group rg --name shop --attach-acr " + guardRegistries + "patched", "Nothing has been applied."} {
+		if !strings.Contains(checked.CannotRun.Remedy, want) {
+			t.Fatalf("%q is not in the remedy %q", want, checked.CannotRun.Remedy)
+		}
+	}
+}
+
+func TestCheckGuardRegistryAKSSaysWhenItCannotRead(t *testing.T) {
+	for name, cases := range map[string]string{
+		"the role assignments": `"role assignment list"*) echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;`,
+		"the registry":         `"acr list"*) echo '[]' ;;`,
+		"the sign-in":          `"account show"*) echo 'ERROR: Please run az login' >&2; exit 1 ;;`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, _ := guardAz(t, cases)
+			checked := CheckGuardRegistryAKS(context.Background(), &Runner{}, input, "patched.azurecr.io", nil)
+			if checked.CannotRun != nil || len(checked.Blockers) == 0 {
+				t.Fatalf("refused %+v, blocked %+v", checked.CannotRun, checked.Blockers)
+			}
+		})
+	}
+}
+
+func TestCheckGuardRegistryEKSAcceptsOnlyARegistryOfTheClustersAccountItsPodsPullFrom(t *testing.T) {
+	const own, other = "111122223333.dkr.ecr.eu-west-1.amazonaws.com", "444455556666.dkr.ecr.eu-west-1.amazonaws.com"
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(`#!/bin/sh
+case "$*" in
+"sts get-caller-identity"*) echo '{"Account":"111122223333","Arn":"arn:aws:iam::111122223333:user/me"}' ;;
+"eks describe-cluster"*) echo '{"cluster":{"arn":"`+testEKS.ARN()+`","endpoint":"https://shop.example"}}' ;;
+*) exit 1 ;;
+esac
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	resource, _ := kube.ParseClusterResource(testEKS.ARN())
+	input := Input{Resource: &resource, Target: &kube.Target{ServerURL: "https://shop.example",
 		Clientset: fake.NewSimpleClientset()}}
-	grant := PlanGuardAKS(context.Background(), &Runner{}, input, Registries{Push: "patched.azurecr.io/team",
+	images := []string{own, other, "docker.io"}
+	checked := CheckGuardRegistryEKS(context.Background(), &Runner{}, input, own+"/team", images)
+	if checked.CannotRun != nil || len(checked.Blockers) > 0 {
+		t.Fatalf("refused %+v, blocked %+v", checked.CannotRun, checked.Blockers)
+	}
+	for _, registry := range []string{other, "111122223333.dkr.ecr.us-east-1.amazonaws.com"} {
+		checked := CheckGuardRegistryEKS(context.Background(), &Runner{}, input, registry, images)
+		if checked.CannotRun == nil || !strings.Contains(checked.CannotRun.Remedy, "such as "+own) {
+			t.Fatalf("%s: refused %+v, blocked %+v", registry, checked.CannotRun, checked.Blockers)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
+	checked = CheckGuardRegistryEKS(context.Background(), &Runner{}, input, own, images)
+	if checked.CannotRun != nil || len(checked.Blockers) == 0 {
+		t.Fatalf("without aws: refused %+v, blocked %+v", checked.CannotRun, checked.Blockers)
+	}
+}
+
+// guardPushes answers the list of the agent identity's role assignments: Guard's AcrPush on patched and old, Guard's
+// AcrPull on apps, and an AcrPush on mine that is not Guard's.
+func guardPushes() string {
+	assignment := func(id, registry, role, description string) string {
+		return `{"id":"` + id + `","scope":"` + guardRegistries + registry + `","roleDefinitionId":"` + roleID(role) +
+			`","description":"` + description + `"}`
+	}
+	mine := guardDescription(guardCluster)
+	return `"role assignment list"*"--assignee-object-id agent --all"*) echo '[` +
+		assignment("push-patched", "patched", acrPushRoleID, mine) + "," +
+		assignment("push-old", "Old", acrPushRoleID, mine) + "," +
+		assignment("pull-apps", "apps", "7f951dda-4ed3-4680-a7ca-43fe172d538d", mine) + "," +
+		assignment("push-mine", "mine", acrPushRoleID, "mine") + `]' ;;`
+}
+
+func TestPlanGuardAKSRemovesThePushOnEveryRegistryButTheGuardRegistry(t *testing.T) {
+	input, ran := guardAz(t, guardPushes())
+	grant, removal := PlanGuardAKS(context.Background(), &Runner{}, input, Registries{Push: "patched.azurecr.io/team",
 		Images: []string{"apps.azurecr.io", "docker.io", "gone.azurecr.io", "patched.azurecr.io"}})
 	if len(grant.Blockers) > 0 {
 		t.Fatalf("blocked: %+v", grant.Blockers)
 	}
-	titles := titlesOf(grant.Steps)
 	want := []string{`Assign "AcrPull" to zoorik-agent-shop on apps.azurecr.io`,
 		`Assign "AcrPush" to zoorik-agent-shop on patched.azurecr.io`}
-	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
+	if titles := titlesOf(grant.Steps); len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):],
+		want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
 	}
 	push := grant.Steps[len(grant.Steps)-1].Commands[0]
-	cluster := AzureCluster{Subscription: subscription, ResourceGroup: "rg", Name: "shop"}
-	if !strings.Contains(push, "--scope "+registry+"patched") ||
-		!strings.Contains(push, "--description 'Zoorik Guard for "+cluster.ID()+"'") {
+	if !strings.Contains(push, "--scope "+guardRegistries+"patched") ||
+		!strings.Contains(push, "--description 'Zoorik Guard for "+guardCluster.ID()+"'") {
 		t.Fatalf("push command = %s", push)
 	}
 	if notes := strings.Join(grant.Notes, " "); !strings.Contains(notes, "gone.azurecr.io") {
@@ -139,6 +314,78 @@ esac`)
 	}
 	if grant.Bind == nil {
 		t.Fatal("no binding")
+	}
+	if titles := titlesOf(removal.Steps); !reflect.DeepEqual(titles,
+		[]string{"Remove Guard's push access to old.azurecr.io"}) {
+		t.Fatalf("removal = %v", titles)
+	}
+	if command := removal.Steps[0].Commands[0]; !strings.HasSuffix(command, "--ids push-old -o none") {
+		t.Fatalf("removal command = %s", command)
+	}
+	if lists := strings.Count(ranCommands(t, ran), "--assignee-object-id agent --all"); lists != 1 {
+		t.Fatalf("the agent's assignments were listed %d times", lists)
+	}
+	if done, err := removal.Steps[0].Check(context.Background()); done || err != nil {
+		t.Fatalf("check before the removal: %v, %v", done, err)
+	}
+	if lists := strings.Count(ranCommands(t, ran), "--assignee-object-id agent --all"); lists != 1 {
+		t.Fatalf("the check listed the assignments again")
+	}
+}
+
+func TestPlanGuardAKSWithGuardOrItsFixingOffRemovesEveryGuardPush(t *testing.T) {
+	want := []string{"Remove Guard's push access to patched.azurecr.io", "Remove Guard's push access to old.azurecr.io"}
+	for name, registries := range map[string]Registries{
+		"Guard off":          {},
+		"Guard's fixing off": {Images: []string{"apps.azurecr.io"}},
+	} {
+		input, _ := guardAz(t, guardPushes())
+		grant, removal := PlanGuardAKS(context.Background(), &Runner{}, input, registries)
+		if len(grant.Blockers) != 0 || slices.ContainsFunc(grant.Steps, func(step Step) bool {
+			return strings.Contains(step.Title, acrPushRole)
+		}) {
+			t.Fatalf("%s: grant = %+v", name, grant.Plan)
+		}
+		if titles := titlesOf(removal.Steps); !reflect.DeepEqual(titles, want) {
+			t.Fatalf("%s: removal = %v, want %v", name, titles, want)
+		}
+	}
+}
+
+func TestStalePushNotCheckedInTheClustersSubscriptionSaysSo(t *testing.T) {
+	input, _ := guardAz(t, `"role assignment list"*"--assignee-object-id agent --all"*) exit 1 ;;`)
+	_, removal := PlanGuardAKS(context.Background(), &Runner{}, input, Registries{})
+	if len(removal.Steps) != 0 || len(removal.Notes) != 1 || !strings.Contains(removal.Notes[0],
+		"Guard's push access to the registries of subscription "+guardSubscription+" was not checked") {
+		t.Fatalf("removal = %+v", removal)
+	}
+}
+
+func TestStalePushRemovalLeavesWhatAzureRefusesAndCarriesOn(t *testing.T) {
+	for name, test := range map[string]struct {
+		stderr, kept string
+		lock         string
+	}{
+		"a lock": {"ERROR: (ScopeLocked) following scope(s) are locked: '/subscriptions/s/resourcegroups/team-rg'.",
+			"resource group team-rg has a delete lock", "resource group team-rg"},
+		"no right": {"ERROR: (AuthorizationFailed) no access", "your sign-in may not delete it", ""},
+		"anything": {"ERROR: (Conflict) busy", "Azure did not delete it", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeAz(t, test.stderr, 1)
+			step := stalePushStep(&Runner{}, "s", guardRegistries+"old", []string{"push-old"})
+			if err := step.Apply(context.Background(), func(string) {}); err != nil {
+				t.Fatalf("a refused removal stopped the connect: %v", err)
+			}
+			left := step.Leftover()
+			if left == nil || left.Lock != test.lock || left.Command != step.Commands[0] ||
+				!strings.Contains(left.Command, "az role assignment delete --subscription s --ids push-old") {
+				t.Fatalf("leftover = %+v", left)
+			}
+			if kept := step.Kept(); !strings.Contains(kept, test.kept) {
+				t.Fatalf("kept = %q", kept)
+			}
+		})
 	}
 }
 

@@ -19,6 +19,13 @@ const (
 
 	acrPushRole = "AcrPush"
 
+	// acrPushRoleID is the definition id of the built-in role AcrPush, the same in every Azure tenant.
+	acrPushRoleID = "8311e382-0749-4cb8-b61a-304f252e45ec"
+
+	acrPullAction = "Microsoft.ContainerRegistry/registries/pull/read"
+
+	acrContentRead = "Microsoft.ContainerRegistry/registries/repositories/content/read"
+
 	guardAssignmentPrefix = "Zoorik Guard for "
 
 	guardPolicyName = "ZoorikGuardRegistry"
@@ -38,7 +45,14 @@ var (
 		"ecr:PutImage", "ecr:CreateRepository", "ecr:DescribeRepositories", "ecr:DescribeImages",
 		"ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"}
 
-	acrPullingRoles = []string{acrPullRole, acrPushRole, "Reader", "Contributor", "Owner"}
+	// acrPullingRoleIDs are the definition ids, the same in every Azure tenant, of the built-in roles that pull from
+	// a container registry: AcrPull, AcrPush, Reader, Contributor, Owner, Container Registry Repository Reader,
+	// Writer and Contributor, and Container Registry Data Importer and Data Reader.
+	acrPullingRoleIDs = []string{"7f951dda-4ed3-4680-a7ca-43fe172d538d", acrPushRoleID,
+		"acdd72a7-3385-48ef-bd42-f606fba81ae7", "b24988ac-6180-42a0-ab88-20f7382dd24c",
+		"8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "b93aa761-3e63-49ed-ac28-beffa264f7ac",
+		"2a1e307c-b015-4ebd-883e-5b7698a07328", "2efddaa5-3f1f-4df3-97df-af3f13818f4c",
+		"577a9874-89fd-4f24-9dbd-b5034d0ad23a"}
 )
 
 type Registries struct {
@@ -52,12 +66,6 @@ type containerRegistry struct {
 	AnonymousPullEnabled bool   `json:"anonymousPullEnabled"`
 }
 
-type guardAccess struct {
-	subscription string
-	roles        []string
-	scope        string
-}
-
 func GuardRegistryCloud(registry string) string {
 	host := hostOf(registry)
 	switch {
@@ -67,6 +75,21 @@ func GuardRegistryCloud(registry string) string {
 		return kube.CloudAWS
 	}
 	return ""
+}
+
+// OtherCloudGuardRegistry refuses a Guard registry of another cloud than the cluster's. A local cluster has none.
+func OtherCloudGuardRegistry(cloudName, registry string) *Blocker {
+	if cloudName == kube.CloudLocal || GuardRegistryCloud(registry) == cloudName {
+		return nil
+	}
+	if cloudName == kube.CloudAWS {
+		return &Blocker{What: "The Guard registry " + registry + " is not an ECR registry, and this is an EKS " +
+			"cluster.", Remedy: "Run this again with --guard and a --guard-registry that is an ECR registry the " +
+			"cluster pulls from (<account>.dkr.ecr.<region>.amazonaws.com[/path]). Nothing has been applied."}
+	}
+	return &Blocker{What: "The Guard registry " + registry + " is not an Azure container registry, and this is an " +
+		"AKS cluster.", Remedy: "Run this again with --guard and a --guard-registry that is an Azure container " +
+		"registry the cluster pulls from (<name>.azurecr.io[/path]). Nothing has been applied."}
 }
 
 func hostOf(registry string) string {
@@ -116,16 +139,161 @@ func guardRegistryPolicy(partition string, pull []string, push string) string {
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
 }
 
+// CheckGuardRegistryEKS reads, changing nothing, whether the Guard registry is an ECR registry of the cluster's
+// account that its pods already pull from. CannotRun refuses it; a blocker says why that could not be read.
+func CheckGuardRegistryEKS(ctx context.Context, runner *Runner, input Input, registry string,
+	images []string) Plan {
+	plan := Plan{Cloud: kube.CloudAWS, Provisioner: guardTitle, Credential: "your AWS CLI credentials (aws)"}
+	cluster, _, ok := signInEKS(ctx, runner, &plan, input, eksGuardCheck)
+	if !ok {
+		return plan
+	}
+	push := hostOf(registry)
+	var own []string
+	for _, host := range hostsMatching(images, ecrHost) {
+		if ecrHost.FindStringSubmatch(host)[1] == cluster.Account {
+			own = append(own, host)
+		}
+	}
+	if !slices.Contains(own, push) {
+		plan.CannotRun = patchUnpullable(cluster.Name, push, own, "")
+	}
+	return plan
+}
+
+// CheckGuardRegistryAKS reads, changing nothing, whether the cluster's nodes pull from the Guard registry.
+// CannotRun refuses a registry they do not pull from; a blocker says why that could not be read.
+func CheckGuardRegistryAKS(ctx context.Context, runner *Runner, input Input, registry string,
+	images []string) Plan {
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: guardTitle, Credential: "your Azure CLI sign-in (az)"}
+	cluster, shown, _, ok := signInAKS(ctx, runner, &plan, input, aksGuardCheck)
+	if !ok {
+		return plan
+	}
+	found, err := acrRegistries(ctx, runner, tenantSubscriptions(ctx, runner, cluster.Subscription))
+	if err != nil {
+		plan.block("Azure would not list the container registries of subscription "+cluster.Subscription+": "+
+			err.Error(), "")
+		return plan
+	}
+	push, kubelet := hostOf(registry), shown.kubelet()
+	switch {
+	case found[push].ID == "":
+		plan.block("Your sign-in sees no container registry "+push+" in this cluster's Azure tenant.", "")
+		return plan
+	case len(kubelet) == 0 && !found[push].AnonymousPullEnabled:
+		plan.block("Azure names no kubelet identity for "+cluster.Name+".", "")
+		return plan
+	}
+	pulls, err := nodesPull(ctx, runner, kubelet, found[push])
+	if err != nil {
+		plan.block("Azure would not list the role assignments on "+push+": "+err.Error(), "")
+		return plan
+	}
+	if pulls {
+		return plan
+	}
+	var pulled []string
+	for _, host := range hostsMatching(images, acrHost) {
+		if host == push || found[host].ID == "" {
+			continue
+		}
+		if ok, _ := nodesPull(ctx, runner, kubelet, found[host]); ok {
+			pulled = append(pulled, host)
+		}
+	}
+	attach := Cmd(azureCLI, append(append([]string{"aks", "update"}, cluster.selector()...), "--attach-acr",
+		found[push].ID)...)
+	plan.CannotRun = patchUnpullable(cluster.Name, push, pulled, attach.String())
+	return plan
+}
+
+// nodesPull reads whether the kubelet identity, itself or through a group, holds a role on the registry, on it or
+// inherited, that pulls: a built-in one, or one whose definition allows the pull. A registry with anonymous pull
+// needs none.
+func nodesPull(ctx context.Context, runner *Runner, kubelet []string, registry containerRegistry) (bool, error) {
+	if registry.AnonymousPullEnabled || len(kubelet) == 0 {
+		return registry.AnonymousPullEnabled, nil
+	}
+	subscription := subscriptionOf(registry.ID)
+	args := append([]string{"role", "assignment", "list", "--subscription", subscription}, kubelet...)
+	var listed []roleAssignment
+	if err := runner.JSON(ctx, Cmd(azureCLI, append(args, "--scope", registry.ID, "--include-inherited",
+		"--include-groups", "--fill-role-definition-name", "false", "--fill-principal-name", "false", "-o",
+		"json")...), &listed); err != nil {
+		return false, err
+	}
+	var unknown []string
+	for _, assignment := range listed {
+		id := roleIDOf(assignment)
+		if slices.Contains(acrPullingRoleIDs, id) {
+			return true, nil
+		}
+		if assignment.RoleDefinitionID != "" && !slices.Contains(unknown, id) {
+			unknown = append(unknown, id)
+		}
+	}
+	var unread error
+	for _, id := range unknown {
+		var definitions []roleDefinition
+		if err := runner.JSON(ctx, Cmd(azureCLI, "role", "definition", "list", "--subscription", subscription,
+			"--name", id, "--scope", registry.ID, "-o", "json"), &definitions); err != nil {
+			unread = err
+			continue
+		}
+		for _, definition := range definitions {
+			if definition.pulls() {
+				return true, nil
+			}
+		}
+	}
+	return false, unread
+}
+
+func roleIDOf(assignment roleAssignment) string {
+	return strings.ToLower(path.Base(assignment.RoleDefinitionID))
+}
+
+// pulls says whether the role lets an identity pull from a container registry.
+func (d roleDefinition) pulls() bool {
+	for _, permission := range d.Permissions {
+		if grants(permission.Actions, permission.NotActions, acrPullAction) ||
+			grants(permission.DataActions, permission.NotDataActions, acrContentRead) {
+			return true
+		}
+	}
+	return false
+}
+
+func grants(allowed, denied []string, action string) bool {
+	return matchesAny(allowed, action) && !matchesAny(denied, action)
+}
+
+// matchesAny matches an Azure operation against role patterns, where * stands for any text.
+func matchesAny(patterns []string, operation string) bool {
+	for _, pattern := range patterns {
+		quoted := strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*")
+		if regexp.MustCompile("(?i)^" + quoted + "$").MatchString(operation) {
+			return true
+		}
+	}
+	return false
+}
+
+func patchUnpullable(cluster, push string, pulled []string, attach string) *Blocker {
+	remedy := "Run this again with --guard and a --guard-registry they pull from"
+	if len(pulled) > 0 {
+		remedy += ", such as " + strings.Join(pulled, " or ")
+	}
+	if attach != "" {
+		remedy += ", or let them pull from " + push + " first: `" + attach + "`"
+	}
+	return &Blocker{What: "The nodes of " + cluster + " cannot pull Guard's patched images from " + push + ".",
+		Remedy: remedy + ". Nothing has been applied."}
+}
+
 func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries Registries) NodeDeletion {
 	plan := Plan{Cloud: kube.CloudAWS, Provisioner: guardTitle, Credential: "your AWS CLI credentials (aws)"}
-	push := hostOf(registries.Push)
-	if push != "" && GuardRegistryCloud(push) != kube.CloudAWS {
-		plan.CannotRun = &Blocker{What: "The Guard registry " + registries.Push + " is not an ECR registry, and this " +
-			"is an EKS cluster.", Remedy: "Run this again with --guard and a --guard-registry that is an ECR " +
-			"registry the cluster pulls from (<account>.dkr.ecr.<region>.amazonaws.com[/path]). Nothing has been " +
-			"applied."}
-		return NodeDeletion{Plan: plan}
-	}
 	pull := hostsMatching(registries.Images, ecrHost)
 	if len(pull) == 0 && registries.Push == "" {
 		return NodeDeletion{Plan: plan}
@@ -135,18 +303,6 @@ func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries R
 		return NodeDeletion{Plan: plan}
 	}
 	cluster := agent.cluster
-	if push != "" {
-		var own []string
-		for _, host := range pull {
-			if ecrHost.FindStringSubmatch(host)[1] == cluster.Account {
-				own = append(own, host)
-			}
-		}
-		if !slices.Contains(own, push) {
-			plan.CannotRun = patchUnpullable(cluster.Name, push, own)
-			return NodeDeletion{Plan: plan}
-		}
-	}
 	policyName := guardPolicyOf(cluster)
 	title := "Allow " + agent.name + " to read your apps' images"
 	gives := "pull images from the ECR registries your apps' images come from"
@@ -162,23 +318,24 @@ func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries R
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
 
-func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries Registries) NodeDeletion {
+// PlanGuardAKS plans Guard's registry access, and the removal of the agent identity's Guard push access to every
+// registry but registries.Push, which runs once the agent runs without it. With nothing to grant, it reads only what
+// the removal needs, and a failed read leaves both plans empty.
+func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries Registries) (NodeDeletion, Plan) {
 	plan := Plan{Cloud: kube.CloudAzure, Provisioner: guardTitle, Credential: "your Azure CLI sign-in (az)"}
 	push := hostOf(registries.Push)
-	if push != "" && GuardRegistryCloud(push) != kube.CloudAzure {
-		plan.CannotRun = &Blocker{What: "The Guard registry " + registries.Push + " is not an Azure container " +
-			"registry, and this is an AKS cluster.", Remedy: "Run this again with --guard and a --guard-registry " +
-			"that is an Azure container registry the cluster pulls from (<name>.azurecr.io[/path]). Nothing has " +
-			"been applied."}
-		return NodeDeletion{Plan: plan}
-	}
 	pull := hostsMatching(registries.Images, acrHost)
 	if len(pull) == 0 && push == "" {
-		return NodeDeletion{Plan: plan}
+		agent, ok := agentIdentityAKS(ctx, runner, &Plan{}, input, aksGuard)
+		if !ok {
+			return NodeDeletion{Plan: plan}, Plan{}
+		}
+		return NodeDeletion{Plan: plan}, stalePushRemoval(ctx, runner, agent,
+			tenantSubscriptions(ctx, runner, agent.cluster.Subscription), "")
 	}
 	agent, ok := agentIdentityAKS(ctx, runner, &plan, input, aksGuard)
 	if !ok {
-		return NodeDeletion{Plan: plan}
+		return NodeDeletion{Plan: plan}, Plan{}
 	}
 	cluster := agent.cluster
 	subscriptions := tenantSubscriptions(ctx, runner, cluster.Subscription)
@@ -186,13 +343,13 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 	if err != nil {
 		plan.block("Azure would not list the container registries of subscription "+cluster.Subscription+": "+
 			err.Error(), "Check that your sign-in may read them, and run this again. Nothing has been changed.")
-		return NodeDeletion{Plan: plan}
+		return NodeDeletion{Plan: plan}, Plan{}
 	}
-	if push != "" {
-		if blocker := pushRefusedAKS(ctx, runner, cluster, agent.kubelet, push, pull, found); blocker != nil {
-			plan.CannotRun = blocker
-			return NodeDeletion{Plan: plan}
-		}
+	if push != "" && found[push].ID == "" {
+		plan.block("Your sign-in sees no container registry "+push+" in this cluster's Azure tenant.",
+			"Pass --guard-registry with an Azure container registry of this tenant that the cluster pulls from, "+
+				"or sign in with an account that can read "+push+", and run this again. Nothing has been changed.")
+		return NodeDeletion{Plan: plan}, Plan{}
 	}
 	var unseen []string
 	for _, host := range pull {
@@ -219,93 +376,72 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 		plan.Steps = append(plan.Steps, registryAssignmentStep(runner, cluster, agent, acrPushRole, push,
 			found[push].ID))
 	}
-	for _, subscription := range subscriptions {
-		pushes, err := guardAccess{subscription: subscription, roles: []string{acrPushRole}}.list(ctx, runner,
-			cluster)
-		if err != nil {
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)},
+		stalePushRemoval(ctx, runner, agent, subscriptions, found[push].ID)
+}
+
+// stalePushRemoval plans, from one list of the agent identity's role assignments per subscription, the removal of
+// its Guard AcrPush on every registry but keep. An identity not made yet holds none.
+func stalePushRemoval(ctx context.Context, runner *Runner, agent agentIdentity, subscriptions []string,
+	keep string) Plan {
+	removal := Plan{Cloud: kube.CloudAzure, Provisioner: guardTitle, Credential: "your Azure CLI sign-in (az)"}
+	principal := agent.chosen.PrincipalID
+	if principal == "" {
+		return removal
+	}
+	for index, subscription := range subscriptions {
+		var listed []roleAssignment
+		if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
+			"--assignee-object-id", principal, "--all", "--fill-role-definition-name", "false",
+			"--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
+			if index == 0 {
+				removal.note("Guard's push access to the registries of subscription " + subscription + " was not " +
+					"checked, so any Guard no longer uses there stays: " + text.OneLine(err.Error()))
+			}
 			continue
 		}
 		var scopes []string
-		for _, assignment := range pushes {
-			if !strings.EqualFold(assignment.Scope, found[push].ID) && !slices.Contains(scopes, assignment.Scope) {
-				scopes = append(scopes, assignment.Scope)
+		ids := map[string][]string{}
+		for _, assignment := range listed {
+			scope := strings.ToLower(assignment.Scope)
+			if roleIDOf(assignment) != acrPushRoleID || assignment.Description != guardDescription(agent.cluster) ||
+				strings.EqualFold(scope, keep) {
+				continue
 			}
+			if ids[scope] == nil {
+				scopes = append(scopes, scope)
+			}
+			ids[scope] = append(ids[scope], assignment.ID)
 		}
 		for _, scope := range scopes {
-			plan.Steps = append(plan.Steps, guardAssignmentRemovalStep(runner, cluster,
-				guardAccess{subscription: subscription, roles: []string{acrPushRole}, scope: scope},
-				"Guard's push access to "+registryHost(found, scope),
-				"Guard no longer pushes patched images there. The patched images stay in the registry.",
-				idsAt(pushes, scope)))
+			removal.Steps = append(removal.Steps, stalePushStep(runner, subscription, scope, ids[scope]))
 		}
 	}
-	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
+	return removal
 }
 
-func pushRefusedAKS(ctx context.Context, runner *Runner, cluster AzureCluster, kubelet []string, push string,
-	pull []string, found map[string]containerRegistry) *Blocker {
-	if found[push].ID == "" {
-		return &Blocker{What: "Your sign-in sees no container registry " + push + " in this cluster's Azure tenant.",
-			Remedy: "Sign in with an account that can read " + push + " and run this again, or run it with --guard " +
-				"and a --guard-registry of this tenant that the cluster pulls from. Nothing has been applied."}
-	}
-	pulls, err := nodesPull(ctx, runner, kubelet, found[push])
-	if err != nil {
-		return &Blocker{What: "Azure would not list the role assignments on " + push + ": " + err.Error(),
-			Remedy: "Check that your sign-in may read them, and run this again. Nothing has been applied."}
-	}
-	if pulls {
-		return nil
-	}
-	var pulled []string
-	for _, host := range pull {
-		if host == push || found[host].ID == "" {
-			continue
-		}
-		if ok, _ := nodesPull(ctx, runner, kubelet, found[host]); ok {
-			pulled = append(pulled, host)
-		}
-	}
-	return patchUnpullable(cluster.Name, push, pulled)
-}
-
-func nodesPull(ctx context.Context, runner *Runner, kubelet []string, registry containerRegistry) (bool, error) {
-	if registry.AnonymousPullEnabled || len(kubelet) == 0 {
-		return registry.AnonymousPullEnabled, nil
-	}
-	args := append([]string{"role", "assignment", "list", "--subscription", subscriptionOf(registry.ID)}, kubelet...)
-	var listed []roleAssignment
-	if err := runner.JSON(ctx, Cmd(azureCLI, append(args, "--scope", registry.ID, "--include-inherited",
-		"--fill-principal-name", "false", "-o", "json")...), &listed); err != nil {
-		return false, err
-	}
-	for _, assignment := range listed {
-		for _, role := range acrPullingRoles {
-			if strings.EqualFold(assignment.RoleDefinitionName, role) {
-				return true, nil
+// stalePushStep removes Guard's push access to one registry. A refused delete leaves it in place, with the command
+// for the cloud admin, and the connect carries on.
+func stalePushStep(runner *Runner, subscription, registry string, ids []string) Step {
+	what := "Guard's push access to " + path.Base(registry) + ".azurecr.io"
+	remove := unassignCommand(subscription, ids)
+	cleanup := &lockedCleanup{what: what, optional: true}
+	removed := false
+	return Step{
+		Title:    "Remove " + what,
+		Why:      "Guard no longer pushes patched images there. The patched images stay in the registry.",
+		Commands: []string{remove.String()},
+		Check:    func(context.Context) (bool, error) { return removed, nil },
+		Apply: func(ctx context.Context, note func(string)) error {
+			if err := cleanup.run(ctx, runner, remove); err != nil {
+				return err
 			}
-		}
+			removed = cleanup.left == nil
+			return nil
+		},
+		Kept:     cleanup.kept,
+		Leftover: cleanup.leftover,
 	}
-	return false, nil
-}
-
-func patchUnpullable(cluster, push string, pulled []string) *Blocker {
-	choice := ""
-	if len(pulled) > 0 {
-		choice = ", such as " + strings.Join(pulled, " or ")
-	}
-	return &Blocker{What: "The nodes of " + cluster + " cannot pull Guard's patched images from " + push + ".",
-		Remedy: "Run this again with --guard and a --guard-registry they pull from" + choice + ". Nothing has " +
-			"been applied."}
-}
-
-func registryHost(found map[string]containerRegistry, scope string) string {
-	for host, registry := range found {
-		if strings.EqualFold(registry.ID, scope) {
-			return host
-		}
-	}
-	return path.Base(scope)
 }
 
 func acrRegistries(ctx context.Context, runner *Runner, subscriptions []string) (map[string]containerRegistry,
@@ -406,66 +542,52 @@ func registryAssignments(ctx context.Context, runner *Runner, subscription, scop
 	return ids, nil
 }
 
-func (a guardAccess) list(ctx context.Context, runner *Runner, cluster AzureCluster) ([]roleAssignment, error) {
-	var assignments []roleAssignment
-	for _, role := range a.roles {
+func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string) ([]string,
+	error) {
+	var ids []string
+	for _, role := range []string{acrPullRole, acrPushRole} {
 		var listed []roleAssignment
-		if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", a.subscription,
+		if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
 			"--role", role, "--all", "--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
 			return nil, err
 		}
 		for _, assignment := range listed {
 			if assignment.Description == guardDescription(cluster) {
-				assignments = append(assignments, assignment)
+				ids = append(ids, assignment.ID)
 			}
 		}
 	}
-	return assignments, nil
-}
-
-func idsAt(assignments []roleAssignment, scope string) []string {
-	var ids []string
-	for _, assignment := range assignments {
-		if scope == "" || strings.EqualFold(assignment.Scope, scope) {
-			ids = append(ids, assignment.ID)
-		}
-	}
-	return ids
+	return ids, nil
 }
 
 func planGuardCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster) bool {
 	for index, subscription := range tenantSubscriptions(ctx, runner, cluster.Subscription) {
-		access := guardAccess{subscription: subscription, roles: []string{acrPullRole, acrPushRole}}
-		assignments, err := access.list(ctx, runner, cluster)
+		ids, err := guardAssignmentsIn(ctx, runner, cluster, subscription)
 		switch {
 		case err != nil && index == 0:
 			plan.block("Azure would not list the role assignments of subscription "+subscription+": "+err.Error(),
 				"Check that your sign-in may read them, and run this disconnect again. Nothing has been changed.")
 			return false
-		case err != nil || len(assignments) == 0:
+		case err != nil || len(ids) == 0:
 			continue
 		}
 		plan.Found = append(plan.Found, fmt.Sprintf("%d Guard registry assignment(s) in subscription %s",
-			len(assignments), subscription))
-		plan.Steps = append(plan.Steps, guardAssignmentRemovalStep(runner, cluster, access,
-			"Guard's registry role assignments in subscription "+subscription, "They let the agent's identity "+
-				"pull the apps' images and push Guard's patched images. The patched images stay in the registry.",
-			idsAt(assignments, "")))
+			len(ids), subscription))
+		plan.Steps = append(plan.Steps, guardAssignmentRemovalStep(runner, cluster, subscription, ids))
 	}
 	return true
 }
 
-func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, access guardAccess, what, why string,
-	idsAtPlan []string) Step {
+func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, subscription string, idsAtPlan []string) Step {
 	assigned := func(ctx context.Context) ([]string, error) {
-		assignments, err := access.list(ctx, runner, cluster)
-		return idsAt(assignments, access.scope), err
+		return guardAssignmentsIn(ctx, runner, cluster, subscription)
 	}
-	cleanup := &lockedCleanup{what: what}
+	cleanup := &lockedCleanup{what: "Guard's registry role assignments in subscription " + subscription}
 	return Step{
-		Title:    "Remove " + what,
-		Why:      why,
-		Commands: []string{unassignCommand(access.subscription, idsAtPlan).String()},
+		Title: "Remove Guard's registry role assignments in subscription " + subscription,
+		Why: "They let the agent's identity pull the apps' images and push Guard's patched images. The patched " +
+			"images stay in the registry.",
+		Commands: []string{unassignCommand(subscription, idsAtPlan).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			ids, err := assigned(ctx)
 			return err == nil && len(ids) == 0, err
@@ -475,7 +597,7 @@ func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, access gua
 			if err != nil || len(ids) == 0 {
 				return err
 			}
-			return cleanup.run(ctx, runner, unassignCommand(access.subscription, ids))
+			return cleanup.run(ctx, runner, unassignCommand(subscription, ids))
 		},
 		Kept:     cleanup.kept,
 		Leftover: cleanup.leftover,

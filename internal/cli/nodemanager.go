@@ -36,12 +36,7 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	}
 	out := s.out
 	out.Section("Machines")
-	var resource, kept *kube.ClusterResource
-	if options.ClusterResourceGiven {
-		resource = clusterResourceOf(options.ClusterResourceID)
-	} else {
-		kept = clusterResourceOf(options.ClusterResourceID)
-	}
+	resource, kept := clusterResources(options)
 	name := text.OrText(clusterNameFor(options, target), "this cluster")
 	if !nodeOptimization {
 		// The read matches the cloud cluster your sign-in sees, so connect still pins it for the agent.
@@ -138,7 +133,7 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	return manager, nil
 }
 
-// leftovers lists the old Zoorik access that a delete lock kept connect from removing.
+// leftovers lists the old Zoorik access connect could not remove.
 func (m *nodeManager) leftovers() []cloud.Leftover {
 	return append(m.grant.Plan.Leftovers(), m.plan.Leftovers()...)
 }

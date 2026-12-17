@@ -226,6 +226,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := requirePinMatches(options.ClusterResourceID, identity); err != nil {
 		return err
 	}
+	if err := guardRegistryOfThisCloud(identity, options); err != nil {
+		return err
+	}
 	out.Extra(func() { out.Detail(upperFirst(identity.Evidence) + ".") })
 	warnings.flush()
 
@@ -261,6 +264,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	} else if occupantErr == nil {
 		out.Success("No existing Zoorik agent found")
 	}
+	if err := checkGuardRegistry(ctx, out, target, identity, options); err != nil {
+		return err
+	}
 	if options.Guard {
 		kube.RenderGuardFixing(docs)
 		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)
@@ -276,12 +282,13 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if out.Quiet() {
 		printShortPlan(out, target, summary, liveMigration)
 	}
+	var guard *guardGrant
 	manager, err := askNodeManager(ctx, s, target, identity, occupant, options, install.NodeOptimization)
+	defer func() { printLeftovers(out, append(manager.leftovers(), guard.leftovers()...)) }()
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, install.Guard)
-	if err != nil {
+	if guard, err = askGuard(ctx, s, target, identity, occupant, options, manager, install.Guard); err != nil {
 		return err
 	}
 	binding := manager.binding
@@ -418,6 +425,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 			return err
 		}
 	}
+	if err := guard.removeStalePush(ctx, out); err != nil {
+		return err
+	}
 
 	if kube.SetupHasWebhook(docs) {
 		if err := waitForWebhook(ctx, out, target, options); err != nil {
@@ -445,7 +455,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished)
-	printLeftovers(out, append(manager.leftovers(), guard.grant.Leftovers()...))
 	return nil
 }
 
@@ -793,33 +802,50 @@ func nonEmpty(values ...string) []string {
 	return kept
 }
 
-// printLeftovers tells the cloud admin, once the connect is done, which old Zoorik access a delete lock kept in
-// place and the exact command that removes it.
+// printLeftovers tells the cloud admin, as the connect ends, which old Zoorik access a delete lock kept in place or
+// Azure refused to remove, and the exact command that removes it.
 func printLeftovers(out *ui.Printer, leftovers []cloud.Leftover) {
 	if len(leftovers) == 0 {
 		return
 	}
 	locks := []string{}
+	refused := false
 	for _, item := range leftovers {
-		if !containsString(locks, item.Lock) {
+		switch {
+		case item.Lock == "":
+			refused = true
+		case !containsString(locks, item.Lock):
 			locks = append(locks, item.Lock)
 		}
 	}
+	why, ask := "Azure refused to remove Zoorik's old access", "Ask an admin who may delete role assignments to run:"
+	if len(locks) > 0 {
+		why = "A delete lock on " + strings.Join(locks, " and ") + " kept zoorikctl from removing Zoorik's old access"
+		if refused {
+			why += ", and Azure refused to remove the rest"
+		}
+		ask = "Ask an admin who may lift the lock to run:"
+	}
 	lines := []ui.BoxLine{
-		{Text: "A delete lock on " + strings.Join(locks, " and ") + " kept zoorikctl from removing Zoorik's old " +
-			"access. Zoorik works as it is: the new role replaces it. Remove it once, to keep the access tidy:",
+		{Text: why + ". Zoorik works as it is and does not need it. Remove it once, to keep the access tidy:",
 			Indent: 2},
 		{},
 	}
 	for _, item := range leftovers {
-		lines = append(lines, ui.BoxLine{Text: item.What, Indent: 2, Bullet: true})
+		what := item.What
+		if item.Lock == "" {
+			what += ": " + item.Refused
+		}
+		lines = append(lines, ui.BoxLine{Text: what, Indent: 2, Bullet: true})
 	}
-	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Ask an admin who may lift the lock to run:", Indent: 2})
+	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: ask, Indent: 2})
 	for _, item := range leftovers {
 		lines = append(lines, ui.BoxLine{Text: item.Command, Indent: 4, Command: true})
 	}
-	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Lift the lock just for this, and put it back after.",
-		Indent: 2})
+	if len(locks) > 0 {
+		lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Lift the lock just for this, and put it back after.",
+			Indent: 2})
+	}
 	out.WarnBox("For your cloud admin: remove Zoorik's old access", lines)
 }
 
