@@ -207,14 +207,17 @@ func (g *guardGrant) printRemoval(out *ui.Printer) {
 	printSteps(out, g.removal.Steps)
 }
 
-// removeStalePush removes Guard's push access to the registries it no longer pushes to, once every agent pod carries
-// a restart made after the install and one is ready: it restarts the agent unless restartedAt names such a restart.
-// When that cannot be seen, the access stays until the next connect. A removal the cloud refuses leaves the access in
-// place, and the connect carries on.
+// removeStalePush removes Guard's push access to the registries it no longer pushes to. When this connect changed the
+// registry the agent loads, it waits until every agent pod carries a restart made after the install and one is ready,
+// restarting the agent unless restartedAt names such a restart; when that cannot be seen, the access stays until the
+// next connect. A removal the cloud refuses leaves the access in place, and the connect carries on.
 func (g *guardGrant) removeStalePush(ctx context.Context, out *ui.Printer, target *kube.Target,
-	restartedAt string) error {
+	restartedAt string, registryChanged bool) error {
 	if g == nil || len(g.removal.Steps) == 0 {
 		return nil
+	}
+	if !registryChanged {
+		return applySteps(ctx, out, g.removal, g.removal.Pending())
 	}
 	spinner := out.Spin("Waiting for the agent to run without Guard's old registry...")
 	var err error

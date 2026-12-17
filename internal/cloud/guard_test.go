@@ -530,3 +530,19 @@ func TestStalePushPolicyRefusedLeavesThePushAndCarriesOn(t *testing.T) {
 		t.Fatalf("kept = %q", kept)
 	}
 }
+
+func TestStalePushPolicyRemovedStaysInPlaceThoughTheReadBackFails(t *testing.T) {
+	put := filepath.Join(t.TempDir(), "put")
+	policy := guardRegistryPolicy("aws", nil, guardECR+"/old")
+	guardAws(t, policy, `"iam put-role-policy"*) : > `+put+` ;;
+"iam get-role-policy"*) if [ -f `+put+` ]; then echo 'Throttling: Rate exceeded' >&2; exit 1; fi
+echo '{"PolicyDocument":`+policy+`}' ;;`)
+	step := stalePushPolicyStep(&Runner{}, testEKS, "zoorik-agent-shop", guardPolicyOf(testEKS),
+		guardRegistryPolicy("aws", nil, ""), []string{guardRepositoryARN + "old/guard/*"})
+	if err := step.Apply(context.Background(), func(string) {}); err != nil || step.Kept() != "" {
+		t.Fatalf("apply: %v, kept %q", err, step.Kept())
+	}
+	if in, err := step.Check(context.Background()); !in || err != nil {
+		t.Fatalf("a removal that was put reads back as %v, %v", in, err)
+	}
+}

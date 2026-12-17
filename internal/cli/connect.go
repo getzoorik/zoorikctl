@@ -426,7 +426,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 			return err
 		}
 	}
-	if err := guard.removeStalePush(ctx, out, target, restartedAt); err != nil {
+	registryChanged := occupantErr != nil || occupant.GuardRegistry != options.GuardRegistry
+	if err := guard.removeStalePush(ctx, out, target, restartedAt, registryChanged); err != nil {
 		return err
 	}
 

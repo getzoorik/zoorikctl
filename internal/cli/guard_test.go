@@ -413,7 +413,7 @@ func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
 	if err != nil || !g.unfinished || len(g.removal.Steps) > 0 {
 		t.Fatalf("%v, unfinished %v, removal %+v\n%s", err, g.unfinished, g.removal, printed.String())
 	}
-	if err := g.removeStalePush(context.Background(), out, guardTarget(), ""); err != nil {
+	if err := g.removeStalePush(context.Background(), out, guardTarget(), "", true); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(oneLine(printed), "once the agent runs") {
@@ -429,12 +429,13 @@ func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
 // refuses it when refuseApply is set, and takes the config maps connect writes. refuseRestart refuses the restart,
 // and hidePods the agent's pods.
 type fakeCluster struct {
-	refuseApply   bool
-	refuseRestart bool
-	hidePods      bool
-	mu            sync.Mutex
-	applied       []string
-	restartedAt   string
+	refuseApply       bool
+	refuseRestart     bool
+	hidePods          bool
+	installedRegistry string
+	mu                sync.Mutex
+	applied           []string
+	restartedAt       string
 }
 
 func (c *fakeCluster) kubeconfig(t *testing.T) string {
@@ -513,6 +514,9 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 	case path == "/api/v1/pods":
 		fmt.Fprint(w, list("PodList", `{"metadata":{"name":"web","namespace":"shop"},"spec":{"containers":[`+
 			`{"name":"web","image":"apps.azurecr.io/web:1"}]}}`))
+	case path == "/api/v1/namespaces/zoorik-agent/configmaps/zoorik-agent-config" && c.installedRegistry != "":
+		fmt.Fprint(w, `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"zoorik-agent-config",`+
+			`"namespace":"zoorik-agent"},"data":{"`+kube.AgentGuardRegistryKey+`":"`+c.installedRegistry+`"}}`)
 	case path == "/api/v1/namespaces/zoorik-agent/pods" && c.hidePods:
 		forbidden()
 	case path == "/api/v1/namespaces/zoorik-agent/pods":
@@ -599,8 +603,9 @@ func TestConnectRemovesGuardsOldPushOnlyOnceTheRestartedAgentRuns(t *testing.T) 
 		t.Fatalf("%d removal(s) ran though the install stopped", removed)
 	}
 
-	for name, cluster := range map[string]*fakeCluster{"the restart is refused": {refuseRestart: true},
-		"the agent's pods cannot be read": {hidePods: true}} {
+	for name, cluster := range map[string]*fakeCluster{
+		"the restart is refused":          {refuseRestart: true, installedRegistry: "old.azurecr.io"},
+		"the agent's pods cannot be read": {hidePods: true, installedRegistry: "old.azurecr.io"}} {
 		ran = fakeAzure(t, "127.0.0.1", agentPushes)
 		printed, _ = connectShop(t, cluster, false)
 		if removed := deletes(ranCommands(t, ran)); removed != 0 ||
@@ -612,7 +617,7 @@ func TestConnectRemovesGuardsOldPushOnlyOnceTheRestartedAgentRuns(t *testing.T) 
 	ran = fakeAzure(t, "127.0.0.1", `"role assignment delete"*"--ids push-old "*)
 echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 `+agentPushes)
-	cluster := &fakeCluster{}
+	cluster := &fakeCluster{installedRegistry: "old.azurecr.io"}
 	printed, err = connectShop(t, cluster, false)
 	var refused *refusal.Refusal
 	if !errors.As(err, &refused) || refused.Code != refusal.CodeCredential {
@@ -634,5 +639,21 @@ echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 		"] Remove Guard's push access to old") {
 		t.Fatalf("a removal ran before the restarted agent was running (restart %q):\n%s", cluster.restartedAt,
 			printed)
+	}
+}
+
+func TestConnectRemovesGuardsOldPushAtOnceWhenTheAgentsRegistryDoesNotChange(t *testing.T) {
+	ran := fakeAzure(t, "127.0.0.1", agentPushes)
+	cluster := &fakeCluster{}
+	printed, _ := connectShop(t, cluster, false)
+	removed := 0
+	for _, command := range changes(ranCommands(t, ran)) {
+		if strings.HasPrefix(command, "role assignment delete") {
+			removed++
+		}
+	}
+	if removed != 2 || cluster.restartedAt != "" || strings.Contains(printed,
+		"The agent runs without Guard's old registry") {
+		t.Fatalf("%d removal(s), restart %q:\n%s", removed, cluster.restartedAt, printed)
 	}
 }

@@ -198,12 +198,20 @@ func stalePushPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyNam
 	step := inlinePolicyStep(runner, cluster, roleName, policyName, policy, "Remove Guard's push access to "+
 		strings.Join(stale, " and "), "Guard no longer pushes patched images there. The patched images stay in the "+
 		"registry.")
-	apply, kept := step.Apply, ""
+	apply, check, kept, removed := step.Apply, step.Check, "", false
+	step.Check = func(ctx context.Context) (bool, error) {
+		if removed {
+			return true, nil
+		}
+		in, err := check(ctx)
+		return in && err == nil, nil
+	}
 	step.Apply = func(ctx context.Context, note func(string)) error {
 		err := apply(ctx, note)
 		if err != nil && ctx.Err() == nil {
 			kept, err = "left in place until the next connect: "+text.OneLine(err.Error()), nil
 		}
+		removed = err == nil && kept == ""
 		return err
 	}
 	step.Kept = func() string { return kept }
