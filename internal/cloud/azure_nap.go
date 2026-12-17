@@ -196,14 +196,18 @@ func (c aksCluster) servicePrincipal() bool {
 		!strings.EqualFold(c.ServicePrincipalProfile.ClientID, "msi")
 }
 
-func (c aksCluster) kubelet() []string {
+// kubelet is the object id of the identity the nodes pull with: the kubelet identity, or the cluster's service
+// principal, which Microsoft Entra ID names from its client id.
+func (c aksCluster) kubelet(ctx context.Context, runner *Runner) (string, error) {
 	switch {
 	case c.servicePrincipal():
-		return []string{"--assignee", c.ServicePrincipalProfile.ClientID}
-	case c.IdentityProfile.Kubelet != nil && c.IdentityProfile.Kubelet.ObjectID != "":
-		return []string{"--assignee-object-id", c.IdentityProfile.Kubelet.ObjectID}
+		id, err := runner.Output(ctx, Cmd(azureCLI, "ad", "sp", "show", "--id", c.ServicePrincipalProfile.ClientID,
+			"--query", "id", "-o", "tsv"))
+		return strings.TrimSpace(string(id)), err
+	case c.IdentityProfile.Kubelet != nil:
+		return c.IdentityProfile.Kubelet.ObjectID, nil
 	}
-	return nil
+	return "", nil
 }
 
 func (c aksCluster) issuer() string {

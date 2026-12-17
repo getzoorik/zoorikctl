@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -32,11 +33,16 @@ func guardRegistryOfThisCloud(identity kube.Identity, options *connectOptions) e
 }
 
 // checkGuardRegistry reads, before anything changes, whether the nodes pull from the Guard registry. It refuses a
-// registry they cannot pull from, and turns patching off for this run when that cannot be read, so the agent never
-// gets a Guard registry that was not checked.
+// registry they cannot pull from, and turns patching off for this run when that cannot be read, or the cluster is
+// not on AKS or EKS, so the agent never gets a Guard registry that was not checked.
 func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,
 	options *connectOptions) error {
-	if !options.Guard || identity.Cloud == kube.CloudLocal {
+	if !options.Guard {
+		return nil
+	}
+	if identity.Cloud == kube.CloudLocal {
+		out.Warn("Guard does not patch images this run: zoorikctl checks the Guard registry only on AKS and EKS")
+		options.Guard, options.GuardRegistry = false, ""
 		return nil
 	}
 	if err := guardRegistryOfThisCloud(identity, options); err != nil {
@@ -47,7 +53,8 @@ func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Targe
 	var checked cloud.Plan
 	if hosts, err := kube.ImageRegistries(ctx, target); err != nil {
 		checked.Blockers = []cloud.Blocker{{What: "The images your pods run could not be read: " +
-			text.OneLine(err.Error())}}
+			text.OneLine(err.Error()), Remedy: "Check that your kubeconfig may list the pods of every namespace, " +
+			"and run this again."}}
 	} else {
 		resource, kept := clusterResources(options)
 		runner := &cloud.Runner{OnRun: func(command cloud.Command) { out.Log("  $ " + command.String()) }}
@@ -64,8 +71,7 @@ func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Targe
 		return refusal.New(refusal.CodeUsage, checked.CannotRun.What, checked.CannotRun.Remedy)
 	case len(checked.Blockers) > 0:
 		spinner.Warn("Guard does not patch images this run: " + strings.TrimSuffix(checked.Blockers[0].What, ".") +
-			". To turn patching on, " + patchingNeeds(identity.Cloud) + ", and run this again with --guard " +
-			"--guard-registry " + registry)
+			". " + patchingRemedy(identity.Cloud, checked.Blockers[0], registry))
 		options.Guard, options.GuardRegistry = false, ""
 	default:
 		spinner.Success("The nodes pull from " + registry + ", so Guard can patch into it")
@@ -78,12 +84,21 @@ func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Targe
 	return nil
 }
 
-func patchingNeeds(cloudName string) string {
-	if cloudName == kube.CloudAWS {
-		return "sign in with aws as someone who may describe the cluster"
+// patchingRemedy says what turns patching on: the blocker's own remedy, or, for a read the sign-in could not make, a
+// sign-in that may make it.
+func patchingRemedy(cloudName string, blocker cloud.Blocker, registry string) string {
+	again := "run this again with --guard --guard-registry " + registry
+	remedy := strings.TrimSpace(strings.TrimSuffix(blocker.Remedy, "Nothing has been changed."))
+	switch {
+	case remedy == "" && cloudName == kube.CloudAWS:
+		return "To turn patching on, sign in with aws as someone who may describe the cluster, and " + again
+	case remedy == "":
+		return "To turn patching on, sign in with az as someone who may read the cluster, its container registries " +
+			"and their role assignments, and " + again
+	case strings.HasSuffix(remedy, "run this again."):
+		return strings.TrimSuffix(remedy, "run this again.") + again
 	}
-	return "sign in with az as someone who may read the cluster, its container registries and their role " +
-		"assignments"
+	return remedy + " Then " + again
 }
 
 func askGuard(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
@@ -137,7 +152,7 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	case kube.CloudAzure:
 		g.grant, g.removal = cloud.PlanGuardAKS(ctx, runner, input, registries)
 	case kube.CloudAWS:
-		g.grant = cloud.PlanGuardEKS(ctx, runner, input, registries)
+		g.grant, g.removal = cloud.PlanGuardEKS(ctx, runner, input, registries)
 	}
 	spinner.Stop()
 	out.Extra(func() {
@@ -192,12 +207,36 @@ func (g *guardGrant) printRemoval(out *ui.Printer) {
 	printSteps(out, g.removal.Steps)
 }
 
-// removeStalePush removes, once the agent runs, Guard's push access to the registries it no longer pushes to. A
-// delete Azure refuses leaves that access in place, and the connect carries on.
-func (g *guardGrant) removeStalePush(ctx context.Context, out *ui.Printer) error {
+// removeStalePush removes Guard's push access to the registries it no longer pushes to, once every agent pod carries
+// a restart made after the install and one is ready: it restarts the agent unless restartedAt names such a restart.
+// When that cannot be seen, the access stays until the next connect. A removal the cloud refuses leaves the access in
+// place, and the connect carries on.
+func (g *guardGrant) removeStalePush(ctx context.Context, out *ui.Printer, target *kube.Target,
+	restartedAt string) error {
 	if g == nil || len(g.removal.Steps) == 0 {
 		return nil
 	}
+	spinner := out.Spin("Waiting for the agent to run without Guard's old registry...")
+	var err error
+	if restartedAt == "" {
+		restartedAt, err = kube.RestartAgent(ctx, target, time.Now())
+	}
+	restarted := false
+	if err == nil {
+		restarted, err = kube.WaitForAgentRestart(ctx, target, restartedAt, agentWait)
+	}
+	switch {
+	case ctx.Err() != nil:
+		spinner.Stop()
+		return ctx.Err()
+	case !restarted:
+		spinner.Warn("Guard's old push access stays until the next connect")
+		if err != nil {
+			out.Extra(func() { out.Dim("Reason: " + text.OneLine(err.Error())) })
+		}
+		return nil
+	}
+	spinner.Success("The agent runs without Guard's old registry")
 	return applySteps(ctx, out, g.removal, g.removal.Pending())
 }
 
@@ -219,6 +258,7 @@ func (g *guardGrant) unread(ctx context.Context, out *ui.Printer, err error) err
 		out.Detail(refused.Next)
 	}
 	out.Detail("The install goes ahead, and nothing changes in the cloud for Guard. " + connectAgain)
+	g.removal = cloud.Plan{}
 	g.unfinished = true
 	return nil
 }

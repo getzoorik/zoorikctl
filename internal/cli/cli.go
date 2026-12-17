@@ -346,7 +346,8 @@ CONNECT
                      holds a role on it that may pull (az aks update --attach-acr <registry>
                      gives one), or the registry allows anonymous pull; on EKS it is a registry
                      of the cluster's account that its pods already pull from. When that cannot
-                     be read, the connect goes ahead with Guard scanning only, and says why.
+                     be read, the connect goes ahead with Guard scanning only, and says why. On
+                     any other cluster connect cannot check it, so Guard scans only.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
@@ -354,11 +355,12 @@ CONNECT
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
   yourself. A later connect with Guard on and without --guard keeps Guard's fixing and its
   registry, checked as for --guard-registry; one with Guard off removes Guard's grants and
-  deletes the namespace zoorik-guard. Guard's cloud access stays until disconnect, except on AKS
-  without --cloud-identity-client-id: once the agent runs, a connect removes the Guard AcrPush of
-  the agent's identity on every registry other than the Guard registry it installs, on all of
-  them when Guard or its fixing is off. One Azure refuses to remove stays, and connect prints the
-  command that removes it. Patched images are never deleted.
+  deletes the namespace zoorik-guard. Guard's cloud access stays until disconnect, except its push
+  access without --cloud-identity-client-id: once the agent runs, a connect removes, with your az
+  sign-in, Guard's AcrPush on registries other than the one it installs, and on EKS with Guard
+  on, with your aws sign-in, their push from Guard's policy; what it cannot read stays. What Azure
+  refuses to remove stays too, and connect prints the command that removes it. Patched images are
+  never deleted.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,

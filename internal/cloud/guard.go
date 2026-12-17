@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
@@ -29,6 +30,8 @@ const (
 	guardAssignmentPrefix = "Zoorik Guard for "
 
 	guardPolicyName = "ZoorikGuardRegistry"
+
+	guardPushStatement = "PushPatchedImages"
 
 	guardPolicyRemoved = "It let the role sign in to ECR, read the apps' images and push Guard's patched images. " +
 		"The patched images stay in the registry."
@@ -116,7 +119,22 @@ func ecrRepositories(partition, host, repositories string) string {
 	return "arn:" + partition + ":ecr:" + match[2] + ":" + match[1] + ":repository/" + repositories
 }
 
-func guardRegistryPolicy(partition string, pull []string, push string) string {
+// guardRepositories is the repositories Guard pushes its patched images to in push: <push>/guard/*.
+func guardRepositories(partition, push string) string {
+	if push == "" {
+		return ""
+	}
+	host, path, _ := strings.Cut(push, "/")
+	prefix := "guard/*"
+	if path != "" {
+		prefix = path + "/guard/*"
+	}
+	return ecrRepositories(partition, host, prefix)
+}
+
+// guardRegistryPolicy lets the role sign in to ECR, read the apps' images in pull, and push Guard's patched images
+// to push and to the repositories kept.
+func guardRegistryPolicy(partition string, pull []string, push string, kept ...string) string {
 	statements := []any{map[string]any{"Sid": "SignInToRegistries", "Effect": "Allow",
 		"Action": "ecr:GetAuthorizationToken", "Resource": "*"}}
 	if len(pull) > 0 {
@@ -127,16 +145,69 @@ func guardRegistryPolicy(partition string, pull []string, push string) string {
 		statements = append(statements, map[string]any{"Sid": "ReadAppImages", "Effect": "Allow",
 			"Action": ecrPullActions, "Resource": read})
 	}
+	pushed := kept
 	if push != "" {
-		host, path, _ := strings.Cut(push, "/")
-		prefix := "guard/*"
-		if path != "" {
-			prefix = path + "/guard/*"
+		pushed = append([]string{guardRepositories(partition, push)}, kept...)
+	}
+	if len(pushed) > 0 {
+		var resource any = pushed
+		if len(pushed) == 1 {
+			resource = pushed[0]
 		}
-		statements = append(statements, map[string]any{"Sid": "PushPatchedImages", "Effect": "Allow",
-			"Action": ecrPushActions, "Resource": ecrRepositories(partition, host, prefix)})
+		statements = append(statements, map[string]any{"Sid": guardPushStatement, "Effect": "Allow",
+			"Action": ecrPushActions, "Resource": resource})
 	}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
+}
+
+// stalePushes reads the role's Guard policy and lists the repositories it lets Guard push to other than keep. A
+// policy that is not there or not read lists none: the policy step reads it again before it changes anything.
+func stalePushes(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName,
+	keep string) []string {
+	var got struct {
+		PolicyDocument json.RawMessage `json:"PolicyDocument"`
+	}
+	if runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
+		"--policy-name", policyName)...), &got) != nil {
+		return nil
+	}
+	var policy struct {
+		Statement []struct {
+			Sid      string     `json:"Sid"`
+			Resource stringList `json:"Resource"`
+		} `json:"Statement"`
+	}
+	if json.Unmarshal(decodedDocument(got.PolicyDocument), &policy) != nil {
+		return nil
+	}
+	var stale []string
+	for _, statement := range policy.Statement {
+		for _, repositories := range statement.Resource {
+			if statement.Sid == guardPushStatement && repositories != keep && !slices.Contains(stale, repositories) {
+				stale = append(stale, repositories)
+			}
+		}
+	}
+	return stale
+}
+
+// stalePushPolicyStep puts the role's Guard policy back without its push to the repositories Guard no longer pushes
+// to. A refused put leaves that push in place until the next connect, and the connect carries on.
+func stalePushPolicyStep(runner *Runner, cluster EKSCluster, roleName, policyName, policy string,
+	stale []string) Step {
+	step := inlinePolicyStep(runner, cluster, roleName, policyName, policy, "Remove Guard's push access to "+
+		strings.Join(stale, " and "), "Guard no longer pushes patched images there. The patched images stay in the "+
+		"registry.")
+	apply, kept := step.Apply, ""
+	step.Apply = func(ctx context.Context, note func(string)) error {
+		err := apply(ctx, note)
+		if err != nil && ctx.Err() == nil {
+			kept, err = "left in place until the next connect: "+text.OneLine(err.Error()), nil
+		}
+		return err
+	}
+	step.Kept = func() string { return kept }
+	return step
 }
 
 // CheckGuardRegistryEKS reads, changing nothing, whether the Guard registry is an ECR registry of the cluster's
@@ -176,13 +247,24 @@ func CheckGuardRegistryAKS(ctx context.Context, runner *Runner, input Input, reg
 			err.Error(), "")
 		return plan
 	}
-	push, kubelet := hostOf(registry), shown.kubelet()
+	push := hostOf(registry)
 	switch {
 	case found[push].ID == "":
 		plan.block("Your sign-in sees no container registry "+push+" in this cluster's Azure tenant.", "")
 		return plan
-	case len(kubelet) == 0 && !found[push].AnonymousPullEnabled:
-		plan.block("Azure names no kubelet identity for "+cluster.Name+".", "")
+	case found[push].AnonymousPullEnabled:
+		return plan
+	}
+	kubelet, err := shown.kubelet(ctx, runner)
+	switch {
+	case err != nil:
+		plan.block("Azure would not show the service principal "+shown.ServicePrincipalProfile.ClientID+" the "+
+			"nodes of "+cluster.Name+" pull with: "+err.Error(), "Sign in with az as someone who may read that "+
+			"service principal in Microsoft Entra ID, and run this again.")
+		return plan
+	case kubelet == "":
+		plan.block("Azure names no kubelet identity for "+cluster.Name+".", "Check that `az aks show` names the "+
+			"identity the nodes pull with, and run this again.")
 		return plan
 	}
 	pulls, err := nodesPull(ctx, runner, kubelet, found[push])
@@ -211,16 +293,15 @@ func CheckGuardRegistryAKS(ctx context.Context, runner *Runner, input Input, reg
 // nodesPull reads whether the kubelet identity, itself or through a group, holds a role on the registry, on it or
 // inherited, that pulls: a built-in one, or one whose definition allows the pull. A registry with anonymous pull
 // needs none.
-func nodesPull(ctx context.Context, runner *Runner, kubelet []string, registry containerRegistry) (bool, error) {
-	if registry.AnonymousPullEnabled || len(kubelet) == 0 {
-		return registry.AnonymousPullEnabled, nil
+func nodesPull(ctx context.Context, runner *Runner, kubelet string, registry containerRegistry) (bool, error) {
+	if registry.AnonymousPullEnabled {
+		return true, nil
 	}
 	subscription := subscriptionOf(registry.ID)
-	args := append([]string{"role", "assignment", "list", "--subscription", subscription}, kubelet...)
 	var listed []roleAssignment
-	if err := runner.JSON(ctx, Cmd(azureCLI, append(args, "--scope", registry.ID, "--include-inherited",
-		"--include-groups", "--fill-role-definition-name", "false", "--fill-principal-name", "false", "-o",
-		"json")...), &listed); err != nil {
+	if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
+		"--assignee-object-id", kubelet, "--scope", registry.ID, "--include-inherited", "--include-groups",
+		"--fill-role-definition-name", "false", "--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
 		return false, err
 	}
 	var unknown []string
@@ -292,18 +373,33 @@ func patchUnpullable(cluster, push string, pulled []string, attach string) *Bloc
 		Remedy: remedy + ". Nothing has been applied."}
 }
 
-func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries Registries) NodeDeletion {
+// PlanGuardEKS plans Guard's registry access in the agent role's inline policy, and the removal of its push to every
+// repository but registries.Push's, which runs once the agent runs without it: until then the policy keeps that push.
+// With nothing to grant, it reads only what the removal needs, and a failed read leaves both plans empty.
+func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries Registries) (NodeDeletion, Plan) {
 	plan := Plan{Cloud: kube.CloudAWS, Provisioner: guardTitle, Credential: "your AWS CLI credentials (aws)"}
 	pull := hostsMatching(registries.Images, ecrHost)
-	if len(pull) == 0 && registries.Push == "" {
-		return NodeDeletion{Plan: plan}
+	nothing := len(pull) == 0 && registries.Push == ""
+	read := &plan
+	if nothing {
+		read = &Plan{}
 	}
-	agent, ok := agentRoleEKS(ctx, runner, &plan, input, eksGuard)
+	agent, ok := agentRoleEKS(ctx, runner, read, input, eksGuard)
 	if !ok {
-		return NodeDeletion{Plan: plan}
+		return NodeDeletion{Plan: plan}, Plan{}
 	}
 	cluster := agent.cluster
 	policyName := guardPolicyOf(cluster)
+	policy := guardRegistryPolicy(cluster.Partition, pull, registries.Push)
+	removal := Plan{Cloud: kube.CloudAWS, Provisioner: guardTitle, Credential: read.Credential}
+	stale := stalePushes(ctx, runner, cluster, agent.name, policyName, guardRepositories(cluster.Partition,
+		registries.Push))
+	if len(stale) > 0 {
+		removal.Steps = []Step{stalePushPolicyStep(runner, cluster, agent.name, policyName, policy, stale)}
+	}
+	if nothing {
+		return NodeDeletion{Plan: plan}, removal
+	}
 	title := "Allow " + agent.name + " to read your apps' images"
 	gives := "pull images from the ECR registries your apps' images come from"
 	if registries.Push != "" {
@@ -312,10 +408,10 @@ func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries R
 	}
 	plan.note("The role below may sign in to ECR, " + gives + ". It cannot delete an image or a repository.")
 	plan.Steps = agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName,
-		guardRegistryPolicy(cluster.Partition, pull, registries.Push), title,
+		guardRegistryPolicy(cluster.Partition, pull, registries.Push, stale...), title,
 		"The inline policy "+policyName+" lets it sign in to ECR and "+gives+". The policy is named for this "+
 			"cluster, so it never replaces another cluster's."))
-	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
+	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}, removal
 }
 
 // PlanGuardAKS plans Guard's registry access, and the removal of the agent identity's Guard push access to every

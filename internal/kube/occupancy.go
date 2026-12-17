@@ -143,36 +143,53 @@ func RestartAgent(ctx context.Context, target *Target, at time.Time) (string, er
 
 func AgentCredentialsInjected(ctx context.Context, target *Target, name, value, restartedAt string) (bool,
 	error) {
-	pods, err := target.Clientset.CoreV1().Pods(AgentNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app.kubernetes.io/name=" + AgentWorkload,
-	})
+	pods, err := liveAgentPods(ctx, target)
 	if err != nil {
 		return false, err
 	}
-	live := 0
-	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded ||
-			pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if restartedAt != "" && pod.Annotations[RestartedAtAnnotation] != restartedAt {
-			return false, nil
-		}
-		live++
-		if !carriesEnv(pod, name, value) {
+	for _, pod := range pods {
+		if (restartedAt != "" && pod.Annotations[RestartedAtAnnotation] != restartedAt) ||
+			!carriesEnv(pod, name, value) {
 			return false, nil
 		}
 	}
-	return live > 0, nil
+	return len(pods) > 0, nil
 }
 
 func WaitForAgentCredentials(ctx context.Context, target *Target, name, value, restartedAt string,
 	timeout time.Duration) (bool, error) {
+	return pollAgent(ctx, timeout, func() (bool, error) {
+		return AgentCredentialsInjected(ctx, target, name, value, restartedAt)
+	})
+}
+
+// AgentRestarted says whether every live agent pod carries the restart stamp and one of them is ready.
+func AgentRestarted(ctx context.Context, target *Target, restartedAt string) (bool, error) {
+	pods, err := liveAgentPods(ctx, target)
+	if err != nil {
+		return false, err
+	}
+	ready := false
+	for _, pod := range pods {
+		if pod.Annotations[RestartedAtAnnotation] != restartedAt {
+			return false, nil
+		}
+		ready = ready || isRunningAndReady(pod)
+	}
+	return ready, nil
+}
+
+func WaitForAgentRestart(ctx context.Context, target *Target, restartedAt string, timeout time.Duration) (bool,
+	error) {
+	return pollAgent(ctx, timeout, func() (bool, error) { return AgentRestarted(ctx, target, restartedAt) })
+}
+
+func pollAgent(ctx context.Context, timeout time.Duration, done func() (bool, error)) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		injected, err := AgentCredentialsInjected(ctx, target, name, value, restartedAt)
-		if err != nil || injected {
-			return injected, err
+		ok, err := done()
+		if err != nil || ok {
+			return ok, err
 		}
 		if time.Now().After(deadline) {
 			return false, nil
@@ -183,6 +200,24 @@ func WaitForAgentCredentials(ctx context.Context, target *Target, name, value, r
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// liveAgentPods lists the agent's pods that are neither being deleted nor finished.
+func liveAgentPods(ctx context.Context, target *Target) ([]corev1.Pod, error) {
+	pods, err := target.Clientset.CoreV1().Pods(AgentNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/name=" + AgentWorkload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var live []corev1.Pod
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodSucceeded &&
+			pod.Status.Phase != corev1.PodFailed {
+			live = append(live, pod)
+		}
+	}
+	return live, nil
 }
 
 func carriesEnv(pod corev1.Pod, name, value string) bool {

@@ -275,14 +275,15 @@ func TestGuardPatchingStaysOffWhenTheRegistryCannotBeChecked(t *testing.T) {
 		cloud, registry, identity, want string
 	}{
 		{kube.CloudAzure, "patched.azurecr.io", "", "Guard does not patch images this run: The Azure CLI (az) is " +
-			"not installed on this machine, so Guard's registry cannot be checked from here. To turn patching on, " +
-			"sign in with az as someone who may read the cluster, its container registries and their role " +
-			"assignments, and run this again with --guard --guard-registry patched.azurecr.io"},
+			"not installed on this machine, so Guard's registry cannot be checked from here. Install it " +
+			"(https://aka.ms/installazurecli), sign in with `az login` as someone allowed to read the cluster, its " +
+			"container registries and their role assignments, and run this again with --guard --guard-registry " +
+			"patched.azurecr.io"},
 		{kube.CloudAzure, "patched.azurecr.io", "11111111-1111-1111-1111-111111111111", "Guard does not patch " +
 			"images this run: The Azure CLI (az) is not installed"},
 		{kube.CloudAWS, "111122223333.dkr.ecr.eu-west-1.amazonaws.com", "", "Guard does not patch images this " +
-			"run: `aws` is not installed on this machine, so Guard's registry cannot be checked from here. To turn " +
-			"patching on, sign in with aws as someone who may describe the cluster, and run this again with --guard " +
+			"run: `aws` is not installed on this machine, so Guard's registry cannot be checked from here. Install " +
+			"the AWS CLI v2, sign in as someone allowed to describe the cluster, and run this again with --guard " +
 			"--guard-registry 111122223333.dkr.ecr.eu-west-1.amazonaws.com"},
 	} {
 		var printed bytes.Buffer
@@ -299,6 +300,45 @@ func TestGuardPatchingStaysOffWhenTheRegistryCannotBeChecked(t *testing.T) {
 		if !strings.Contains(oneLine(printed), test.want) {
 			t.Errorf("%q is not in\n%s", test.want, printed.String())
 		}
+	}
+}
+
+func TestGuardPatchingOffSaysTheBlockersOwnRemedy(t *testing.T) {
+	const again = "run this again with --guard --guard-registry patched.azurecr.io"
+	for _, test := range []struct {
+		cloud  string
+		remedy string
+		want   string
+	}{
+		{kube.CloudAzure, "Sign in with az as someone who may read that service principal in Microsoft Entra ID, " +
+			"and run this again.", "Sign in with az as someone who may read that service principal in Microsoft " +
+			"Entra ID, and " + again},
+		{kube.CloudAzure, "Pass --cluster-resource-id with the cluster's ARM id (/subscriptions/<id>). Nothing " +
+			"has been changed.", "Pass --cluster-resource-id with the cluster's ARM id (/subscriptions/<id>). Then " +
+			again},
+		{kube.CloudAzure, "", "To turn patching on, sign in with az as someone who may read the cluster, its " +
+			"container registries and their role assignments, and " + again},
+		{kube.CloudAWS, "", "To turn patching on, sign in with aws as someone who may describe the cluster, and " +
+			again},
+	} {
+		if got := patchingRemedy(test.cloud, cloud.Blocker{What: "x", Remedy: test.remedy},
+			"patched.azurecr.io"); got != test.want {
+			t.Errorf("%s, %q: got %q, want %q", test.cloud, test.remedy, got, test.want)
+		}
+	}
+}
+
+func TestGuardPatchingIsOffOnAClusterNotOnAKSOrEKS(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	var printed bytes.Buffer
+	options := &connectOptions{Guard: true, GuardRegistry: "apps.azurecr.io"}
+	if err := checkGuardRegistry(context.Background(), ui.New(&printed), guardTarget(),
+		kube.Identity{Cloud: kube.CloudLocal}, options); err != nil || options.Guard || options.GuardRegistry != "" {
+		t.Fatalf("%v, guard %v, registry %q", err, options.Guard, options.GuardRegistry)
+	}
+	want := "Guard does not patch images this run: zoorikctl checks the Guard registry only on AKS and EKS"
+	if !strings.Contains(oneLine(printed), want) {
+		t.Fatalf("%q is not in\n%s", want, printed.String())
 	}
 }
 
@@ -361,13 +401,40 @@ func TestGuardOffOnAKSPlansTheRemovalOfEveryGuardPush(t *testing.T) {
 	}
 }
 
+func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
+	ran := fakeAzure(t, "shop.example", `"role assignment list"*"--role AcrPull "*) exit 1 ;;
+`+agentPushes)
+	var printed bytes.Buffer
+	out := ui.New(&printed)
+	options := guardOptions()
+	options.Guard, options.GuardRegistry = true, "patched.azurecr.io"
+	g, err := askGuard(context.Background(), &session{out: out}, guardTarget(), kube.Identity{Cloud: kube.CloudAzure},
+		kube.Occupant{}, options, &nodeManager{}, true)
+	if err != nil || !g.unfinished || len(g.removal.Steps) > 0 {
+		t.Fatalf("%v, unfinished %v, removal %+v\n%s", err, g.unfinished, g.removal, printed.String())
+	}
+	if err := g.removeStalePush(context.Background(), out, guardTarget(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(oneLine(printed), "once the agent runs") {
+		t.Fatalf("a removal was printed:\n%s", printed.String())
+	}
+	if changed := changes(ranCommands(t, ran)); len(changed) > 0 {
+		t.Fatalf("the cloud changed: %v", changed)
+	}
+}
+
 // fakeCluster serves the Kubernetes API of the AKS cluster shop: one amd64 node of its subscription, the app pod web
-// on apps.azurecr.io, and a Ready agent pod. It keeps what connect applies, refuses it when refuseApply is set, and
-// takes the config maps connect writes.
+// on apps.azurecr.io, and a Ready agent pod, which a restart of the agent replaces. It keeps what connect applies,
+// refuses it when refuseApply is set, and takes the config maps connect writes. refuseRestart refuses the restart,
+// and hidePods the agent's pods.
 type fakeCluster struct {
-	refuseApply bool
-	mu          sync.Mutex
-	applied     []string
+	refuseApply   bool
+	refuseRestart bool
+	hidePods      bool
+	mu            sync.Mutex
+	applied       []string
+	restartedAt   string
 }
 
 func (c *fakeCluster) kubeconfig(t *testing.T) string {
@@ -395,10 +462,30 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 		return `{"kind":"` + kind + `","apiVersion":"v1","metadata":{},"items":[` + items + `]}`
 	}
 	body, _ := io.ReadAll(request.Body)
+	forbidden := func() {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`)
+	}
+	restart := request.Method == http.MethodPatch && strings.HasSuffix(request.URL.Path, "/deployments/zoorik-agent")
 	switch path := request.URL.Path; {
 	case request.Method == http.MethodPatch && c.refuseApply:
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"refused","code":500}`)
+	case restart && c.refuseRestart:
+		forbidden()
+	case restart:
+		var patch struct {
+			Spec struct {
+				Template struct {
+					Metadata metav1.ObjectMeta `json:"metadata"`
+				} `json:"template"`
+			} `json:"spec"`
+		}
+		_ = json.Unmarshal(body, &patch)
+		c.mu.Lock()
+		c.restartedAt = patch.Spec.Template.Metadata.Annotations[kube.RestartedAtAnnotation]
+		c.mu.Unlock()
+		_, _ = w.Write(body)
 	case request.Method == http.MethodPatch:
 		c.mu.Lock()
 		c.applied = append(c.applied, string(body))
@@ -426,9 +513,15 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 	case path == "/api/v1/pods":
 		fmt.Fprint(w, list("PodList", `{"metadata":{"name":"web","namespace":"shop"},"spec":{"containers":[`+
 			`{"name":"web","image":"apps.azurecr.io/web:1"}]}}`))
+	case path == "/api/v1/namespaces/zoorik-agent/pods" && c.hidePods:
+		forbidden()
 	case path == "/api/v1/namespaces/zoorik-agent/pods":
+		c.mu.Lock()
+		restartedAt := c.restartedAt
+		c.mu.Unlock()
 		fmt.Fprint(w, list("PodList", `{"metadata":{"name":"zoorik-agent-1","namespace":"zoorik-agent","labels":`+
-			`{"app.kubernetes.io/name":"zoorik-agent"}},"spec":{"containers":[{"name":"agent","image":"agent"}]},`+
+			`{"app.kubernetes.io/name":"zoorik-agent"},"annotations":{"`+kube.RestartedAtAnnotation+`":"`+
+			restartedAt+`"}},"spec":{"containers":[{"name":"agent","image":"agent"}]},`+
 			`"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}`))
 	default:
 		http.NotFound(w, request)
@@ -487,7 +580,7 @@ func TestConnectInstallsNoUncheckedGuardRegistry(t *testing.T) {
 	}
 }
 
-func TestConnectRemovesGuardsOldPushOnlyOnceTheAgentRuns(t *testing.T) {
+func TestConnectRemovesGuardsOldPushOnlyOnceTheRestartedAgentRuns(t *testing.T) {
 	deletes := func(commands []string) int {
 		count := 0
 		for _, command := range changes(commands) {
@@ -506,10 +599,21 @@ func TestConnectRemovesGuardsOldPushOnlyOnceTheAgentRuns(t *testing.T) {
 		t.Fatalf("%d removal(s) ran though the install stopped", removed)
 	}
 
+	for name, cluster := range map[string]*fakeCluster{"the restart is refused": {refuseRestart: true},
+		"the agent's pods cannot be read": {hidePods: true}} {
+		ran = fakeAzure(t, "127.0.0.1", agentPushes)
+		printed, _ = connectShop(t, cluster, false)
+		if removed := deletes(ranCommands(t, ran)); removed != 0 ||
+			!strings.Contains(printed, "Guard's old push access stays until the next connect") {
+			t.Fatalf("%s: %d removal(s) ran\n%s", name, removed, printed)
+		}
+	}
+
 	ran = fakeAzure(t, "127.0.0.1", `"role assignment delete"*"--ids push-old "*)
 echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 `+agentPushes)
-	printed, err = connectShop(t, &fakeCluster{}, false)
+	cluster := &fakeCluster{}
+	printed, err = connectShop(t, cluster, false)
 	var refused *refusal.Refusal
 	if !errors.As(err, &refused) || refused.Code != refusal.CodeCredential {
 		t.Fatalf("err = %v\n%s", err, printed)
@@ -524,7 +628,11 @@ echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 			t.Fatalf("%q is not in\n%s", want, printed)
 		}
 	}
-	if strings.Index(printed, "Agent is running") > strings.Index(printed, "] Remove Guard's push access to old") {
-		t.Fatalf("a removal ran before the agent was running:\n%s", printed)
+	running, restarted := strings.Index(printed, "Agent is running"), strings.Index(printed,
+		"The agent runs without Guard's old registry")
+	if cluster.restartedAt == "" || running > restarted || restarted > strings.Index(printed,
+		"] Remove Guard's push access to old") {
+		t.Fatalf("a removal ran before the restarted agent was running (restart %q):\n%s", cluster.restartedAt,
+			printed)
 	}
 }

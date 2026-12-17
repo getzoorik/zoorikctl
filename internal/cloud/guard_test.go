@@ -109,9 +109,9 @@ func TestPlanGuardWithNothingPrivateChangesNothing(t *testing.T) {
 	if len(grant.Steps)+len(grant.Blockers)+len(removal.Steps)+len(removal.Notes) != 0 || grant.Bind != nil {
 		t.Fatalf("AKS plan = %+v, removal = %+v", grant.Plan, removal)
 	}
-	if grant := PlanGuardEKS(context.Background(), &Runner{}, Input{}, registries); len(grant.Steps)+
-		len(grant.Blockers) != 0 || grant.Bind != nil {
-		t.Fatalf("EKS plan = %+v", grant.Plan)
+	if grant, removal := PlanGuardEKS(context.Background(), &Runner{}, Input{}, registries); len(grant.Steps)+
+		len(grant.Blockers)+len(removal.Steps) != 0 || grant.Bind != nil {
+		t.Fatalf("EKS plan = %+v, removal = %+v", grant.Plan, removal)
 	}
 }
 
@@ -407,5 +407,126 @@ esac`)
 	}
 	if command := plan.Steps[0].Commands[0]; !strings.Contains(command, "--ids pull-mine push-mine -o none") {
 		t.Fatalf("command = %s", command)
+	}
+}
+
+func TestCheckGuardRegistryAKSReadsTheServicePrincipalsObjectID(t *testing.T) {
+	const servicePrincipal = `"aks show"*) echo '{"fqdn":"shop.example",
+"servicePrincipalProfile":{"clientId":"sp-client"}}' ;;
+`
+	input, ran := guardAz(t, servicePrincipal+`"ad sp show --id sp-client --query id -o tsv") echo sp-object ;;
+"role assignment list"*"--assignee-object-id sp-object "*"registries/patched "*) echo '[{"roleDefinitionId":"`+
+		roleID("7f951dda-4ed3-4680-a7ca-43fe172d538d")+`"}]' ;;`)
+	checked := CheckGuardRegistryAKS(context.Background(), &Runner{}, input, "patched.azurecr.io", nil)
+	if checked.CannotRun != nil || len(checked.Blockers) > 0 {
+		t.Fatalf("refused %+v, blocked %+v\n%s", checked.CannotRun, checked.Blockers, ranCommands(t, ran))
+	}
+	if strings.Contains(ranCommands(t, ran), "--assignee sp-client") {
+		t.Fatalf("the assignments were listed by client id:\n%s", ranCommands(t, ran))
+	}
+
+	input, _ = guardAz(t, servicePrincipal+`"ad sp show"*) echo 'ERROR: Insufficient privileges' >&2; exit 1 ;;`)
+	checked = CheckGuardRegistryAKS(context.Background(), &Runner{}, input, "patched.azurecr.io", nil)
+	if checked.CannotRun != nil || len(checked.Blockers) != 1 ||
+		!strings.Contains(checked.Blockers[0].What, "service principal sp-client") ||
+		!strings.Contains(checked.Blockers[0].Remedy, "Microsoft Entra ID") {
+		t.Fatalf("refused %+v, blocked %+v", checked.CannotRun, checked.Blockers)
+	}
+}
+
+const (
+	guardECR = "111122223333.dkr.ecr.eu-west-1.amazonaws.com"
+
+	guardRepositoryARN = "arn:aws:ecr:eu-west-1:111122223333:repository/"
+)
+
+// guardAws puts a fake aws alone on PATH, for the EKS cluster shop whose agent role zoorik-agent-shop holds the
+// Guard policy given; every command is logged to the returned file.
+func guardAws(t *testing.T, policy, cases string) (Input, string) {
+	t.Helper()
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	script := `#!/bin/sh
+echo "$*" >> ` + ran + `
+case "$*" in
+` + cases + `
+"sts get-caller-identity"*) echo '{"Account":"111122223333","Arn":"arn:aws:iam::111122223333:user/me"}' ;;
+"eks describe-cluster"*) echo '{"cluster":{"arn":"` + testEKS.ARN() + `","endpoint":"https://shop.example",
+"version":"1.31","identity":{"oidc":{"issuer":"https://oidc.example/id/shop"}}}}' ;;
+"eks list-pod-identity-associations"*) echo '{"associations":[]}' ;;
+"eks describe-addon"*) echo '{}' ;;
+"iam get-role --role-name zoorik-agent-shop "*) echo '{"Role":{"Arn":"arn:aws:iam::111122223333:role/zoorik-agent-shop",
+"Tags":[{"Key":"zoorik-cluster","Value":"` + testEKS.ARN() + `"}]}}' ;;
+"iam get-role-policy"*) echo '{"PolicyDocument":` + policy + `}' ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, awsCLI), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	resource, _ := kube.ParseClusterResource(testEKS.ARN())
+	return Input{Resource: &resource, Target: &kube.Target{ServerURL: "https://shop.example",
+		Clientset: fake.NewSimpleClientset()}}, ran
+}
+
+func TestPlanGuardEKSKeepsTheOldPushUntilTheAgentRunsWithoutIt(t *testing.T) {
+	old, mine := guardRepositoryARN+"old/guard/*", guardRepositoryARN+"new/guard/*"
+	for name, test := range map[string]struct {
+		registries Registries
+		grant      []string
+	}{
+		"a new Guard registry": {Registries{Push: guardECR + "/new", Images: []string{guardECR}}, []string{mine, old}},
+		"Guard's fixing off":   {Registries{Images: []string{guardECR}}, []string{old}},
+		"nothing to grant":     {Registries{}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, ran := guardAws(t, guardRegistryPolicy("aws", []string{guardECR}, guardECR+"/old"), "")
+			grant, removal := PlanGuardEKS(context.Background(), &Runner{}, input, test.registries)
+			if len(grant.Blockers) > 0 {
+				t.Fatalf("blocked: %+v\n%s", grant.Blockers, ranCommands(t, ran))
+			}
+			policy := ""
+			for _, step := range grant.Steps {
+				if strings.HasPrefix(step.Title, "Allow zoorik-agent-shop") {
+					policy = step.Commands[0]
+				}
+			}
+			for _, repositories := range test.grant {
+				if !strings.Contains(policy, repositories) {
+					t.Fatalf("the policy put before the install does not push to %s: %s", repositories, policy)
+				}
+			}
+			if want := []string{"Remove Guard's push access to " + old}; !reflect.DeepEqual(titlesOf(removal.Steps),
+				want) {
+				t.Fatalf("removal = %v, want %v", titlesOf(removal.Steps), want)
+			}
+			if put := removal.Steps[0].Commands[0]; !strings.Contains(put, "iam put-role-policy") ||
+				strings.Contains(put, old) || (test.registries.Push != "") != strings.Contains(put, mine) {
+				t.Fatalf("removal command = %s", put)
+			}
+			if strings.Contains(ranCommands(t, ran), "put-role-policy") {
+				t.Fatal("planning changed the policy")
+			}
+		})
+	}
+
+	input, _ := guardAws(t, guardRegistryPolicy("aws", []string{guardECR}, guardECR+"/new"), "")
+	if _, removal := PlanGuardEKS(context.Background(), &Runner{}, input, Registries{Push: guardECR + "/new",
+		Images: []string{guardECR}}); len(removal.Steps) > 0 {
+		t.Fatalf("the same Guard registry plans a removal: %v", titlesOf(removal.Steps))
+	}
+}
+
+func TestStalePushPolicyRefusedLeavesThePushAndCarriesOn(t *testing.T) {
+	guardAws(t, guardRegistryPolicy("aws", nil, guardECR+"/old"),
+		`"iam put-role-policy"*) echo 'AccessDenied' >&2; exit 1 ;;`)
+	step := stalePushPolicyStep(&Runner{}, testEKS, "zoorik-agent-shop", guardPolicyOf(testEKS),
+		guardRegistryPolicy("aws", nil, ""), []string{guardRepositoryARN + "old/guard/*"})
+	if err := step.Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatalf("a refused removal stopped the connect: %v", err)
+	}
+	if kept := step.Kept(); !strings.HasPrefix(kept, "left in place until the next connect: ") {
+		t.Fatalf("kept = %q", kept)
 	}
 }

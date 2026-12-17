@@ -419,13 +419,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
+	restartedAt := ""
 	if binding != nil {
-		if err := ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
+		if restartedAt, err = ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
 		}
 	}
-	if err := guard.removeStalePush(ctx, out); err != nil {
+	if err := guard.removeStalePush(ctx, out, target, restartedAt); err != nil {
 		return err
 	}
 
