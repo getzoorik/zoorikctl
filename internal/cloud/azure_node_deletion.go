@@ -81,11 +81,12 @@ type federatedCredential struct {
 }
 
 type roleAssignment struct {
-	ID            string `json:"id"`
-	PrincipalID   string `json:"principalId"`
-	PrincipalType string `json:"principalType"`
-	Scope         string `json:"scope"`
-	Description   string `json:"description"`
+	ID               string `json:"id"`
+	PrincipalID      string `json:"principalId"`
+	PrincipalType    string `json:"principalType"`
+	Scope            string `json:"scope"`
+	Description      string `json:"description"`
+	RoleDefinitionID string `json:"roleDefinitionId"`
 }
 
 type rolePermission struct {
@@ -1532,26 +1533,45 @@ func lockedScope(err error) string {
 }
 
 // lockedCleanup removes old Zoorik access, and leaves it in place when a management lock refuses the delete:
-// the new access already covers it, so the connect carries on and an admin removes it later.
+// the new access already covers it, so the connect carries on and an admin removes it later. An optional cleanup
+// leaves it in place on any refused delete.
 type lockedCleanup struct {
-	what string
-	left *Leftover
+	what     string
+	optional bool
+	left     *Leftover
 }
 
 func (l *lockedCleanup) run(ctx context.Context, runner *Runner, command Command) error {
 	err := runner.Run(ctx, command)
-	if err != nil && stderrHas(err, lockMarker) {
+	switch {
+	case err == nil || ctx.Err() != nil:
+		return err
+	case stderrHas(err, lockMarker):
 		l.left = &Leftover{What: l.what, Lock: lockedScope(err), Command: command.String()}
-		return nil
+	case l.optional:
+		l.left = &Leftover{What: l.what, Refused: refusedReason(err), Command: command.String()}
+	default:
+		return err
 	}
-	return err
+	return nil
 }
 
 func (l *lockedCleanup) kept() string {
-	if l.left == nil {
+	switch {
+	case l.left == nil:
 		return ""
+	case l.left.Lock != "":
+		return "left in place: " + l.left.Lock + " has a delete lock (see the end of this run)"
 	}
-	return "left in place: " + l.left.Lock + " has a delete lock (see the end of this run)"
+	return "left in place: " + l.left.Refused + " (see the end of this run)"
+}
+
+// refusedReason says in a few words why Azure did not delete old access.
+func refusedReason(err error) string {
+	if stderrHas(err, "AuthorizationFailed") {
+		return "your sign-in may not delete it"
+	}
+	return "Azure did not delete it: " + text.OneLine(err.Error())
 }
 
 func (l *lockedCleanup) leftover() *Leftover { return l.left }
