@@ -7,29 +7,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes/fake"
-
-	"github.com/getzoorik/zoorikctl/internal/setup"
 )
-
-func guardDoc(kind, name string) setup.Document {
-	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind,
-		"metadata": map[string]any{"name": name}}}
-}
-
-func TestRenderGuardFixingMakesTheNamespacePrivileged(t *testing.T) {
-	namespace := guardDoc("Namespace", GuardNamespace)
-	namespace.SetLabels(map[string]string{PodSecurityEnforceLabel: "restricted"})
-	other := guardDoc("Namespace", AgentNamespace)
-	RenderGuardFixing([]setup.Document{namespace, other})
-	if got := namespace.GetLabels()[PodSecurityEnforceLabel]; got != PodSecurityPrivileged {
-		t.Fatalf("%s enforce = %q", GuardNamespace, got)
-	}
-	if got := other.GetLabels()[PodSecurityEnforceLabel]; got != "" {
-		t.Fatalf("%s enforce = %q", AgentNamespace, got)
-	}
-}
 
 func TestImageRegistry(t *testing.T) {
 	for image, want := range map[string]string{

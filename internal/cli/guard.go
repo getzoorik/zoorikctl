@@ -17,28 +17,44 @@ type guardGrant struct {
 	unfinished bool
 }
 
+// guardFlag refuses --guard where Guard is off: in the connect token, or, on an agent the chart installed, in the
+// chart, where connect sets the flag aside and says why.
+func guardFlag(out *ui.Printer, options *connectOptions, occupant kube.Occupant, guard bool) error {
+	switch {
+	case !options.Guard || guard:
+		return nil
+	case occupant.Chart():
+		out.Warn("--guard is set aside: the agent's chart has Guard off, so Guard gets no push access")
+		options.Guard, options.GuardRegistry = false, ""
+		return nil
+	}
+	return refusal.New(refusal.CodeUsage, "--guard needs Guard on, and this connect token has Guard off.",
+		"Turn Guard on in the Connect dialog and run its new command with --guard and --guard-registry. "+
+			"Nothing has been applied.")
+}
+
 func askGuard(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
 	occupant kube.Occupant, options *connectOptions, manager *nodeManager, guard bool) (*guardGrant, error) {
 	g := &guardGrant{}
 	out := s.out
 	out.Section("Guard")
 	switch {
+	case !guard && occupant.Chart():
+		out.Info("Guard is off in the agent's chart, so Zoorik does not scan the images your pods run")
+		out.Detail("To turn it on, set the chart value guard.enabled=true.")
+		return g, nil
 	case !guard:
 		out.Info("Guard is off, so Zoorik does not scan the images your pods run")
 		out.Detail("To turn it on, connect again from the console with Guard on.")
 		return g, nil
-	case options.Guard:
-		out.Info("Guard is on, so Zoorik scans the images your pods run, patches flawed ones into " +
-			options.GuardRegistry + " and moves pods onto them, with its patch pods in namespace " +
-			kube.GuardNamespace + " at the privileged Pod Security level")
-	default:
-		out.Info("Guard is on, so Zoorik scans the images your pods run for known flaws, in namespace " +
-			kube.GuardNamespace)
 	}
+	out.Info("Guard is on, so Zoorik scans the images your pods run for known flaws, in namespace " +
+		kube.GuardNamespace)
+	out.Detail("To patch them, pick the registry for patched images in the console.")
 	if identity.Cloud == kube.CloudLocal {
 		return g, nil
 	}
-	reads := "the registries your apps' images come from"
+	reads := "this cluster and the registries your apps' images come from"
 	if options.Guard {
 		reads += ", and push patched images to " + options.GuardRegistry
 	}
@@ -83,15 +99,17 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	}
 	if manager.grantKept {
 		g.grant.Steps = withoutSteps(g.grant.Steps, manager.grant.Steps)
-	}
-	if len(g.grant.Steps) == 0 {
-		out.Success("Guard needs no cloud access: no pod's image comes from a private Azure or ECR registry")
-		return g, nil
+		g.grant.Held = withoutHeld(g.grant.Held, manager.grant.Held)
 	}
 	if err := checkSteps(ctx, out, &g.grant.Plan); err != nil {
 		return g, g.unread(ctx, out, err)
 	}
+	lacking, err := checkHeld(ctx, g.grant.Plan)
+	if err != nil {
+		return g, g.unread(ctx, out, err)
+	}
 	printSetupPlan(out, g.grant.Plan)
+	printLacking(out, g.grant.Plan, lacking)
 	if options.DryRun {
 		return g, nil
 	}
@@ -101,7 +119,9 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	if g.binding, err = bindNodeDeletion(ctx, g.grant); err != nil {
 		return g, err
 	}
-	out.Success("Guard may now read " + reads + ".")
+	if g.unfinished = len(lacking) > 0; !g.unfinished {
+		out.Success("Guard may now read " + reads + ".")
+	}
 	return g, nil
 }
 
@@ -109,7 +129,7 @@ func (g *guardGrant) unread(ctx context.Context, out *ui.Printer, err error) err
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	out.Warn("Guard has no registry access yet: " + whatOf(err))
+	out.Warn("Guard has no cloud access yet: " + whatOf(err))
 	var refused *refusal.Refusal
 	if errors.As(err, &refused) && refused.Next != "" {
 		out.Detail(refused.Next)
@@ -117,6 +137,21 @@ func (g *guardGrant) unread(ctx context.Context, out *ui.Printer, err error) err
 	out.Detail("The install goes ahead, and nothing changes in the cloud for Guard. " + connectAgain)
 	g.unfinished = true
 	return nil
+}
+
+// withoutHeld drops the rights the machines' plan already checks.
+func withoutHeld(held, checked []cloud.Held) []cloud.Held {
+	whats := map[string]bool{}
+	for _, right := range checked {
+		whats[right.What] = true
+	}
+	var kept []cloud.Held
+	for _, right := range held {
+		if !whats[right.What] {
+			kept = append(kept, right)
+		}
+	}
+	return kept
 }
 
 func withoutSteps(steps, done []cloud.Step) []cloud.Step {
@@ -133,8 +168,8 @@ func withoutSteps(steps, done []cloud.Step) []cloud.Step {
 	return kept
 }
 
-func removeStaleGuard(ctx context.Context, out *ui.Printer, target *kube.Target) {
-	installed, err := kube.GuardInstalled(ctx, target)
+func removeStaleGuard(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
+	installed, err := kube.GuardLeftBehind(ctx, target, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's Guard is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+

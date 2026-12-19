@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -11,7 +12,7 @@ import (
 )
 
 const (
-	guardTitle = "Guard's registry access"
+	guardTitle = "Guard's cloud access"
 
 	acrPullRole = "AcrPull"
 
@@ -20,6 +21,12 @@ const (
 	guardAssignmentPrefix = "Zoorik Guard for "
 
 	guardPolicyName = "ZoorikGuardRegistry"
+
+	guardClusterStatement = "ReadOwnCluster"
+
+	guardReadStatement = "ReadAppImages"
+
+	guardPushStatement = "PushPatchedImages"
 
 	guardPolicyRemoved = "It let the role sign in to ECR, read the apps' images and push Guard's patched images. " +
 		"The patched images stay in the registry."
@@ -82,27 +89,98 @@ func ecrRepositories(partition, host, repositories string) string {
 	return "arn:" + partition + ":ecr:" + match[2] + ":" + match[1] + ":repository/" + repositories
 }
 
-func guardRegistryPolicy(partition string, pull []string, push string) string {
-	statements := []any{map[string]any{"Sid": "SignInToRegistries", "Effect": "Allow",
-		"Action": "ecr:GetAuthorizationToken", "Resource": "*"}}
+// guardRepositories is the repositories Guard pushes its patched images to in push: <push>/guard/*.
+func guardRepositories(partition, push string) string {
+	if push == "" {
+		return ""
+	}
+	host, path, _ := strings.Cut(push, "/")
+	prefix := "guard/*"
+	if path != "" {
+		prefix = path + "/guard/*"
+	}
+	return ecrRepositories(partition, host, prefix)
+}
+
+// guardRegistryPolicy lets the role sign in to ECR, describe its own cluster, read the apps' images in pull, and push
+// Guard's patched images to push.
+func guardRegistryPolicy(cluster EKSCluster, pull []string, push string) string {
+	statements := []any{
+		map[string]any{"Sid": "SignInToRegistries", "Effect": "Allow", "Action": "ecr:GetAuthorizationToken",
+			"Resource": "*"},
+		map[string]any{"Sid": guardClusterStatement, "Effect": "Allow", "Action": "eks:DescribeCluster",
+			"Resource": cluster.ARN()},
+	}
 	if len(pull) > 0 {
 		read := make([]string, 0, len(pull))
 		for _, host := range pull {
-			read = append(read, ecrRepositories(partition, host, "*"))
+			read = append(read, ecrRepositories(cluster.Partition, host, "*"))
 		}
-		statements = append(statements, map[string]any{"Sid": "ReadAppImages", "Effect": "Allow",
+		statements = append(statements, map[string]any{"Sid": guardReadStatement, "Effect": "Allow",
 			"Action": ecrPullActions, "Resource": read})
 	}
 	if push != "" {
-		host, path, _ := strings.Cut(push, "/")
-		prefix := "guard/*"
-		if path != "" {
-			prefix = path + "/guard/*"
-		}
-		statements = append(statements, map[string]any{"Sid": "PushPatchedImages", "Effect": "Allow",
-			"Action": ecrPushActions, "Resource": ecrRepositories(partition, host, prefix)})
+		statements = append(statements, map[string]any{"Sid": guardPushStatement, "Effect": "Allow",
+			"Action": ecrPushActions, "Resource": guardRepositories(cluster.Partition, push)})
 	}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
+}
+
+// guardPolicyHeld lists what a Terraform module's Guard policy must allow: describing its own cluster, read on each app
+// registry, and push under guard/ in the Guard registry. It reads the policy once.
+func guardPolicyHeld(runner *Runner, cluster EKSCluster, roleName, policyName string, pull []string,
+	push string) []Held {
+	var allowed map[string]stringList
+	allows := func(sid, repositories string) func(ctx context.Context) (bool, error) {
+		return func(ctx context.Context) (bool, error) {
+			if allowed == nil {
+				read, err := allowedResources(ctx, runner, cluster, roleName, policyName)
+				if err != nil {
+					return false, err
+				}
+				allowed = read
+			}
+			return allowed[sid].has(repositories), nil
+		}
+	}
+	held := []Held{{What: "cluster read: eks:DescribeCluster on " + cluster.Name, Fix: moduleApply,
+		Check: allows(guardClusterStatement, cluster.ARN())}}
+	for _, host := range pull {
+		held = append(held, Held{What: "read on " + host, Fix: moduleAppRegistries,
+			Check: allows(guardReadStatement, ecrRepositories(cluster.Partition, host, "*"))})
+	}
+	if push != "" {
+		held = append(held, Held{What: "push to " + push, Fix: moduleGuardRegistry,
+			Check: allows(guardPushStatement, guardRepositories(cluster.Partition, push))})
+	}
+	return held
+}
+
+// allowedResources reads the role's inline policy and lists, by statement, the resources it allows. A policy that is
+// not there allows none.
+func allowedResources(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
+	map[string]stringList, error) {
+	document, found, err := rolePolicy(ctx, runner, cluster, roleName, policyName)
+	allowed := map[string]stringList{}
+	if err != nil || !found {
+		return allowed, err
+	}
+	var policy struct {
+		Statement []struct {
+			Sid      string     `json:"Sid"`
+			Effect   string     `json:"Effect"`
+			Resource stringList `json:"Resource"`
+		} `json:"Statement"`
+	}
+	if err := json.Unmarshal(decodedDocument(document), &policy); err != nil {
+		return nil, fmt.Errorf("the inline policy %s of %s could not be read: %w", policyName, roleName, err)
+	}
+	for _, statement := range policy.Statement {
+		if strings.EqualFold(statement.Effect, "Allow") {
+			allowed[statement.Sid] = append(allowed[statement.Sid], statement.Resource...)
+		}
+	}
+	return allowed, nil
 }
 
 func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries Registries) NodeDeletion {
@@ -114,26 +192,30 @@ func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries R
 		return NodeDeletion{Plan: plan}
 	}
 	pull := hostsMatching(registries.Images, ecrHost)
-	if len(pull) == 0 && registries.Push == "" {
-		return NodeDeletion{Plan: plan}
-	}
 	agent, ok := agentRoleEKS(ctx, runner, &plan, input, eksGuard)
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
 	cluster := agent.cluster
 	policyName := guardPolicyOf(cluster)
-	title := "Allow " + agent.name + " to read your apps' images"
-	gives := "pull images from the ECR registries your apps' images come from"
-	if registries.Push != "" {
-		title += " and push Guard's patched images"
-		gives += ", and push Guard's patched images under guard/ in " + registries.Push
+	does, gives := []string{"read this cluster"}, []string{"sign in to ECR", "describe this cluster"}
+	if len(pull) > 0 {
+		does = append(does, "read your apps' images")
+		gives = append(gives, "pull images from the ECR registries your apps' images come from")
 	}
-	plan.note("The role below may sign in to ECR, " + gives + ". It cannot delete an image or a repository.")
+	if registries.Push != "" {
+		does = append(does, "push Guard's patched images")
+		gives = append(gives, "push Guard's patched images under guard/ in "+registries.Push)
+	}
+	if !agent.module {
+		plan.note("The role below may " + listed(gives) + ". It cannot delete an image or a repository.")
+	}
 	plan.Steps = agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName,
-		guardRegistryPolicy(cluster.Partition, pull, registries.Push), title,
-		"The inline policy "+policyName+" lets it sign in to ECR and "+gives+". The policy is named for this "+
-			"cluster, so it never replaces another cluster's."))
+		guardRegistryPolicy(cluster, pull, registries.Push), "Allow "+agent.name+" to "+listed(does),
+		"The inline policy "+policyName+" lets it "+listed(gives)+". The policy is named for this cluster, so "+
+			"it never replaces another cluster's."))
+	plan.Held = agent.held(runner, guardPolicyHeld(runner, cluster, agent.name, policyName, pull,
+		registries.Push)...)
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
 
@@ -147,19 +229,26 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 		return NodeDeletion{Plan: plan}
 	}
 	pull := hostsMatching(registries.Images, acrHost)
-	if len(pull) == 0 && push == "" {
-		return NodeDeletion{Plan: plan}
-	}
 	agent, ok := agentIdentityAKS(ctx, runner, &plan, input, aksGuard)
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
 	cluster := agent.cluster
-	found, err := acrRegistries(ctx, runner, tenantSubscriptions(ctx, runner, cluster.Subscription))
-	if err != nil {
-		plan.block("Azure would not list the container registries of subscription "+cluster.Subscription+": "+
-			err.Error(), "Check that your sign-in may read them, and run this again. Nothing has been changed.")
-		return NodeDeletion{Plan: plan}
+	var extended *roleDefinition
+	if !agent.module {
+		if extended, ok = roleToDefine(ctx, runner, &plan, cluster.Subscription, clusterReader); !ok {
+			return NodeDeletion{Plan: plan}
+		}
+	}
+	found := map[string]string{}
+	if len(pull) > 0 || push != "" {
+		registries, err := acrRegistries(ctx, runner, tenantSubscriptions(ctx, runner, cluster.Subscription))
+		if err != nil {
+			plan.block("Azure would not list the container registries of subscription "+cluster.Subscription+": "+
+				err.Error(), "Check that your sign-in may read them, and run this again. Nothing has been changed.")
+			return NodeDeletion{Plan: plan}
+		}
+		found = registries
 	}
 	if push != "" && found[push] == "" {
 		plan.block("Your sign-in sees no container registry "+push+" in this cluster's Azure tenant.",
@@ -177,20 +266,31 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 		plan.note("Your sign-in sees no container registry " + strings.Join(unseen, ", ") + " in this Azure " +
 			"tenant, so Guard cannot read the images from there.")
 	}
-	gives := "pull images from the container registries your apps' images come from"
-	if push != "" {
-		gives += ", and push Guard's patched images to " + push
+	gives := []string{"read this cluster"}
+	if len(pull) > 0 {
+		gives = append(gives, "pull images from the container registries your apps' images come from")
 	}
-	plan.note("The identity below may " + gives + ". It cannot delete an image or change a registry.")
-	plan.Steps = append(plan.Steps, agent.steps...)
+	if push != "" {
+		gives = append(gives, "push Guard's patched images to "+push)
+	}
+	if !agent.module {
+		plan.note("The identity below may " + listed(gives) + ". It cannot delete an image or change a registry.")
+	}
+	plan.Steps, plan.Held = append(plan.Steps, agent.steps...), agent.held
+	if !agent.module {
+		plan.Steps = append(plan.Steps, roleDefinitionStep(runner, cluster.Subscription, clusterReader, extended))
+	}
+	agent.grant(&plan, clusterReaderAssignmentStep(runner, cluster, agent), "cluster read: \""+clusterReaderRole+
+		"\" on "+cluster.Name, moduleApply)
 	for _, host := range pull {
 		if id := found[host]; id != "" && host != push {
-			plan.Steps = append(plan.Steps, registryAssignmentStep(runner, cluster, agent, acrPullRole, host, id))
+			agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPullRole, host, id), "read on "+host,
+				moduleAppRegistries)
 		}
 	}
 	if push != "" {
-		plan.Steps = append(plan.Steps, registryAssignmentStep(runner, cluster, agent, acrPushRole, push,
-			found[push]))
+		agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPushRole, push, found[push]),
+			"push to "+registries.Push, moduleGuardRegistry)
 	}
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
@@ -213,6 +313,14 @@ func acrRegistries(ctx context.Context, runner *Runner, subscriptions []string) 
 	return found, nil
 }
 
+// listed joins phrases as a list: "a", "a and b", "a, b and c".
+func listed(phrases []string) string {
+	if len(phrases) < 2 {
+		return strings.Join(phrases, "")
+	}
+	return strings.Join(phrases[:len(phrases)-1], ", ") + " and " + phrases[len(phrases)-1]
+}
+
 func subscriptionOf(id string) string {
 	parts := strings.Split(strings.Trim(id, "/"), "/")
 	if len(parts) > 1 && strings.EqualFold(parts[0], "subscriptions") {
@@ -227,29 +335,50 @@ func guardDescription(cluster AzureCluster) string {
 
 func registryAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role, host,
 	registry string) Step {
-	subscription := subscriptionOf(registry)
-	assign := func(principal, roleName string) Command {
-		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
-			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
-			roleName, "--scope", registry, "--description", guardDescription(cluster), "-o", "none")
-	}
-	principal := principalOf(runner, agent.show)
 	why := "It lets the identity pull images from " + host + ", so Guard can scan and patch the apps' images."
 	if role == acrPushRole {
 		why = "It lets the identity pull images from " + host + " and push Guard's patched images there. Guard " +
 			"never deletes an image."
 	}
+	return guardAssignmentStep(runner, cluster, agent, role, func(context.Context) (string, error) {
+		return role, nil
+	}, registry, host, why)
+}
+
+func clusterReaderAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity) Step {
+	return guardAssignmentStep(runner, cluster, agent, clusterReaderRole, rememberRole(func(ctx context.Context) (
+		string, error) {
+		return clusterReader.id(ctx, runner, cluster.Subscription)
+	}), cluster.ID(), cluster.Name+" only", "It lets the identity read this cluster, so Guard sees how it is set "+
+		"up; the assignment's scope is this one cluster, and the role changes nothing.")
+}
+
+// guardAssignmentStep assigns the role roleID finds to the agent's identity on scope, with Guard's description for
+// this cluster, so disconnect finds it.
+func guardAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role string,
+	roleID func(ctx context.Context) (string, error), scope, on, why string) Step {
+	subscription := subscriptionOf(scope)
+	assign := func(principal, roleName string) Command {
+		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
+			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
+			roleName, "--scope", scope, "--description", guardDescription(cluster), "-o", "none")
+	}
+	principal := principalOf(runner, agent.show)
 	return Step{
-		Title: "Assign \"" + role + "\" to " + agent.chosen.Name + " on " + host,
+		Title: "Assign \"" + role + "\" to " + agent.chosen.Name + " on " + on,
 		Why:   why,
 		Commands: []string{assign(text.OrText(agent.chosen.PrincipalID, "<principal id of "+agent.chosen.Name+">"),
 			role).String()},
 		Check: func(ctx context.Context) (bool, error) {
+			found, err := roleID(ctx)
+			if err != nil || found == "" {
+				return false, err
+			}
 			id, err := principal(ctx)
 			if err != nil || id == "" {
 				return false, err
 			}
-			ids, err := registryAssignments(ctx, runner, subscription, registry, role, id)
+			ids, err := scopeAssignments(ctx, runner, subscription, scope, found, id)
 			return len(ids) > 0, err
 		},
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -261,22 +390,23 @@ func registryAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIde
 				return fmt.Errorf("the managed identity %s was not found in %s", agent.chosen.Name,
 					agent.chosen.ResourceGroup)
 			}
-			note("assigning; Azure can take a few minutes to see a new identity")
-			done, err := assignWhenListed(ctx, runner, func(ctx context.Context) (string, error) {
-				return role, nil
-			}, func(roleName string) Command { return assign(id, roleName) })
+			note("assigning; Azure can take a few minutes to see a new identity or role")
+			done, err := assignWhenListed(ctx, runner, roleID, func(roleName string) Command {
+				return assign(id, roleName)
+			})
 			if err != nil {
 				return err
 			}
 			if !done {
-				return fmt.Errorf("Azure did not see the identity within %s; run this again", crdWait)
+				return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
 			}
 			return nil
 		},
 	}
 }
 
-func registryAssignments(ctx context.Context, runner *Runner, subscription, scope, role, principal string) (
+// scopeAssignments lists the principal's assignments of role at exactly scope.
+func scopeAssignments(ctx context.Context, runner *Runner, subscription, scope, role, principal string) (
 	[]string, error) {
 	var listed []roleAssignment
 	if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
@@ -292,10 +422,23 @@ func registryAssignments(ctx context.Context, runner *Runner, subscription, scop
 	return ids, nil
 }
 
+// guardAssignmentsIn lists the AcrPull and AcrPush assignments described as Guard's for this cluster in the
+// subscription and, in the cluster's own subscription, where its one cluster read is, the "Zoorik Cluster Reader v1"
+// assignment.
 func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string) ([]string,
 	error) {
+	roles := []string{acrPullRole, acrPushRole}
+	if strings.EqualFold(subscription, cluster.Subscription) {
+		readers, err := customRoles(ctx, runner, subscription, clusterReaderRole)
+		if err != nil {
+			return nil, err
+		}
+		for _, reader := range readers {
+			roles = append(roles, reader.ID)
+		}
+	}
 	var ids []string
-	for _, role := range []string{acrPullRole, acrPushRole} {
+	for _, role := range roles {
 		var listed []roleAssignment
 		if err := runner.JSON(ctx, Cmd(azureCLI, "role", "assignment", "list", "--subscription", subscription,
 			"--role", role, "--all", "--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
@@ -321,7 +464,7 @@ func planGuardCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluste
 		case err != nil || len(ids) == 0:
 			continue
 		}
-		plan.Found = append(plan.Found, fmt.Sprintf("%d Guard registry assignment(s) in subscription %s",
+		plan.Found = append(plan.Found, fmt.Sprintf("%d Guard role assignment(s) in subscription %s",
 			len(ids), subscription))
 		plan.Steps = append(plan.Steps, guardAssignmentRemovalStep(runner, cluster, subscription, ids))
 	}
@@ -332,11 +475,11 @@ func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, subscripti
 	assigned := func(ctx context.Context) ([]string, error) {
 		return guardAssignmentsIn(ctx, runner, cluster, subscription)
 	}
-	cleanup := &lockedCleanup{what: "Guard's registry role assignments in subscription " + subscription}
+	cleanup := &lockedCleanup{what: "Guard's role assignments in subscription " + subscription}
 	return Step{
-		Title: "Remove Guard's registry role assignments in subscription " + subscription,
-		Why: "They let the agent's identity pull the apps' images and push Guard's patched images. The patched " +
-			"images stay in the registry.",
+		Title: "Remove Guard's role assignments in subscription " + subscription,
+		Why: "They let the agent's identity read this cluster, pull the apps' images and push Guard's patched " +
+			"images. The patched images stay in the registry.",
 		Commands: []string{unassignCommand(subscription, idsAtPlan).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			ids, err := assigned(ctx)

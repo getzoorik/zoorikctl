@@ -5,6 +5,7 @@ import (
 
 	"github.com/getzoorik/zoorikctl/internal/setup"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -16,14 +17,33 @@ func LiveMigrationInstalled(ctx context.Context, target *Target) (bool, error) {
 }
 
 func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, error) {
+	namespace, err := zoorikNamespaceNamed(ctx, target, name)
+	return namespace != nil, err
+}
+
+// LiveMigrationLeftBehind says whether an earlier install's live-migration daemon is here for connect to remove: the
+// chart does not own it.
+func LiveMigrationLeftBehind(ctx context.Context, target *Target, chart bool) (bool, error) {
+	return leftBehind(ctx, target, LiveMigrationNamespace, chart)
+}
+
+func leftBehind(ctx context.Context, target *Target, name string, chart bool) (bool, error) {
+	namespace, err := zoorikNamespaceNamed(ctx, target, name)
+	return namespace != nil && !ChartOwns(namespace, chart), err
+}
+
+// zoorikNamespaceNamed is the namespace when it is here and labelled as Zoorik's, and nil otherwise.
+func zoorikNamespaceNamed(ctx context.Context, target *Target, name string) (*corev1.Namespace, error) {
 	namespace, err := target.Clientset.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false, nil
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case namespace.Labels[PartOfLabelKey] != PartOfLabelValue:
+		return nil, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return namespace.Labels[PartOfLabelKey] == PartOfLabelValue, nil
+	return namespace, nil
 }
 
 func RemoveLiveMigration(ctx context.Context, target *Target) (string, error) {

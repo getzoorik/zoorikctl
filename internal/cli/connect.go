@@ -65,10 +65,10 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
 		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
 	set.BoolVar(&options.Guard, "guard", false,
-		"let Guard also patch flawed images and move pods onto them; needs Guard on in the connect token and "+
-			"--guard-registry")
+		"also let the agent's cloud identity push Guard's patched images to --guard-registry; needs Guard on in "+
+			"the connect token")
 	set.StringVar(&options.GuardRegistry, "guard-registry", "",
-		"the registry Guard pushes patched images to: <name>.azurecr.io[/path] or "+
+		"the registry picked for patched images in the console: <name>.azurecr.io[/path] or "+
 			"<account>.dkr.ecr.<region>.amazonaws.com[/path]")
 	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
 	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
@@ -159,11 +159,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Connect token verified")
-	if options.Guard && !install.Guard {
-		return refusal.New(refusal.CodeUsage, "--guard needs Guard on, and this connect token has Guard off.",
-			"Turn Guard on in the Connect dialog and run its new command with --guard and --guard-registry. "+
-				"Nothing has been applied.")
-	}
 	out.Extra(func() {
 		out.Field("Organization ID", text.OrText(install.OrganizationID,
 			"none yet; one is created when the agent registers"))
@@ -234,12 +229,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := adaptToPlatform(ctx, out, target, docs, options); err != nil {
 		return err
 	}
-	occupant, occupantErr := kube.InspectOccupant(ctx, target)
-	if occupantErr != nil {
-		occupant = kube.Occupant{}
-		out.Warn("The existing agent configuration could not be read, so nothing it holds is kept")
-		out.Detail("Reason: " + text.OneLine(occupantErr.Error()) + ". Pass --cluster-resource-id, " +
-			"--cloud-identity-client-id or --guard with --guard-registry to set them again.")
+	occupant, err := readOccupant(ctx, target)
+	if err != nil {
+		return err
 	}
 	dropped := ""
 	if occupant.Present {
@@ -247,25 +239,24 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		if kept := keptClusterResource(options, occupant); kept != "" {
 			if reason := unkeptReason(kept, identity); reason != "" {
 				out.Warn("The existing install's cluster resource " + reason)
-				dropped = kept
+				if !occupant.Chart() {
+					dropped = kept
+				}
 			} else {
 				setAgentConfig(docs, kube.AgentClusterResourceIDKey, kept)
 				options.ClusterResourceID = kept
 				out.Extra(func() { out.Detail("Cluster resource kept from the existing install: " + kept + ".") })
 			}
 		}
-		if kept := keptGuardRegistry(options, occupant, install.Guard); kept != "" {
-			options.Guard, options.GuardRegistry = true, kept
-			out.Extra(func() { out.Detail("Guard registry kept from the existing install: " + kept + ".") })
-		}
-	} else if occupantErr == nil {
+	} else {
 		out.Success("No existing Zoorik agent found")
 	}
-	if options.Guard {
-		kube.RenderGuardFixing(docs)
-		setAgentConfig(docs, kube.AgentGuardRegistryKey, options.GuardRegistry)
-	} else {
-		docs = kube.WithoutGrant(docs, kube.GuardGrant)
+	docs, guardOn, err := chartSetup(ctx, out, target, occupant, docs, install.Guard)
+	if err != nil {
+		return err
+	}
+	if err := guardFlag(out, options, occupant, guardOn); err != nil {
+		return err
 	}
 	summary := setup.Summarize(docs)
 	out.Extra(func() {
@@ -280,7 +271,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, install.Guard)
+	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn)
 	if err != nil {
 		return err
 	}
@@ -293,6 +284,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		summary = setup.Summarize(docs)
 	}
 	switch {
+	case occupant.Chart():
 	case binding != nil && binding.Annotate:
 		bindCloudIdentity(docs, binding.Identity)
 		options.CloudIdentity = binding.Identity
@@ -305,17 +297,20 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	if cluster := manager.cluster(); cluster != "" && !options.ClusterResourceGiven &&
 		!strings.EqualFold(options.ClusterResourceID, cluster) {
-		setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
-		matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
-		out.Extra(func() {
-			if options.ClusterResourceID != "" {
-				out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
-			} else {
-				out.Detail("Cluster resource set to " + cluster + matched)
-			}
-		})
+		if !occupant.Chart() {
+			setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
+			matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
+			out.Extra(func() {
+				if options.ClusterResourceID != "" {
+					out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
+				} else {
+					out.Detail("Cluster resource set to " + cluster + matched)
+				}
+			})
+		}
 		options.ClusterResourceID = cluster
 	}
+	unbound := occupant.Chart() && chartValues(out, occupant, options, binding)
 	if options.DryRun {
 		warnings.flush()
 		rendered, err := setup.Join(docs)
@@ -326,16 +321,16 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		out.Info("Nothing was changed on your cluster or in your cloud. The agent setup follows, adapted to " +
 			"this cluster.")
 		out.Detail("After applying, a connect deletes every ClusterRole, ClusterRoleBinding, Role and " +
-			"RoleBinding labelled " + kube.PartOfSelector() + " that this setup does not contain, then " +
-			"every such ValidatingAdmissionPolicy and binding, and every such Service, ConfigMap, DaemonSet " +
-			"and CustomResourceDefinition it does not contain. `" + kube.ListGrantsCommand(target) + "`, `" +
+			"RoleBinding labelled " + kube.PartOfSelector() + " that this setup does not contain and the agent's " +
+			"chart does not own, then every such ValidatingAdmissionPolicy and binding, and every such Service, " +
+			"ConfigMap, DaemonSet and CustomResourceDefinition. `" + kube.ListGrantsCommand(target) + "`, `" +
 			kube.ListPoliciesCommand(target) + "` and `" + kube.ListObjectsCommand(target) +
 			"` list the ones on your cluster now.")
 		out.Blank()
 		out.Raw(strings.TrimRight(rendered, "\n"))
 		return nil
 	}
-	if binding != nil && !binding.Annotate && occupant.CloudIdentityClientID != "" {
+	if binding != nil && !binding.Annotate && occupant.CloudIdentityClientID != "" && !occupant.Chart() {
 		if err := kube.RemoveCloudIdentityAnnotations(ctx, target); err != nil {
 			return refusal.Wrap(refusal.CodeApply, err,
 				"The existing install's cloud identity could not be removed from its service account.",
@@ -386,14 +381,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	} else if cleared {
 		out.Detail("Removed the leaving mark an earlier disconnect left, so Hibernation can run again.")
 	}
-	pruned := pruneStaleGrants(ctx, out, target, docs)
-	pruneStaleObjects(ctx, out, target, docs)
-	if !install.Guard && pruned {
-		removeStaleGuard(ctx, out, target)
+	pruned := pruneStaleGrants(ctx, out, target, docs, occupant.Chart())
+	pruneStaleObjects(ctx, out, target, docs, occupant.Chart())
+	if !guardOn && pruned {
+		removeStaleGuard(ctx, out, target, occupant.Chart())
 	}
 	if !liveMigration {
 		if pruned {
-			removeStaleLiveMigration(ctx, out, target)
+			removeStaleLiveMigration(ctx, out, target, occupant.Chart())
 		} else {
 			out.Warn("The live-migration daemon from an earlier install was left in place")
 			out.Detail("Its admission policies could not all be removed first, and removing its " +
@@ -412,7 +407,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
-	if binding != nil {
+	if binding != nil && !occupant.Chart() {
 		if err := ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
@@ -444,7 +439,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	manager.finish(ctx, out, target, install.ExpiresAt)
 	warnings.flush()
 
-	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished)
+	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished || unbound)
 	printLeftovers(out, manager.leftovers())
 	return nil
 }
@@ -459,8 +454,8 @@ func (m *nodeManager) cluster() string {
 }
 
 func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
-	installed []setup.Document) bool {
-	stale, err := kube.StaleGrants(ctx, target, installed)
+	installed []setup.Document, chart bool) bool {
+	stale, err := kube.StaleGrants(ctx, target, installed, chart)
 	if err != nil {
 		out.Warn("Grants from an earlier install could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + kube.ListGrantsCommand(target) +
@@ -470,7 +465,7 @@ func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
 	if !removeStale(ctx, out, target, stale, "grant(s)") {
 		return false
 	}
-	policies, err := kube.StaleAdmissionPolicies(ctx, target, installed)
+	policies, err := kube.StaleAdmissionPolicies(ctx, target, installed, chart)
 	if err != nil {
 		out.Warn("Admission policies from an earlier install could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + kube.ListPoliciesCommand(target) +
@@ -481,8 +476,8 @@ func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
 }
 
 func pruneStaleObjects(ctx context.Context, out *ui.Printer, target *kube.Target,
-	installed []setup.Document) {
-	stale, err := kube.StaleObjects(ctx, target, installed)
+	installed []setup.Document, chart bool) {
+	stale, err := kube.StaleObjects(ctx, target, installed, chart)
 	if err != nil {
 		out.Warn("Objects from an earlier install could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + kube.ListObjectsCommand(target) +
@@ -705,8 +700,8 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 		"until they are replaced, so remove these only after those pods are gone.")
 }
 
-func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target) {
-	installed, err := kube.LiveMigrationInstalled(ctx, target)
+func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
+	installed, err := kube.LiveMigrationLeftBehind(ctx, target, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+
@@ -946,13 +941,6 @@ func keptClusterResource(options *connectOptions, occupant kube.Occupant) string
 		return ""
 	}
 	return occupant.ClusterResourceID
-}
-
-func keptGuardRegistry(options *connectOptions, occupant kube.Occupant, guard bool) string {
-	if options.Guard || !guard {
-		return ""
-	}
-	return occupant.GuardRegistry
 }
 
 func keptCloudIdentity(options *connectOptions, occupant kube.Occupant) string {

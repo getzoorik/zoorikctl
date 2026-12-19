@@ -290,6 +290,35 @@ func checkSteps(ctx context.Context, out *ui.Printer, plan *cloud.Plan) error {
 	return nil
 }
 
+// checkHeld reads which rights of a Terraform module's identity or role are missing. Connect changes none of them.
+func checkHeld(ctx context.Context, plan cloud.Plan) ([]cloud.Held, error) {
+	var lacking []cloud.Held
+	for _, held := range plan.Held {
+		in, err := held.Check(ctx)
+		if err != nil {
+			return nil, refusal.Wrap(refusal.CodePermission, err,
+				"Checking "+held.What+" failed: "+text.OneLine(err.Error()),
+				"Check that "+plan.Credential+" may read this cluster's resources, and run this again. Nothing "+
+					"has been changed.")
+		}
+		if !in {
+			lacking = append(lacking, held)
+		}
+	}
+	return lacking, nil
+}
+
+// printLacking names each right the Terraform module's identity or role lacks, and how the module adds it.
+func printLacking(out *ui.Printer, plan cloud.Plan, lacking []cloud.Held) {
+	if len(lacking) == 0 {
+		return
+	}
+	out.Warn(plan.Module + " was made by Terraform, so zoorikctl changes none of its rights, and it lacks these:")
+	for _, held := range lacking {
+		out.Item(held.What + ": " + held.Fix)
+	}
+}
+
 func applySteps(ctx context.Context, out *ui.Printer, plan cloud.Plan, pending []cloud.Step) error {
 	for index, step := range pending {
 		label := fmt.Sprintf("[%d/%d] %s", index+1, len(pending), step.Title)
