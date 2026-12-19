@@ -18,8 +18,8 @@ import (
 const connectAgain = "Run zoorikctl cluster connect again once this is fixed."
 
 // nodeManager carries the connect token's Node optimization choice from the plan to the switch-off of the built-in
-// pools. answer is empty when the plan could not be read: then no record is written and nothing changes in the cloud.
-// lacking is set when a Terraform module's identity lacks a right connect leaves to the module.
+// pools. answer is empty when the plan could not be read, or the Terraform module's identity lacks a right: then no
+// record is written and nothing changes in the cloud.
 type nodeManager struct {
 	plan       cloud.Plan
 	grant      cloud.NodeDeletion
@@ -27,7 +27,6 @@ type nodeManager struct {
 	grantKept  bool
 	binding    *cloud.Binding
 	unfinished bool
-	lacking    bool
 }
 
 func askNodeManager(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
@@ -81,22 +80,9 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 		printNotes(out, plan.Notes)
 		return manager, manager.unread(ctx, out, target, planBlocked(*plan))
 	}
-	var lacking []cloud.Held
 	if options.CloudIdentity == "" {
 		manager.grant = planNodeDeletion(ctx, out, target, identity, resource, kept, occupant.CloudIdentityClientID)
-		out.Extra(func() {
-			for _, line := range manager.grant.Found {
-				out.Dim(line)
-			}
-		})
-		if len(manager.grant.Blockers) > 0 {
-			printNotes(out, manager.grant.Notes)
-			return manager, manager.unread(ctx, out, target, planBlocked(manager.grant.Plan))
-		}
-		if err := checkSteps(ctx, out, &manager.grant.Plan); err != nil {
-			return manager, manager.unread(ctx, out, target, err)
-		}
-		if lacking, err = checkHeld(ctx, manager.grant.Plan); err != nil {
+		if err := manager.checkGrant(ctx, out); err != nil {
 			return manager, manager.unread(ctx, out, target, err)
 		}
 	}
@@ -121,7 +107,6 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	}
 	all := cloud.Plan{Credential: plan.Credential, Steps: steps}
 	printSetupPlan(out, all)
-	printLacking(out, manager.grant.Plan, lacking)
 	manager.printPinned(out, pinned)
 	if options.DryRun {
 		manager.grantKept = true
@@ -138,13 +123,35 @@ func askNodeManager(ctx context.Context, s *session, target *kube.Target, identi
 	if manager.binding, err = bindNodeDeletion(ctx, manager.grant); err != nil {
 		return manager, err
 	}
-	if manager.lacking = len(lacking) > 0; !manager.lacking {
-		out.Success("Zoorik may now run the machines in " + name + ".")
-	}
+	out.Success("Zoorik may now run the machines in " + name + ".")
 	if manager.binding != nil {
 		out.Extra(func() { out.Detail("Through " + manager.binding.Via + ": " + manager.binding.Identity + ".") })
 	}
 	return manager, nil
+}
+
+// checkGrant checks what the cloud permission's plan finds in place. A Terraform module's identity that lacks a right
+// stops the machines' hand-over, as a plan that cannot be read does: zoorikctl changes none of its rights.
+func (m *nodeManager) checkGrant(ctx context.Context, out *ui.Printer) error {
+	out.Extra(func() {
+		for _, line := range m.grant.Found {
+			out.Dim(line)
+		}
+	})
+	if len(m.grant.Blockers) > 0 {
+		printNotes(out, m.grant.Notes)
+		return planBlocked(m.grant.Plan)
+	}
+	if err := checkSteps(ctx, out, &m.grant.Plan); err != nil {
+		return err
+	}
+	lacking, err := checkHeld(ctx, m.grant.Plan)
+	if err != nil || len(lacking) == 0 {
+		return err
+	}
+	printLacking(out, m.grant.Plan, lacking)
+	return refusal.New(refusal.CodeApply, "the Terraform module's identity "+m.grant.Module+" lacks the rights "+
+		"listed above", "Make those changes in the Terraform module.")
 }
 
 // leftovers lists the old Zoorik access that a delete lock kept connect from removing.

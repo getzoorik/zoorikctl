@@ -82,6 +82,9 @@ func TestChartOwnsWhatCarriesHelmsMetadataOrWhatZoorikctlNeverApplied(t *testing
 		"annotated by Helm":            {zoorikLabels, chartAnnotations, nil, true, true},
 		"applied by EKS for an add-on": {zoorikLabels, nil, byEKS, false, true},
 		"applied by zoorikctl":         {zoorikLabels, nil, byZoorikctl, false, false},
+		"applied by EKS, restarted by zoorikctl": {zoorikLabels, nil, []metav1.ManagedFieldsEntry{
+			{Manager: "eks", Operation: metav1.ManagedFieldsOperationApply},
+			{Manager: FieldManager, Operation: metav1.ManagedFieldsOperationUpdate}}, false, true},
 		"labelled managed-by zoorikctl": {map[string]string{ManagedByLabelKey: FieldManager}, nil, byZoorikctl,
 			false, false},
 	} {
@@ -95,28 +98,21 @@ func TestChartOwnsWhatCarriesHelmsMetadataOrWhatZoorikctlNeverApplied(t *testing
 	}
 }
 
-func TestWithoutChartOwnedLeavesTheChartsObjectsToIt(t *testing.T) {
-	rbac, admission := rbacGroup+"/v1", admissionRegistrationGroup+"/v1"
+func TestInClusterListsTheObjectsThatAreThere(t *testing.T) {
+	rbac := rbacGroup + "/v1"
 	target := chartTarget(nil,
-		object("v1", kindConfigMap, AgentNamespace, AgentConfigMap, zoorikLabels, chartAnnotations, byZoorikctl...),
-		object("v1", kindConfigMap, AgentNamespace, "zoorik-agent-env", zoorikLabels, nil, byEKS...),
-		object(rbac, kindClusterRole, "", "zoorik-agent-node-manager", zoorikLabels, nil, byZoorikctl...),
-		object(admission, validatingPolicyKind, "", GuardPodsPolicy, chartLabels, nil))
+		object("v1", kindConfigMap, AgentNamespace, AgentConfigMap, zoorikLabels, chartAnnotations),
+		object(rbac, kindClusterRole, "", "zoorik-agent-node-manager", zoorikLabels, nil, byZoorikctl...))
 	docs := []setup.Document{
 		object("v1", kindConfigMap, AgentNamespace, AgentConfigMap, zoorikLabels, nil),
-		object("v1", kindConfigMap, AgentNamespace, "zoorik-agent-env", zoorikLabels, nil),
 		object(rbac, kindClusterRole, "", "zoorik-agent-node-manager", zoorikLabels, nil),
 		object(rbac, kindClusterRole, "", "zoorik-agent-new", zoorikLabels, nil),
-		object(admission, validatingPolicyKind, "", GuardPodsPolicy, zoorikLabels, nil),
 		object("example.com/v1", "Widget", "", "widget", nil, nil),
 	}
-	kept, err := WithoutChartOwned(context.Background(), target, docs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"zoorik-agent-node-manager", "zoorik-agent-new", "widget"}; !reflect.DeepEqual(namesOf(kept),
-		want) {
-		t.Fatalf("kept %v, want %v", namesOf(kept), want)
+	present, err := InCluster(context.Background(), target, docs)
+	if want := []string{AgentConfigMap, "zoorik-agent-node-manager"}; err != nil || !reflect.DeepEqual(
+		namesOf(present), want) {
+		t.Fatalf("in the cluster %v, %v; want %v", namesOf(present), err, want)
 	}
 }
 

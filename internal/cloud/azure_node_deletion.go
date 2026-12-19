@@ -300,8 +300,9 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		plan.Steps, plan.Held = agent.steps, agent.held
 		agent.grant(&plan, roleAssignmentStep(runner, cluster, chosen, identityShow), "node removal: \""+
 			nodeManagerRole+"\" on "+cluster.Name, moduleApply)
-		agent.grant(&plan, offerReaderSteps(runner, cluster, chosen, identityShow, nil)[1], "machine offers: \""+
-			offerReaderRole+"\" on subscription "+subscription, moduleApply)
+		agent.grant(&plan, offerReaderAssignmentStep(runner, cluster, chosen, identityShow, func() string {
+			return ""
+		}), "machine offers: \""+offerReaderRole+"\" on subscription "+subscription, moduleApply)
 		return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 	}
 
@@ -1084,10 +1085,10 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 	}
 }
 
+// offerReaderSteps defines "Zoorik Machine Offer Reader v2" in the subscription and assigns it there to the identity.
 func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
 	extended *roleDefinition) []Step {
 	subscription := cluster.Subscription
-	scope := "/subscriptions/" + subscription
 	ready := func(ctx context.Context) (bool, error) {
 		return customRoleReady(ctx, runner, subscription, offerReaderRole, offerReaderActions)
 	}
@@ -1099,16 +1100,7 @@ func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity
 		define = Cmd(azureCLI, "role", "definition", "update", "--role-definition",
 			offerReader.extension(*extended, subscription), "-o", "none")
 	}
-	assign := func(principal, role string) Command {
-		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
-			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
-			role, "--scope", scope, "-o", "none")
-	}
-	principal := principalOf(runner, identityShow)
-	lookupRole := rememberRole(func(ctx context.Context) (string, error) {
-		return offerReader.id(ctx, runner, subscription)
-	})
-	undefined, unassigned := "", ""
+	undefined := ""
 	return []Step{
 		{
 			Title:    title,
@@ -1146,55 +1138,76 @@ func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity
 			},
 			Kept: func() string { return undefined },
 		},
-		{
-			Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
-			Why:   offerReaderAssignWhy,
-			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-				offerReaderRole).String()},
-			Check: func(ctx context.Context) (bool, error) {
-				role, err := lookupRole(ctx)
-				if err != nil || role == "" {
-					return false, err
-				}
-				id, err := principal(ctx)
-				if err != nil || id == "" {
-					return false, err
-				}
-				held, err := holdsRole(ctx, runner, subscription, scope, role, id)
-				if stderrHas(err, "AuthorizationFailed") {
-					return false, nil
-				}
-				return held, err
-			},
-			Apply: func(ctx context.Context, note func(string)) error {
-				if undefined != "" {
-					unassigned = "not granted, as the role above is not defined"
-					return nil
-				}
-				id, err := principal(ctx)
-				if err != nil {
-					return err
-				}
-				if id == "" {
-					return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
-				}
-				note("assigning; Azure can take a few minutes to see a new identity or role")
-				done, err := assignWhenListed(ctx, runner, lookupRole, func(role string) Command { return assign(id, role) })
-				if stderrHas(err, "AuthorizationFailed") {
-					unassigned = "not granted, as your sign-in may not assign \"" + offerReaderRole +
-						"\" on subscription " + subscription + "; " + offersLeft
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if !done {
-					return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
-				}
-				return nil
-			},
-			Kept: func() string { return unassigned },
+		offerReaderAssignmentStep(runner, cluster, chosen, identityShow, func() string { return undefined }),
+	}
+}
+
+// offerReaderAssignmentStep assigns "Zoorik Machine Offer Reader v2" on the subscription to the identity. undefined
+// says why the role could not be defined, when it could not.
+func offerReaderAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
+	undefined func() string) Step {
+	subscription := cluster.Subscription
+	scope := "/subscriptions/" + subscription
+	assign := func(principal, role string) Command {
+		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
+			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
+			role, "--scope", scope, "-o", "none")
+	}
+	principal := principalOf(runner, identityShow)
+	lookupRole := rememberRole(func(ctx context.Context) (string, error) {
+		return offerReader.id(ctx, runner, subscription)
+	})
+	unassigned := ""
+	return Step{
+		Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
+		Why:   offerReaderAssignWhy,
+		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
+			offerReaderRole).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			role, err := lookupRole(ctx)
+			if err != nil || role == "" {
+				return false, err
+			}
+			id, err := principal(ctx)
+			if err != nil || id == "" {
+				return false, err
+			}
+			held, err := holdsRole(ctx, runner, subscription, scope, role, id)
+			if stderrHas(err, "AuthorizationFailed") {
+				return false, nil
+			}
+			return held, err
 		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			if undefined() != "" {
+				unassigned = "not granted, as the role above is not defined"
+				return nil
+			}
+			id, err := principal(ctx)
+			if err != nil {
+				return err
+			}
+			if id == "" {
+				return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
+			}
+			note("assigning; Azure can take a few minutes to see a new identity or role")
+			done, err := assignWhenListed(ctx, runner, lookupRole, func(role string) Command {
+				return assign(id, role)
+			})
+			if stderrHas(err, "AuthorizationFailed") {
+				unassigned = "not granted, as your sign-in may not assign \"" + offerReaderRole +
+					"\" on subscription " + subscription + "; " + offersLeft
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !done {
+				return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
+			}
+			return nil
+		},
+		Kept: func() string { return unassigned },
 	}
 }
 

@@ -222,11 +222,18 @@ CONNECT
   switches decide what it actually does. Every object is applied as rendered.
   On an agent the coral-agent chart installed (with Helm, Terraform, the AKS app or the EKS add-on:
   the agent container's CORAL_AGENT_INSTALLED_BY names the route, or Helm's metadata is on its
-  objects), connect applies none of the objects the chart owns, and Guard is as the chart installs
-  it, whatever the connect token says. The chart owns an object that carries Helm's metadata or
-  that zoorikctl never applied. On AKS, when the chart's service account names another identity
-  than the one connect sets up, connect prints the chart value to set,
-  serviceAccount.azureClientId=<client id>; the agent restarts once when the chart takes it.
+  objects), connect applies only the node-manager grant, which the chart does not ship, and changes
+  and deletes no object the chart owns: one with Helm's metadata, or one zoorikctl never applied.
+  Guard is as the chart installs it, whatever the connect token says, and --guard is set aside
+  when the chart has Guard off. --cluster-resource-id, --cloud-identity-client-id and
+  --webhook-host-network are the chart's own values there. When the agent's service account names
+  another identity, or the agent another cluster resource, than the ones connect finds, connect
+  prints what to set, the way the route takes it: serviceAccount.azureClientId=<client id> and
+  clusterResourceId=<id> as chart values (on Terraform, in the module's chart install), the managed
+  identity in the AKS app's form, or the EKS add-on's service account role; on EKS, when EKS Pod
+  Identity hands the agent its role and the service account still names an IRSA role, the
+  eks.amazonaws.com/role-arn annotation to take out (on the EKS add-on, the role to clear). The
+  agent restarts once when it takes the change.
   Before applying, it reads the cluster and adapts the install: it refuses Kubernetes older than
   1.30 and a cluster whose nodes are all neither amd64 nor arm64; on OpenShift it leaves the pods'
   user and group to OpenShift; and it sizes the agent's and the webhook's memory by the cluster's pod
@@ -466,8 +473,10 @@ GRANT-NODE-MANAGER
   <cluster>, with <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed
   agent (the azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its
   service account; EKS Pod Identity needs neither) and restarts the agent so its credentials are
-  injected. On EKS it writes Karpenter's role to the connect record as provisionerRole. Running it
-  again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
+  injected. On an agent the coral-agent chart installed it changes nothing in the cluster but the
+  connect record, and prints the identity and cluster resource to set, as connect does. On EKS it
+  writes Karpenter's role to the connect record as provisionerRole. Running it again changes
+  nothing. A local cluster has no machine to remove, so nothing is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.

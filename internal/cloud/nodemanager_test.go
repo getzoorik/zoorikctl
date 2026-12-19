@@ -672,20 +672,17 @@ func TestPlanNodeDeletionEKSLeavesATerraformRoleAndNamesWhatItMisses(t *testing.
 		t.Run(name, func(t *testing.T) {
 			input := eksAgentRole(t, createdByTerraform, test.policy)
 			input.Target.Clientset = fake.NewSimpleClientset(test.karpenter...)
-			grant := PlanNodeDeletionEKS(context.Background(), &Runner{}, input)
+			var ran []string
+			runner := &Runner{OnRun: func(command Command) { ran = append(ran, command.String()) }}
+			grant := PlanNodeDeletionEKS(context.Background(), runner, input)
 			if len(grant.Blockers) > 0 {
 				t.Fatalf("blocked: %+v", grant.Blockers)
 			}
-			for _, step := range grant.Steps {
-				for _, command := range step.Commands {
-					if strings.Contains(command, "put-role-policy") ||
-						strings.Contains(command, "pod-identity-association") {
-						t.Fatalf("connect changes the module's role: %s", command)
-					}
-				}
-			}
 			if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("lacking %v, want %v", got, test.want)
+			}
+			if writes := moduleWrites(append(planned(grant.Steps), ran...)); len(writes) > 0 {
+				t.Fatalf("connect changes the module's role: %v", writes)
 			}
 		})
 	}

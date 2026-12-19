@@ -100,12 +100,9 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 		out.Success("A local cluster: Zoorik runs no machine there, so there is nothing to grant")
 		return nil
 	}
-	occupant, err := kube.InspectOccupant(ctx, target)
+	occupant, err := readOccupant(ctx, target)
 	if err != nil {
-		return refusal.Wrap(refusal.CodePermission, err, "The installed agent's configuration could not be read.",
-			"Run this again once your credentials may read "+kube.AgentNamespace+"/"+kube.AgentConfigMap+
-				" and the service account "+kube.AgentNamespace+"/"+kube.AgentServiceAccount+". Nothing has been "+
-				"changed.")
+		return err
 	}
 	if !occupant.Present {
 		return refusal.New(refusal.CodeWrongCluster, "The Zoorik agent is not installed on "+target.ContextName+".",
@@ -125,12 +122,15 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	}
 
 	out.Section("Bind The Agent")
-	restart, err := bindInstalledAgent(ctx, out, target, occupant, *binding, plan.Cluster)
-	if err != nil {
-		return err
-	}
-	if err := ensureCredentialsInjected(ctx, out, target, *binding, restart, agentWait, later); err != nil {
-		return err
+	unset := occupant.Chart() && chartBinding(out, occupant, *binding, plan.Cluster)
+	if !occupant.Chart() {
+		restart, err := bindInstalledAgent(ctx, out, target, occupant, *binding, plan.Cluster)
+		if err != nil {
+			return err
+		}
+		if err := ensureCredentialsInjected(ctx, out, target, *binding, restart, agentWait, later); err != nil {
+			return err
+		}
 	}
 	if role := plan.ProvisionerRole(); role != "" {
 		noted, err := kube.NoteProvisionerRole(ctx, target, role)
@@ -146,10 +146,29 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	out.Blank()
+	if unset {
+		out.Info("Zoorik reads the pools and removes machines in " + plan.Cluster + " once the agent runs with the " +
+			"values above.")
+		return nil
+	}
 	out.Success("Zoorik may now read the pools and remove machines in " + plan.Cluster + ".")
 	out.Paragraph("", "The agent reports the grant on its next capability probe, within a few minutes. Running this "+
 		"again changes nothing.")
 	return nil
+}
+
+// readOccupant reads the agent install already on the cluster, refusing to go on when it cannot be read: whether the
+// coral-agent chart installed the agent decides what may be applied.
+func readOccupant(ctx context.Context, target *kube.Target) (kube.Occupant, error) {
+	occupant, err := kube.InspectOccupant(ctx, target)
+	if err != nil {
+		return kube.Occupant{}, refusal.Wrap(refusal.CodePermission, err,
+			"The installed agent's configuration could not be read.", "Run this again once your credentials may "+
+				"read "+kube.AgentNamespace+"/"+kube.AgentConfigMap+", the service account "+kube.AgentNamespace+
+				"/"+kube.AgentServiceAccount+" and the Deployment "+kube.AgentNamespace+"/"+kube.AgentWorkload+
+				". Nothing has been applied or changed.")
+	}
+	return occupant, nil
 }
 
 func planNodeDeletion(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,

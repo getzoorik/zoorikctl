@@ -159,11 +159,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Connect token verified")
-	if options.Guard && !install.Guard {
-		return refusal.New(refusal.CodeUsage, "--guard needs Guard on, and this connect token has Guard off.",
-			"Turn Guard on in the Connect dialog and run its new command with --guard and --guard-registry. "+
-				"Nothing has been applied.")
-	}
 	out.Extra(func() {
 		out.Field("Organization ID", text.OrText(install.OrganizationID,
 			"none yet; one is created when the agent registers"))
@@ -234,12 +229,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := adaptToPlatform(ctx, out, target, docs, options); err != nil {
 		return err
 	}
-	occupant, occupantErr := kube.InspectOccupant(ctx, target)
-	if occupantErr != nil {
-		occupant = kube.Occupant{}
-		out.Warn("The existing agent configuration could not be read, so nothing it holds is kept")
-		out.Detail("Reason: " + text.OneLine(occupantErr.Error()) + ". Pass --cluster-resource-id or " +
-			"--cloud-identity-client-id to set them again.")
+	occupant, err := readOccupant(ctx, target)
+	if err != nil {
+		return err
 	}
 	dropped := ""
 	if occupant.Present {
@@ -247,9 +239,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		if kept := keptClusterResource(options, occupant); kept != "" {
 			if reason := unkeptReason(kept, identity); reason != "" {
 				out.Warn("The existing install's cluster resource " + reason)
-				if occupant.Chart() {
-					out.Detail("It is the chart value clusterResourceId: set it to this cluster's id.")
-				} else {
+				if !occupant.Chart() {
 					dropped = kept
 				}
 			} else {
@@ -258,11 +248,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 				out.Extra(func() { out.Detail("Cluster resource kept from the existing install: " + kept + ".") })
 			}
 		}
-	} else if occupantErr == nil {
+	} else {
 		out.Success("No existing Zoorik agent found")
 	}
 	docs, guardOn, err := chartSetup(ctx, out, target, occupant, docs, install.Guard)
 	if err != nil {
+		return err
+	}
+	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
 	summary := setup.Summarize(docs)
@@ -290,10 +283,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		docs = kube.WithoutGrant(docs, kube.NodeManagerGrant)
 		summary = setup.Summarize(docs)
 	}
-	unbound := false
 	switch {
-	case binding != nil && occupant.Chart():
-		unbound = chartIdentity(out, occupant, *binding)
+	case occupant.Chart():
 	case binding != nil && binding.Annotate:
 		bindCloudIdentity(docs, binding.Identity)
 		options.CloudIdentity = binding.Identity
@@ -306,17 +297,20 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	if cluster := manager.cluster(); cluster != "" && !options.ClusterResourceGiven &&
 		!strings.EqualFold(options.ClusterResourceID, cluster) {
-		setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
-		matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
-		out.Extra(func() {
-			if options.ClusterResourceID != "" {
-				out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
-			} else {
-				out.Detail("Cluster resource set to " + cluster + matched)
-			}
-		})
+		if !occupant.Chart() {
+			setAgentConfig(docs, kube.AgentClusterResourceIDKey, cluster)
+			matched := ", the cluster your " + providerName(identity.Cloud) + " sign-in matched."
+			out.Extra(func() {
+				if options.ClusterResourceID != "" {
+					out.Detail("Cluster resource " + options.ClusterResourceID + " replaced by " + cluster + matched)
+				} else {
+					out.Detail("Cluster resource set to " + cluster + matched)
+				}
+			})
+		}
 		options.ClusterResourceID = cluster
 	}
+	unbound := occupant.Chart() && chartValues(out, occupant, options, binding)
 	if options.DryRun {
 		warnings.flush()
 		rendered, err := setup.Join(docs)
@@ -413,7 +407,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
-	if binding != nil && !unbound {
+	if binding != nil && !occupant.Chart() {
 		if err := ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
@@ -445,8 +439,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	manager.finish(ctx, out, target, install.ExpiresAt)
 	warnings.flush()
 
-	printComplete(out, options, target, summary, status, manager.unfinished || manager.lacking || guard.unfinished ||
-		unbound)
+	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished || unbound)
 	printLeftovers(out, manager.leftovers())
 	return nil
 }

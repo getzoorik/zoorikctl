@@ -92,9 +92,14 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
 
 On an agent installed from the `coral-agent` chart (with Helm, Terraform, the AKS app or the EKS
-add-on), `connect` applies and deletes none of the objects the chart owns, and Guard is as the chart
-installs it. On AKS, when the chart's service account names another identity than the one `connect`
-sets up, it prints the chart value to set, `serviceAccount.azureClientId=<client id>`.
+add-on), `connect` applies only the node-manager grant, which the chart does not ship, changes and
+deletes none of the objects the chart owns, and Guard is as the chart installs it. When the agent's
+service account names another identity, or the agent another cluster resource, than the ones
+`connect` finds, it prints what to set, the way the route takes it: `serviceAccount.azureClientId`
+and `clusterResourceId` as chart values, the managed identity in the AKS app's form, or the EKS
+add-on's service account role. On EKS, when EKS Pod Identity hands the agent its role and the
+service account still names an IRSA role, it says to take the `eks.amazonaws.com/role-arn`
+annotation out (on the EKS add-on, to clear the add-on's role).
 
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from

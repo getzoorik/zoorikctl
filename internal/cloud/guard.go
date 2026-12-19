@@ -422,17 +422,20 @@ func scopeAssignments(ctx context.Context, runner *Runner, subscription, scope, 
 	return ids, nil
 }
 
-// guardAssignmentsIn lists the AcrPull, AcrPush and "Zoorik Cluster Reader v1" assignments described as Guard's for
-// this cluster in the subscription.
+// guardAssignmentsIn lists the AcrPull and AcrPush assignments described as Guard's for this cluster in the
+// subscription and, in the cluster's own subscription, where its one cluster read is, the "Zoorik Cluster Reader v1"
+// assignment.
 func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string) ([]string,
 	error) {
 	roles := []string{acrPullRole, acrPushRole}
-	readers, err := customRoles(ctx, runner, subscription, clusterReaderRole)
-	if err != nil {
-		return nil, err
-	}
-	for _, reader := range readers {
-		roles = append(roles, reader.ID)
+	if strings.EqualFold(subscription, cluster.Subscription) {
+		readers, err := customRoles(ctx, runner, subscription, clusterReaderRole)
+		if err != nil {
+			return nil, err
+		}
+		for _, reader := range readers {
+			roles = append(roles, reader.ID)
+		}
 	}
 	var ids []string
 	for _, role := range roles {

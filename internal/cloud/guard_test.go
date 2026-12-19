@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -274,6 +275,31 @@ esac`)
 	}
 }
 
+// moduleWrites lists the commands, planned or run, that would change a Terraform module's identity or role: an Azure
+// identity, credential, role or assignment, an IAM role, its policies or tags, or an EKS Pod Identity association.
+func moduleWrites(commands []string) []string {
+	changes := []string{"identity create", "federated-credential create", "federated-credential update",
+		"role definition create", "role definition update", "role assignment create", "role assignment delete",
+		"iam create-", "iam update-", "iam put-", "iam delete-", "iam tag-", "iam untag-", "iam attach-", "iam detach-",
+		"create-pod-identity-association", "update-pod-identity-association", "delete-pod-identity-association"}
+	var writes []string
+	for _, command := range commands {
+		if slices.ContainsFunc(changes, func(change string) bool { return strings.Contains(command, change) }) {
+			writes = append(writes, command)
+		}
+	}
+	return writes
+}
+
+// planned lists every command the plan's steps would run.
+func planned(steps []Step) []string {
+	var commands []string
+	for _, step := range steps {
+		commands = append(commands, step.Commands...)
+	}
+	return commands
+}
+
 func heldWhats(held []Held) []string {
 	whats := make([]string, 0, len(held))
 	for _, right := range held {
@@ -310,6 +336,7 @@ func terraformAKS(t *testing.T) Input {
 	cluster := AzureCluster{Subscription: subscription, ResourceGroup: "rg", Name: "shop"}
 	registry := "/subscriptions/" + subscription +
 		"/resourceGroups/rg/providers/Microsoft.ContainerRegistry/registries/"
+	nodeManagerJSON := compactJSON(nodeManagerActions)
 	fakeCLI(t, azureCLI, `case "$*" in
 "account show"*) echo '{}' ;;
 "aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
@@ -323,6 +350,9 @@ func terraformAKS(t *testing.T) Input {
 "acr list"*) echo '[{"id":"`+registry+`apps","loginServer":"apps.azurecr.io"},
 {"id":"`+registry+`patched","loginServer":"patched.azurecr.io"}]' ;;
 "role assignment list"*"--role AcrPull "*) echo '[{"scope":"`+registry+`apps","principalId":"agent"}]' ;;
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"def-manager","permissions":[
+{"actions":`+nodeManagerJSON+`}]}]' ;;
+"role assignment list"*"--role def-manager "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
 "role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"def-reader","permissions":[
 {"actions":["Microsoft.ContainerService/managedClusters/read"]}]}]' ;;
 "role assignment list"*"--role def-reader "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
@@ -358,7 +388,9 @@ func TestPlanGuardAKSLeavesATerraformIdentitysRightsAndNamesWhatItLacks(t *testi
 
 func TestPlanNodeDeletionAKSLeavesATerraformIdentitysRights(t *testing.T) {
 	input := terraformAKS(t)
-	grant := PlanNodeDeletionAKS(context.Background(), &Runner{}, input)
+	var ran []string
+	runner := &Runner{OnRun: func(command Command) { ran = append(ran, command.String()) }}
+	grant := PlanNodeDeletionAKS(context.Background(), runner, input)
 	if len(grant.Blockers) > 0 {
 		t.Fatalf("blocked: %+v", grant.Blockers)
 	}
@@ -370,6 +402,14 @@ func TestPlanNodeDeletionAKSLeavesATerraformIdentitysRights(t *testing.T) {
 	if got := heldWhats(grant.Held); !reflect.DeepEqual(got, want) {
 		t.Fatalf("held %v, want %v", got, want)
 	}
+	lacking := []string{`machine offers: "Zoorik Machine Offer Reader v2" on subscription ` +
+		"00000000-0000-0000-0000-000000000000: apply the Terraform module again"}
+	if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, lacking) {
+		t.Fatalf("lacking %v, want %v", got, lacking)
+	}
+	if writes := moduleWrites(append(planned(grant.Steps), ran...)); len(writes) > 0 {
+		t.Fatalf("connect changes the module's identity: %v", writes)
+	}
 }
 
 func TestPlanGuardEKSLeavesATerraformRolesRightsAndNamesWhatItLacks(t *testing.T) {
@@ -378,20 +418,15 @@ func TestPlanGuardEKSLeavesATerraformRolesRightsAndNamesWhatItLacks(t *testing.T
 		`"Action":"ecr:GetAuthorizationToken","Resource":"*"},{"Sid":"ReadAppImages","Effect":"Allow",` +
 		`"Action":["ecr:BatchGetImage"],"Resource":["arn:aws:ecr:eu-west-1:111122223333:repository/*"]}]}`
 	input := eksAgentRole(t, createdByTerraform, before)
-	grant := PlanGuardEKS(context.Background(), &Runner{}, input, Registries{Push: apps + "/team",
+	var ran []string
+	runner := &Runner{OnRun: func(command Command) { ran = append(ran, command.String()) }}
+	grant := PlanGuardEKS(context.Background(), runner, input, Registries{Push: apps + "/team",
 		Images: []string{apps, other, "docker.io"}})
 	if len(grant.Blockers) > 0 {
 		t.Fatalf("blocked: %+v", grant.Blockers)
 	}
 	if grant.Module != "zoorik-agent-shop" {
 		t.Fatalf("module %q", grant.Module)
-	}
-	for _, step := range grant.Steps {
-		for _, command := range step.Commands {
-			if strings.Contains(command, "put-role-policy") || strings.Contains(command, "pod-identity-association") {
-				t.Fatalf("connect changes the module's role: %s", command)
-			}
-		}
 	}
 	want := []string{
 		"cluster read: eks:DescribeCluster on shop: apply the Terraform module again",
@@ -400,5 +435,35 @@ func TestPlanGuardEKSLeavesATerraformRolesRightsAndNamesWhatItLacks(t *testing.T
 	}
 	if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, want) {
 		t.Fatalf("lacking %v, want %v", got, want)
+	}
+	if writes := moduleWrites(append(planned(grant.Steps), ran...)); len(writes) > 0 {
+		t.Fatalf("connect changes the module's role: %v", writes)
+	}
+}
+
+func TestDisconnectRemovesGuardsAssignmentsInEverySubscriptionItCanRead(t *testing.T) {
+	mine := guardDescription(testAKS)
+	fakeCLI(t, azureCLI, `case "$*" in
+"account list"*) echo '[{"id":"sub","tenantId":"t","state":"Enabled"},
+{"id":"other","tenantId":"t","state":"Enabled"}]' ;;
+"role definition list"*"--subscription other "*) exit 1 ;;
+"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"def-reader"}]' ;;
+"role assignment list"*"--subscription sub "*"--role def-reader "*) echo '[{"id":"read-mine",
+"description":"`+mine+`"}]' ;;
+"role assignment list"*"--subscription other "*"--role AcrPull "*) echo '[{"id":"pull-other",
+"description":"`+mine+`"}]' ;;
+*) echo '[]' ;;
+esac`)
+	var plan Plan
+	if !planGuardCleanupAKS(context.Background(), &Runner{}, &plan, testAKS) {
+		t.Fatalf("blocked: %+v", plan.Blockers)
+	}
+	want := []string{"Remove Guard's role assignments in subscription sub",
+		"Remove Guard's role assignments in subscription other"}
+	if got := titlesOf(plan.Steps); !reflect.DeepEqual(got, want) {
+		t.Fatalf("steps = %v, want %v", got, want)
+	}
+	if command := plan.Steps[1].Commands[0]; !strings.Contains(command, "--ids pull-other -o none") {
+		t.Fatalf("command = %s", command)
 	}
 }

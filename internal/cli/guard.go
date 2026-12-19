@@ -17,6 +17,22 @@ type guardGrant struct {
 	unfinished bool
 }
 
+// guardFlag refuses --guard where Guard is off: in the connect token, or, on an agent the chart installed, in the
+// chart, where connect sets the flag aside and says why.
+func guardFlag(out *ui.Printer, options *connectOptions, occupant kube.Occupant, guard bool) error {
+	switch {
+	case !options.Guard || guard:
+		return nil
+	case occupant.Chart():
+		out.Warn("--guard is set aside: the agent's chart has Guard off, so Guard gets no push access")
+		options.Guard, options.GuardRegistry = false, ""
+		return nil
+	}
+	return refusal.New(refusal.CodeUsage, "--guard needs Guard on, and this connect token has Guard off.",
+		"Turn Guard on in the Connect dialog and run its new command with --guard and --guard-registry. "+
+			"Nothing has been applied.")
+}
+
 func askGuard(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
 	occupant kube.Occupant, options *connectOptions, manager *nodeManager, guard bool) (*guardGrant, error) {
 	g := &guardGrant{}

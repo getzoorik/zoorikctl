@@ -217,6 +217,9 @@ func TestWithoutGrant(t *testing.T) {
 			t.Fatalf("without %v kept %v", test.grants, names)
 		}
 	}
+	if names := namesOf(OnlyGrant(docs, NodeManagerGrant)); !reflect.DeepEqual(names, []string{"manager"}) {
+		t.Fatalf("only %s kept %v", NodeManagerGrant, names)
+	}
 }
 
 func pod(name string, phase corev1.PodPhase, selector map[string]string, terms ...corev1.NodeSelectorTerm) *corev1.Pod {

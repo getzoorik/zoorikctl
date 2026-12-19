@@ -3,9 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,8 +17,12 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/ui"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestConnectGuardNeedsARegistry(t *testing.T) {
@@ -105,22 +108,46 @@ esac`), 0o755); err != nil {
 	}
 }
 
-func TestConnectRefusesGuardFlagWhenTheTokenHasGuardOff(t *testing.T) {
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"setup":"kind: Namespace"}`))
-	}))
-	defer control.Close()
-	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-	if err := os.WriteFile(kubeconfig, []byte(`{"apiVersion":"v1","kind":"Config","current-context":"shop",`+
-		`"contexts":[{"name":"shop","context":{"cluster":"shop","user":"me"}}],"users":[{"name":"me","user":{}}],`+
-		`"clusters":[{"name":"shop","cluster":{"server":"https://127.0.0.1:1"}}]}`), 0o600); err != nil {
-		t.Fatal(err)
+func TestGuardFlagFollowsTheTokenOrTheChart(t *testing.T) {
+	for name, test := range map[string]struct {
+		route   string
+		guard   bool
+		refused bool
+		kept    bool
+		printed string
+	}{
+		"zoorikctl's install, the token's Guard off": {"", false, true, true, ""},
+		"zoorikctl's install, the token's Guard on":  {"", true, false, true, ""},
+		"the chart's Guard off": {"helm", false, false, false,
+			"--guard is set aside: the agent's chart has Guard off, so Guard gets no push access"},
+		"the chart's Guard on": {"eks-addon", true, false, true, ""},
+	} {
+		options := &connectOptions{Guard: true, GuardRegistry: "apps.azurecr.io"}
+		var printed bytes.Buffer
+		err := guardFlag(ui.New(&printed), options, kube.Occupant{Present: true, Route: test.route}, test.guard)
+		if refused := refusal.ExitCode(err) == int(refusal.CodeUsage) && strings.Contains(err.Error(),
+			"Guard off"); refused != test.refused || options.Guard != test.kept {
+			t.Errorf("%s: err %v, --guard kept %v", name, err, options.Guard)
+		}
+		if got := strings.Join(strings.Fields(printed.String()), " "); !strings.Contains(got, test.printed) ||
+			(test.printed == "" && got != "") {
+			t.Errorf("%s: printed %q", name, got)
+		}
 	}
-	var printed bytes.Buffer
-	err := runConnect(context.Background(), []string{"--connect-token=zoorik_v1_x", "--api-url=" + control.URL,
-		"--kubeconfig=" + kubeconfig, "--guard", "--guard-registry=apps.azurecr.io"},
-		&session{out: ui.New(&printed), errs: ui.New(&printed)})
-	if refusal.ExitCode(err) != int(refusal.CodeUsage) || !strings.Contains(err.Error(), "Guard off") {
-		t.Fatalf("err = %v\n%s", err, printed.String())
+}
+
+func TestConnectRefusesAnAgentConfigurationItCannotRead(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, kube.AgentConfigMap,
+			errors.New("no access"))
+	})
+	_, err := readOccupant(context.Background(), &kube.Target{Clientset: clientset})
+	if refusal.ExitCode(err) != int(refusal.CodePermission) {
+		t.Fatalf("err = %v", err)
+	}
+	var refused *refusal.Refusal
+	if !errors.As(err, &refused) || !strings.Contains(refused.Next, "Nothing has been applied") {
+		t.Fatalf("refusal = %+v", refused)
 	}
 }
