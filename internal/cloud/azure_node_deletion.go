@@ -36,6 +36,8 @@ const (
 		"subscription. It changes nothing."
 
 	offersLeft = "the rest is set up without it, and Coral plans new machines from its own catalogue of sizes"
+
+	clusterReaderRoleDescription = "Lets the zoorik-agent of one AKS cluster read that cluster. It changes nothing."
 )
 
 var assignmentRetryMarkers = []string{"PrincipalNotFound", "RoleDefinitionDoesNotExist", "doesn't exist"}
@@ -47,6 +49,8 @@ var nodeManagerActions = []string{
 	"Microsoft.ContainerService/managedClusters/agentPools/deleteMachines/action",
 	"Microsoft.Authorization/permissions/read",
 }
+
+var clusterReaderActions = []string{"Microsoft.ContainerService/managedClusters/read"}
 
 var offerReaderActions = []string{
 	"Microsoft.Compute/skus/read",
@@ -132,18 +136,24 @@ func (d roleDefinition) allows() string {
 	return strings.Join(parts, ", ")
 }
 
+// customRole is a role zoorikctl defines once per subscription. allows says what it lets an identity do.
 type customRole struct {
 	name        string
 	description string
 	actions     []string
+	allows      string
 }
 
 var (
 	nodeManager = customRole{name: nodeManagerRole, description: nodeManagerRoleDescription,
-		actions: nodeManagerActions}
+		actions: nodeManagerActions, allows: "read the cluster, its agent pools and their machines, and delete " +
+			"named machines"}
 
 	offerReader = customRole{name: offerReaderRole, description: offerReaderRoleDescription,
 		actions: offerReaderActions}
+
+	clusterReader = customRole{name: clusterReaderRole, description: clusterReaderRoleDescription,
+		actions: clusterReaderActions, allows: "read the cluster"}
 )
 
 func (r customRole) document(scopes []string) map[string]any {
@@ -326,7 +336,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		"only " + offerReaderReads + ".")
 
 	plan.Steps = append(plan.Steps, agent.steps...)
-	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, extended),
+	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, nodeManager, extended),
 		roleAssignmentStep(runner, cluster, chosen, identityShow))
 	for _, role := range legacyNodeRemovalRoles {
 		if ids := legacy[role]; len(ids) > 0 {
@@ -410,7 +420,7 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 		plan.Steps = append(plan.Steps, ownIdentityRemoval(runner, cluster, name, identityShow)...)
 	}
 	for _, role := range append(append([]string{nodeManagerRole}, legacyNodeRemovalRoles...), offerReaderRole,
-		spotQuotaRole, spotCapacityRole) {
+		spotQuotaRole, spotCapacityRole, clusterReaderRole) {
 		definitions, err := customRoles(ctx, runner, subscription, role)
 		if err != nil {
 			plan.block("Azure would not list the role \""+role+"\": "+err.Error(),
@@ -926,12 +936,14 @@ func federatedCredentialStep(runner *Runner, cluster AzureCluster, chosen azureI
 	}
 }
 
-func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefinition) Step {
+// roleDefinitionStep defines role in the subscription, or makes the role a subscription of this tenant already defines
+// assignable here.
+func roleDefinitionStep(runner *Runner, subscription string, role customRole, extended *roleDefinition) Step {
 	ready := func(ctx context.Context) (bool, error) {
-		return nodeManagerRoleReady(ctx, runner, subscription)
+		return customRoleReady(ctx, runner, subscription, role.name, role.actions)
 	}
 	unlisted := fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
-		nodeManagerRole, subscription, crdWait)
+		role.name, subscription, crdWait)
 	awaitListed := func(ctx context.Context, note func(string), unlisted error) error {
 		listed, err := roleListed(ctx, note, subscription, ready)
 		if err != nil {
@@ -944,13 +956,12 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 	}
 	if extended != nil {
 		update := Cmd(azureCLI, "role", "definition", "update", "--role-definition",
-			nodeManager.extension(*extended, subscription), "-o", "none")
+			role.extension(*extended, subscription), "-o", "none")
 		return Step{
-			Title: "Make the role \"" + nodeManagerRole + "\" assignable in subscription " + subscription,
+			Title: "Make the role \"" + role.name + "\" assignable in subscription " + subscription,
 			Why: "Custom role names are unique in an Azure tenant, and this role is already defined there for " +
 				strings.Join(extended.AssignableScopes, ", ") + ". Adding this subscription to its assignable scopes " +
-				"lets it be assigned on this cluster; what it allows stays the same: read the cluster, its agent " +
-				"pools and their machines, and delete named machines.",
+				"lets it be assigned on this cluster; what it allows stays the same: " + role.allows + ".",
 			Commands: []string{update.String()},
 			Check:    ready,
 			Apply: func(ctx context.Context, note func(string)) error {
@@ -966,11 +977,11 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 		}
 	}
 	create := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
-		nodeManager.definition(subscription), "-o", "none")
+		role.definition(subscription), "-o", "none")
 	return Step{
-		Title: "Define the role \"" + nodeManagerRole + "\" in subscription " + subscription,
-		Why: "It reads the cluster, its agent pools and their machines, and deletes named machines. It is defined " +
-			"once per subscription and assigned only on the clusters that use it.",
+		Title: "Define the role \"" + role.name + "\" in subscription " + subscription,
+		Why: "It may only " + role.allows + ". It is defined once per subscription and assigned only on the " +
+			"clusters that use it.",
 		Commands: []string{create.String()},
 		Check:    ready,
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -983,7 +994,7 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 				return awaitListed(ctx, note, fmt.Errorf("a custom role named %q already exists in this Azure "+
 					"tenant, in a subscription your sign-in cannot list; check that it allows exactly %s and nothing "+
 					"else, add \"/subscriptions/%s\" to its AssignableScopes with az role definition update, and run "+
-					"this again: %w", nodeManagerRole, strings.Join(nodeManagerActions, ", "), subscription, err))
+					"this again: %w", role.name, strings.Join(role.actions, ", "), subscription, err))
 			}
 			if err != nil {
 				return err
@@ -1326,10 +1337,6 @@ func roleListed(ctx context.Context, note func(string), subscription string,
 	ready func(context.Context) (bool, error)) (bool, error) {
 	note("waiting for Azure to list the role in subscription " + subscription + "; it can take a few minutes")
 	return waitFor(ctx, func() (bool, error) { return ready(ctx) })
-}
-
-func nodeManagerRoleReady(ctx context.Context, runner *Runner, subscription string) (bool, error) {
-	return customRoleReady(ctx, runner, subscription, nodeManagerRole, nodeManagerActions)
 }
 
 func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string) (bool,

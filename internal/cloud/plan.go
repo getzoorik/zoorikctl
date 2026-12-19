@@ -54,6 +54,8 @@ const (
 
 	offerReaderRole = "Zoorik Machine Offer Reader v2"
 
+	clusterReaderRole = "Zoorik Cluster Reader v1"
+
 	spotQuotaRole = "Zoorik Spot Quota Reader v1"
 
 	spotCapacityRole = "Zoorik Spot Capacity Reader v1"
@@ -225,12 +227,12 @@ var (
 	eksNodeDeletion = purpose{aim: "the cloud permission cannot be granted", allowed: "create IAM roles and EKS pod " +
 		"identity associations in the cluster's account", gives: "node removal"}
 
-	aksGuard = purpose{aim: "Guard cannot get its registry access", allowed: "create managed identities in the " +
-		"cluster's subscription and role assignments on its container registries (Owner, or Contributor with User " +
-		"Access Administrator)", gives: "registry access"}
+	aksGuard = purpose{aim: "Guard cannot get its cloud access", allowed: "create managed identities and custom " +
+		"roles in the cluster's subscription and role assignments on the cluster and its container registries " +
+		"(Owner, or Contributor with User Access Administrator)", gives: "Guard's cloud access"}
 
-	eksGuard = purpose{aim: "Guard cannot get its registry access", allowed: "create IAM roles, their inline " +
-		"policies and EKS pod identity associations in the cluster's account", gives: "registry access"}
+	eksGuard = purpose{aim: "Guard cannot get its cloud access", allowed: "create IAM roles, their inline " +
+		"policies and EKS pod identity associations in the cluster's account", gives: "Guard's cloud access"}
 
 	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update the cluster, its node groups and Auto Scaling groups and delete IAM roles and EKS pod " +

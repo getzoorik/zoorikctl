@@ -21,15 +21,15 @@ func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, er
 	return namespace != nil, err
 }
 
-// LiveMigrationLeftBehind says whether an earlier install's live-migration daemon is here for connect to remove: no
-// Helm release owns it.
-func LiveMigrationLeftBehind(ctx context.Context, target *Target) (bool, error) {
-	return leftBehind(ctx, target, LiveMigrationNamespace)
+// LiveMigrationLeftBehind says whether an earlier install's live-migration daemon is here for connect to remove: the
+// chart does not own it.
+func LiveMigrationLeftBehind(ctx context.Context, target *Target, chart bool) (bool, error) {
+	return leftBehind(ctx, target, LiveMigrationNamespace, chart)
 }
 
-func leftBehind(ctx context.Context, target *Target, name string) (bool, error) {
+func leftBehind(ctx context.Context, target *Target, name string, chart bool) (bool, error) {
 	namespace, err := zoorikNamespaceNamed(ctx, target, name)
-	return namespace != nil && !HelmOwned(namespace), err
+	return namespace != nil && !ChartOwns(namespace, chart), err
 }
 
 // zoorikNamespaceNamed is the namespace when it is here and labelled as Zoorik's, and nil otherwise.

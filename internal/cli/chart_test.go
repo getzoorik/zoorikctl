@@ -67,7 +67,7 @@ func guardSetup() []setup.Document {
 	}
 }
 
-func helmTarget(live ...runtime.Object) *kube.Target {
+func chartTarget(live ...runtime.Object) *kube.Target {
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
 	mapper.Add(schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"},
@@ -109,28 +109,38 @@ func TestConnectAppliesGuardAsThePilotRendersIt(t *testing.T) {
 	}
 }
 
-func TestConnectLeavesTheChartsObjectsAndGuardToHelm(t *testing.T) {
-	config := setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", chartOwned)
-	policy := setupDoc(policyResource.Group+"/v1", "ValidatingAdmissionPolicy", "", guardPodsPolicy,
+func TestConnectLeavesTheChartsObjectsAndGuardToTheChart(t *testing.T) {
+	helmConfig := setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", chartOwned)
+	helmPolicy := setupDoc(policyResource.Group+"/v1", "ValidatingAdmissionPolicy", "", guardPodsPolicy,
 		kube.GuardScanningGrant, chartOwned)
+	byEKS := []metav1.ManagedFieldsEntry{{Manager: "eks", Operation: metav1.ManagedFieldsOperationApply}}
+	addonConfig := setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)
+	addonConfig.SetManagedFields(byEKS)
+	addonPolicy := setupDoc(policyResource.Group+"/v1", "ValidatingAdmissionPolicy", "", guardPodsPolicy,
+		kube.GuardScanningGrant, nil)
+	addonPolicy.SetManagedFields(byEKS)
 	for name, test := range map[string]struct {
+		route        string
 		live         []runtime.Object
 		token, chart bool
 	}{
-		"the chart has Guard on and the token off": {[]runtime.Object{config, policy}, false, true},
-		"the chart has Guard off and the token on": {[]runtime.Object{config}, true, false},
+		"Helm, with Guard on and the token's off": {"helm", []runtime.Object{helmConfig, helmPolicy}, false, true},
+		"Helm, with Guard off and the token's on": {"helm", []runtime.Object{helmConfig}, true, false},
+		"the EKS add-on, with no Helm metadata": {"eks-addon", []runtime.Object{addonConfig, addonPolicy}, false,
+			true},
+		"the EKS add-on, with Guard off": {"eks-addon", []runtime.Object{addonConfig}, true, false},
 	} {
 		var printed bytes.Buffer
-		kept, guardOn, err := chartSetup(context.Background(), ui.New(&printed), helmTarget(test.live...),
-			kube.Occupant{Present: true, Helm: true}, guardSetup(), test.token)
+		kept, guardOn, err := chartSetup(context.Background(), ui.New(&printed), chartTarget(test.live...),
+			kube.Occupant{Present: true, Route: test.route}, guardSetup(), test.token)
 		if err != nil || guardOn != test.chart {
 			t.Fatalf("%s: Guard %v, %v; want %v", name, guardOn, err, test.chart)
 		}
 		if want := []string{"zoorik-agent-node-manager"}; !reflect.DeepEqual(docNames(kept), want) {
 			t.Fatalf("%s: applies %v, want %v", name, docNames(kept), want)
 		}
-		line := "The agent was installed with Helm, so connect applies none of the objects the chart owns, and " +
-			"Guard is as the chart installs it"
+		line := "The agent was installed from its chart (" + test.route + "), so connect applies none of the " +
+			"objects the chart owns, and Guard is as the chart installs it"
 		if !strings.Contains(strings.Join(strings.Fields(printed.String()), " "), line) {
 			t.Fatalf("%s: %q is not in\n%s", name, line, printed.String())
 		}
@@ -156,7 +166,7 @@ func TestConnectNamesTheChartValueForTheAgentsIdentity(t *testing.T) {
 			Via: cloud.ViaPodIdentity}, ""},
 	} {
 		var printed bytes.Buffer
-		named := chartIdentity(ui.New(&printed), kube.Occupant{Present: true, Helm: true,
+		named := chartIdentity(ui.New(&printed), kube.Occupant{Present: true, Route: "helm",
 			CloudIdentityClientID: test.named}, test.binding)
 		if named != (test.want != "") || !strings.Contains(printed.String(), test.want) {
 			t.Errorf("%s: named %v, printed %q; want %q", name, named, printed.String(), test.want)
@@ -204,6 +214,7 @@ esac`), 0o755); err != nil {
 	got := strings.Join(strings.Fields(printed.String()), " ")
 	for _, line := range []string{
 		"zoorik-agent-shop was made by Terraform, so zoorikctl changes none of its rights, and it lacks these:",
+		`cluster read: "Zoorik Cluster Reader v1" on shop: apply the Terraform module again`,
 		"read on apps.azurecr.io: add the registry to the Terraform module's app_registries",
 		"push to patched.azurecr.io: set the Terraform module's guard_registry to the registry",
 	} {
@@ -228,7 +239,7 @@ func TestPruneKeepsWhatTheChartOwnsInTheCluster(t *testing.T) {
 		Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}, Annotations: chartOwned}}
 	target := &kube.Target{Clientset: fake.NewSimpleClientset(guardNamespace)}
 	var printed bytes.Buffer
-	removeStaleGuard(ctx, ui.New(&printed), target)
+	removeStaleGuard(ctx, ui.New(&printed), target, false)
 	if _, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.GuardNamespace, metav1.GetOptions{}); err != nil {
 		t.Fatalf("the chart's %s is gone: %v\n%s", kube.GuardNamespace, err, printed.String())
 	}

@@ -65,7 +65,7 @@ Every cluster command acts on your kubeconfig's current context, or on `--kube-c
 in kubectl), and prints that context first. `--dry-run` prints the full plan, with every command it would run, and changes nothing.
 Every change is printed before it is made, and nothing in your cloud account changes until you say yes
 (or pass `--yes`), except that `connect` sets up the machines when the connect token has Node
-optimization on and Guard's registry access when it has Guard on, and `disconnect` puts your node
+optimization on and Guard's cloud access when it has Guard on, and `disconnect` puts your node
 pools back as connect found them, without asking. Run `zoorikctl --help` for every flag and exit code.
 
 ## What it changes
@@ -91,10 +91,10 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
   `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
 
-On an agent installed with the `coral-agent` Helm chart, `connect` applies and deletes none of the
-objects the chart owns, and Guard is as the chart installs it. On AKS, when the chart's service
-account names another identity than the one `connect` sets up, it prints the chart value to set,
-`serviceAccount.azureClientId=<client id>`.
+On an agent installed from the `coral-agent` chart (with Helm, Terraform, the AKS app or the EKS
+add-on), `connect` applies and deletes none of the objects the chart owns, and Guard is as the chart
+installs it. On AKS, when the chart's service account names another identity than the one `connect`
+sets up, it prints the chart value to set, `serviceAccount.azureClientId=<client id>`.
 
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from
@@ -138,7 +138,13 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
   groups, bound with EKS Pod Identity. On EKS, `connect` and `grant-node-manager` write Karpenter's
   role to `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
-  An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
+- **Guard's access** (`connect`, when the connect token has Guard on), with the same identity or role:
+  read this cluster only, and pull from the registries your pods' images come from. On AKS: the custom
+  role "Zoorik Cluster Reader v1" on the cluster, `AcrPull` on each such registry and, with `--guard`,
+  `AcrPush` on `--guard-registry`, each described `Zoorik Guard for <cluster id>`. On EKS: the inline
+  policy `ZoorikGuardRegistry-<cluster>-<hash>`, which may describe the cluster, read those ECR
+  repositories and, with `--guard`, push under `guard/` in `--guard-registry`.
+- An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
   none of its rights and names each one it lacks, and for Guard's registries the module input that
   adds it (`app_registries` or `guard_registry`).
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra

@@ -23,7 +23,7 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	out := s.out
 	out.Section("Guard")
 	switch {
-	case !guard && occupant.Helm:
+	case !guard && occupant.Chart():
 		out.Info("Guard is off in the agent's chart, so Zoorik does not scan the images your pods run")
 		out.Detail("To turn it on, set the chart value guard.enabled=true.")
 		return g, nil
@@ -38,7 +38,7 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	if identity.Cloud == kube.CloudLocal {
 		return g, nil
 	}
-	reads := "the registries your apps' images come from"
+	reads := "this cluster and the registries your apps' images come from"
 	if options.Guard {
 		reads += ", and push patched images to " + options.GuardRegistry
 	}
@@ -85,10 +85,6 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 		g.grant.Steps = withoutSteps(g.grant.Steps, manager.grant.Steps)
 		g.grant.Held = withoutHeld(g.grant.Held, manager.grant.Held)
 	}
-	if len(g.grant.Steps)+len(g.grant.Held) == 0 {
-		out.Success("Guard needs no cloud access: no pod's image comes from a private Azure or ECR registry")
-		return g, nil
-	}
 	if err := checkSteps(ctx, out, &g.grant.Plan); err != nil {
 		return g, g.unread(ctx, out, err)
 	}
@@ -117,7 +113,7 @@ func (g *guardGrant) unread(ctx context.Context, out *ui.Printer, err error) err
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	out.Warn("Guard has no registry access yet: " + whatOf(err))
+	out.Warn("Guard has no cloud access yet: " + whatOf(err))
 	var refused *refusal.Refusal
 	if errors.As(err, &refused) && refused.Next != "" {
 		out.Detail(refused.Next)
@@ -156,8 +152,8 @@ func withoutSteps(steps, done []cloud.Step) []cloud.Step {
 	return kept
 }
 
-func removeStaleGuard(ctx context.Context, out *ui.Printer, target *kube.Target) {
-	installed, err := kube.GuardLeftBehind(ctx, target)
+func removeStaleGuard(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
+	installed, err := kube.GuardLeftBehind(ctx, target, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's Guard is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+

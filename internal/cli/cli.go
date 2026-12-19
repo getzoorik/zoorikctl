@@ -206,7 +206,7 @@ CONNECT
   install no longer contains, such as a grant an earlier release installed, then each such
   ValidatingAdmissionPolicy and binding, then each such Service, ConfigMap, DaemonSet and
   CustomResourceDefinition the install no longer contains, and prints each one. It never deletes
-  an object a Helm release owns.
+  an object the agent's chart owns.
   Afterwards the agent follows each Zoorik release on its own: it moves its own images and
   applies its CRDs and roles, bounded by the admission policies zoorik-agent-release and
   zoorik-agent-release-images. It never widens a permission; a release that needs one waits for
@@ -220,11 +220,13 @@ CONNECT
   The connect token decides the organisation and whether live migration is installed; the install
   grants the agent what both engines need to act, and the console's policies, modes and engine
   switches decide what it actually does. Every object is applied as rendered.
-  On an agent a Helm release installed, the objects the chart owns are Helm's: connect applies
-  none of them, and Guard is as the chart installs it, whatever the connect token says. On AKS,
-  when the chart's service account names another identity than the one connect sets up, connect
-  prints the chart value to set, serviceAccount.azureClientId=<client id>; the agent restarts once
-  at the next helm upgrade.
+  On an agent the coral-agent chart installed (with Helm, Terraform, the AKS app or the EKS add-on:
+  the agent container's CORAL_AGENT_INSTALLED_BY names the route, or Helm's metadata is on its
+  objects), connect applies none of the objects the chart owns, and Guard is as the chart installs
+  it, whatever the connect token says. The chart owns an object that carries Helm's metadata or
+  that zoorikctl never applied. On AKS, when the chart's service account names another identity
+  than the one connect sets up, connect prints the chart value to set,
+  serviceAccount.azureClientId=<client id>; the agent restarts once when the chart takes it.
   Before applying, it reads the cluster and adapts the install: it refuses Kubernetes older than
   1.30 and a cluster whose nodes are all neither amd64 nor arm64; on OpenShift it leaves the pods'
   user and group to OpenShift; and it sizes the agent's and the webhook's memory by the cluster's pod
@@ -337,9 +339,11 @@ CONNECT
   run, to evict and delete pods, and to list PodMonitors and ServiceMonitors (in
   monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed Prometheus) and Flagger
   canaries. Patch turns on once you pick the registry for patched images in the console. In the
-  cloud, the agent's identity may pull images from the registries your running pods' images come
-  from: on AKS the role AcrPull on each such Azure container registry, on EKS an inline policy
-  that may read those ECR repositories.
+  cloud, the agent's identity may read this cluster and pull images from the registries your
+  running pods' images come from: on AKS the custom role "Zoorik Cluster Reader v1" (read the
+  cluster, nothing else) on this cluster only and the role AcrPull on each such Azure container
+  registry, on EKS an inline policy that may describe this cluster and read those ECR
+  repositories.
   --guard            Also let the agent's identity push to --guard-registry: on AKS the role
                      AcrPush on it, on EKS the right to create repositories and push images under
                      guard/ in it. It needs Guard on.
@@ -417,9 +421,9 @@ DISCONNECT
        cluster; the "Zoorik Machine Offer Reader v2", "Zoorik Spot Quota Reader v1" and
        "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription;
        the federated credential and the managed identity zoorik-agent-<cluster>, only when
-       zoorikctl created that identity; the six roles, unless something else is still assigned
-       them or your sign-in may not delete them; and Guard's "AcrPull" and "AcrPush" assignments
-       described "Zoorik Guard for <cluster id>". On
+       zoorikctl created that identity; the seven roles, unless something else is still assigned
+       them or your sign-in may not delete them; and Guard's "AcrPull", "AcrPush" and "Zoorik
+       Cluster Reader v1" assignments described "Zoorik Guard for <cluster id>". On
        EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
        ZoorikGuardRegistry-<cluster>-<hash>, and the pod identity association and the IAM role
        zoorik-agent-<cluster>, only when zoorikctl created that role.

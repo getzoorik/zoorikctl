@@ -25,9 +25,9 @@ func GuardInstalled(ctx context.Context, target *Target) (bool, error) {
 	return zoorikNamespace(ctx, target, GuardNamespace)
 }
 
-// GuardLeftBehind says whether an earlier install's Guard is here for connect to remove: no Helm release owns it.
-func GuardLeftBehind(ctx context.Context, target *Target) (bool, error) {
-	return leftBehind(ctx, target, GuardNamespace)
+// GuardLeftBehind says whether an earlier install's Guard is here for connect to remove: the chart does not own it.
+func GuardLeftBehind(ctx context.Context, target *Target, chart bool) (bool, error) {
+	return leftBehind(ctx, target, GuardNamespace, chart)
 }
 
 func RemoveGuard(ctx context.Context, target *Target) (string, error) {
