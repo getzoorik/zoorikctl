@@ -5,34 +5,29 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/getzoorik/zoorikctl/internal/setup"
-
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
 	GuardNamespace = "zoorik-guard"
 
-	AgentGuardRegistryKey = "guardRegistry"
-
 	GuardGrant = "guard"
+
+	GuardScanningGrant = "guard-scanning"
+
+	GuardPodsPolicy = "zoorik-agent-guard-pods"
 
 	dockerHubRegistry = "docker.io"
 )
 
-func RenderGuardFixing(docs []setup.Document) {
-	for _, object := range docs {
-		if object.GetKind() == kindNamespace && object.GetName() == GuardNamespace {
-			_ = unstructured.SetNestedField(object.Object, PodSecurityPrivileged, "metadata", "labels",
-				PodSecurityEnforceLabel)
-		}
-	}
-}
-
 func GuardInstalled(ctx context.Context, target *Target) (bool, error) {
 	return zoorikNamespace(ctx, target, GuardNamespace)
+}
+
+// GuardLeftBehind says whether an earlier install's Guard is here for connect to remove: no Helm release owns it.
+func GuardLeftBehind(ctx context.Context, target *Target) (bool, error) {
+	return leftBehind(ctx, target, GuardNamespace)
 }
 
 func RemoveGuard(ctx context.Context, target *Target) (string, error) {

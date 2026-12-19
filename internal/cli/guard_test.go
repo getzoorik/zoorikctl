@@ -105,29 +105,6 @@ esac`), 0o755); err != nil {
 	}
 }
 
-func TestConnectWithGuardOnKeepsTheExistingInstallsGuardRegistry(t *testing.T) {
-	target := &kube.Target{Clientset: fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: kube.AgentConfigMap, Namespace: kube.AgentNamespace},
-		Data:       map[string]string{kube.AgentGuardRegistryKey: "apps.azurecr.io/team"}})}
-	occupant, err := kube.InspectOccupant(context.Background(), target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		guard   bool
-		options connectOptions
-		want    string
-	}{
-		{true, connectOptions{}, "apps.azurecr.io/team"},
-		{false, connectOptions{}, ""},
-		{true, connectOptions{Guard: true, GuardRegistry: "other.azurecr.io"}, ""},
-	} {
-		if got := keptGuardRegistry(&test.options, occupant, test.guard); got != test.want {
-			t.Errorf("guard %v, --guard %v: kept %q, want %q", test.guard, test.options.Guard, got, test.want)
-		}
-	}
-}
-
 func TestConnectRefusesGuardFlagWhenTheTokenHasGuardOff(t *testing.T) {
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"setup":"kind: Namespace"}`))

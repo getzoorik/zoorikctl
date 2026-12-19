@@ -35,12 +35,13 @@ const (
 	RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 )
 
+// Occupant is the agent install already on the cluster. Helm is set when a Helm release installed it.
 type Occupant struct {
 	Present               bool
+	Helm                  bool
 	ClusterName           string
 	ClusterResourceID     string
 	CloudIdentityClientID string
-	GuardRegistry         string
 }
 
 func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
@@ -54,9 +55,9 @@ func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
 	}
 	occupant := Occupant{
 		Present:           true,
+		Helm:              HelmOwned(configMap),
 		ClusterName:       configMap.Data[AgentClusterNameKey],
 		ClusterResourceID: strings.TrimSpace(configMap.Data[AgentClusterResourceIDKey]),
-		GuardRegistry:     strings.TrimSpace(configMap.Data[AgentGuardRegistryKey]),
 	}
 	account, err := target.Clientset.CoreV1().ServiceAccounts(AgentNamespace).
 		Get(ctx, AgentServiceAccount, metav1.GetOptions{})
@@ -64,6 +65,7 @@ func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
 		return occupant, err
 	}
 	if err == nil {
+		occupant.Helm = occupant.Helm || HelmOwned(account)
 		occupant.CloudIdentityClientID = firstNonEmpty(account.Annotations[AzureWorkloadIdentityClientIDAnnotation],
 			account.Annotations[EKSRoleARNAnnotation])
 	}

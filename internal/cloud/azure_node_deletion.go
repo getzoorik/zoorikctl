@@ -174,11 +174,15 @@ func (r customRole) id(ctx context.Context, runner *Runner, subscription string)
 	return customRoleID(ctx, runner, subscription, r.name, r.actions)
 }
 
+// agentIdentity is the managed identity the agent signs in with. module is set when a Terraform module made it: then
+// steps change none of its rights, and held lists the ones connect only checks.
 type agentIdentity struct {
 	cluster AzureCluster
 	chosen  azureIdentity
 	show    Command
 	steps   []Step
+	module  bool
+	held    []Held
 }
 
 func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentIdentity, bool) {
@@ -229,15 +233,36 @@ func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Inp
 
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
 		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
-	var steps []Step
+	agent := agentIdentity{cluster: cluster, chosen: chosen, show: identityShow,
+		module: tagValue(chosen.Tags, createdByTag) == createdByTerraform}
+	if agent.module {
+		plan.Module = chosen.Name
+		plan.Found = append(plan.Found, "Managed identity "+chosen.Name+" is tagged "+createdByTag+"="+
+			createdByTerraform+", so its rights are the Terraform module's and zoorikctl changes none of them")
+	}
 	if !trusting {
-		steps = append(steps, workloadIdentityStep(runner, cluster, shown, showCommand))
+		agent.steps = append(agent.steps, workloadIdentityStep(runner, cluster, shown, showCommand))
 	}
-	if !reused {
-		steps = append(steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
-			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
+	switch credential := federatedCredentialStep(runner, cluster, chosen, issuer, showCommand); {
+	case reused:
+	case agent.module:
+		agent.held = append(agent.held, heldBy(credential, "the federated credential "+agentCredentialName+" for "+
+			kube.AgentNamespace+"/"+kube.AgentServiceAccount, moduleApply))
+	default:
+		agent.steps = append(agent.steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
+			credential)
 	}
-	return agentIdentity{cluster: cluster, chosen: chosen, show: identityShow, steps: steps}, true
+	return agent, true
+}
+
+// grant adds a right of the identity to the plan: a step to make, or, on a Terraform module's identity, a right to
+// check, which fix adds.
+func (a agentIdentity) grant(plan *Plan, step Step, what, fix string) {
+	if a.module {
+		plan.Held = append(plan.Held, heldBy(step, what, fix))
+		return
+	}
+	plan.Steps = append(plan.Steps, step)
 }
 
 func (a agentIdentity) bind(runner *Runner) func(ctx context.Context) (Binding, error) {
@@ -261,6 +286,14 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}
 	cluster, chosen, identityShow := agent.cluster, agent.chosen, agent.show
 	subscription := cluster.Subscription
+	if agent.module {
+		plan.Steps, plan.Held = agent.steps, agent.held
+		agent.grant(&plan, roleAssignmentStep(runner, cluster, chosen, identityShow), "node removal: \""+
+			nodeManagerRole+"\" on "+cluster.Name, moduleApply)
+		agent.grant(&plan, offerReaderSteps(runner, cluster, chosen, identityShow, nil)[1], "machine offers: \""+
+			offerReaderRole+"\" on subscription "+subscription, moduleApply)
+		return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
+	}
 
 	extended, ok := roleToDefine(ctx, runner, &plan, subscription, nodeManager)
 	if !ok {

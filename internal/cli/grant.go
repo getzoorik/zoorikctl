@@ -184,8 +184,18 @@ func settleNodeDeletion(ctx context.Context, s *session, plan cloud.NodeDeletion
 	if err := checkSteps(ctx, out, &plan.Plan); err != nil {
 		return nil, err
 	}
+	lacking, err := checkHeld(ctx, plan.Plan)
+	if err != nil {
+		return nil, err
+	}
 	pending := plan.Pending()
 	printSetupPlan(out, plan.Plan)
+	if len(lacking) > 0 {
+		printLacking(out, plan.Plan, lacking)
+		return nil, refusal.New(refusal.CodeApply, upperFirst(plan.Provisioner)+" is not complete in "+
+			providerName(plan.Cloud)+", and zoorikctl leaves it to the Terraform module.",
+			"Make the change listed above in the module, and run this again. Nothing has been changed.")
+	}
 
 	provider := providerName(plan.Cloud)
 	if len(pending) == 0 {

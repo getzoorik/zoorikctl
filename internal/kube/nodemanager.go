@@ -68,10 +68,10 @@ type ConnectRecord struct {
 	ProvisionerRole string
 }
 
-func WithoutGrant(docs []setup.Document, grant string) []setup.Document {
+func WithoutGrant(docs []setup.Document, grants ...string) []setup.Document {
 	kept := make([]setup.Document, 0, len(docs))
 	for _, doc := range docs {
-		if doc.GetLabels()[GrantLabel] != grant {
+		if !slices.Contains(grants, doc.GetLabels()[GrantLabel]) {
 			kept = append(kept, doc)
 		}
 	}

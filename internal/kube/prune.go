@@ -72,6 +72,8 @@ func DeleteGrantCommand(target *Target, grant setup.Object) string {
 	return target.Kubectl(arguments)
 }
 
+// StaleGrants lists Zoorik's roles and bindings that docs do not hold. One a Helm release owns is the chart's, and
+// never stale.
 func StaleGrants(ctx context.Context, target *Target, docs []setup.Document) ([]setup.Object, error) {
 	kept := keptGrants(docs)
 	if len(kept) == 0 {
@@ -86,28 +88,36 @@ func StaleGrants(ctx context.Context, target *Target, docs []setup.Document) ([]
 		return nil, err
 	}
 	for _, item := range roleBindings.Items {
-		found = append(found, setup.Object{Kind: kindRoleBinding, Name: item.Name, Namespace: item.Namespace})
+		if !HelmOwned(&item) {
+			found = append(found, setup.Object{Kind: kindRoleBinding, Name: item.Name, Namespace: item.Namespace})
+		}
 	}
 	clusterRoleBindings, err := rbac.ClusterRoleBindings().List(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
 	for _, item := range clusterRoleBindings.Items {
-		found = append(found, setup.Object{Kind: kindClusterRoleBinding, Name: item.Name})
+		if !HelmOwned(&item) {
+			found = append(found, setup.Object{Kind: kindClusterRoleBinding, Name: item.Name})
+		}
 	}
 	roles, err := rbac.Roles(metav1.NamespaceAll).List(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
 	for _, item := range roles.Items {
-		found = append(found, setup.Object{Kind: kindRole, Name: item.Name, Namespace: item.Namespace})
+		if !HelmOwned(&item) {
+			found = append(found, setup.Object{Kind: kindRole, Name: item.Name, Namespace: item.Namespace})
+		}
 	}
 	clusterRoles, err := rbac.ClusterRoles().List(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
 	for _, item := range clusterRoles.Items {
-		found = append(found, setup.Object{Kind: kindClusterRole, Name: item.Name})
+		if !HelmOwned(&item) {
+			found = append(found, setup.Object{Kind: kindClusterRole, Name: item.Name})
+		}
 	}
 
 	stale := make([]setup.Object, 0, len(found))
@@ -119,6 +129,7 @@ func StaleGrants(ctx context.Context, target *Target, docs []setup.Document) ([]
 	return stale, nil
 }
 
+// StaleAdmissionPolicies lists Zoorik's admission policies and bindings that docs do not hold, leaving out the chart's.
 func StaleAdmissionPolicies(ctx context.Context, target *Target, docs []setup.Document) ([]setup.Object, error) {
 	kept := keptGrants(docs)
 	policies := installedPolicies(docs)
@@ -136,7 +147,7 @@ func StaleAdmissionPolicies(ctx context.Context, target *Target, docs []setup.Do
 			return nil, err
 		}
 		for _, item := range list.Items {
-			if policy := (setup.Object{Kind: kind, Name: item.GetName()}); !policies[policy] {
+			if policy := (setup.Object{Kind: kind, Name: item.GetName()}); !policies[policy] && !HelmOwned(&item) {
 				stale = append(stale, policy)
 			}
 		}
@@ -144,6 +155,8 @@ func StaleAdmissionPolicies(ctx context.Context, target *Target, docs []setup.Do
 	return stale, nil
 }
 
+// StaleObjects lists Zoorik's Services, ConfigMaps, DaemonSets and resource definitions that docs do not hold, leaving
+// out the chart's.
 func StaleObjects(ctx context.Context, target *Target, docs []setup.Document) ([]setup.Object, error) {
 	kept := map[setup.Object]bool{}
 	for _, object := range docs {
@@ -169,7 +182,7 @@ func StaleObjects(ctx context.Context, target *Target, docs []setup.Document) ([
 		}
 		for _, item := range list.Items {
 			if found := (setup.Object{Kind: prunable.kind.Kind, Name: item.GetName(),
-				Namespace: item.GetNamespace()}); !kept[found] {
+				Namespace: item.GetNamespace()}); !kept[found] && !HelmOwned(&item) {
 				stale = append(stale, found)
 			}
 		}

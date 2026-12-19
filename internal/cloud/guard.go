@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -20,6 +21,10 @@ const (
 	guardAssignmentPrefix = "Zoorik Guard for "
 
 	guardPolicyName = "ZoorikGuardRegistry"
+
+	guardReadStatement = "ReadAppImages"
+
+	guardPushStatement = "PushPatchedImages"
 
 	guardPolicyRemoved = "It let the role sign in to ECR, read the apps' images and push Guard's patched images. " +
 		"The patched images stay in the registry."
@@ -82,6 +87,19 @@ func ecrRepositories(partition, host, repositories string) string {
 	return "arn:" + partition + ":ecr:" + match[2] + ":" + match[1] + ":repository/" + repositories
 }
 
+// guardRepositories is the repositories Guard pushes its patched images to in push: <push>/guard/*.
+func guardRepositories(partition, push string) string {
+	if push == "" {
+		return ""
+	}
+	host, path, _ := strings.Cut(push, "/")
+	prefix := "guard/*"
+	if path != "" {
+		prefix = path + "/guard/*"
+	}
+	return ecrRepositories(partition, host, prefix)
+}
+
 func guardRegistryPolicy(partition string, pull []string, push string) string {
 	statements := []any{map[string]any{"Sid": "SignInToRegistries", "Effect": "Allow",
 		"Action": "ecr:GetAuthorizationToken", "Resource": "*"}}
@@ -90,19 +108,77 @@ func guardRegistryPolicy(partition string, pull []string, push string) string {
 		for _, host := range pull {
 			read = append(read, ecrRepositories(partition, host, "*"))
 		}
-		statements = append(statements, map[string]any{"Sid": "ReadAppImages", "Effect": "Allow",
+		statements = append(statements, map[string]any{"Sid": guardReadStatement, "Effect": "Allow",
 			"Action": ecrPullActions, "Resource": read})
 	}
 	if push != "" {
-		host, path, _ := strings.Cut(push, "/")
-		prefix := "guard/*"
-		if path != "" {
-			prefix = path + "/guard/*"
-		}
-		statements = append(statements, map[string]any{"Sid": "PushPatchedImages", "Effect": "Allow",
-			"Action": ecrPushActions, "Resource": ecrRepositories(partition, host, prefix)})
+		statements = append(statements, map[string]any{"Sid": guardPushStatement, "Effect": "Allow",
+			"Action": ecrPushActions, "Resource": guardRepositories(partition, push)})
 	}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": statements})
+}
+
+// guardPolicyHeld lists the registries a Terraform module's Guard policy must reach: read on each app registry, and
+// push under guard/ in the Guard registry. It reads the policy once.
+func guardPolicyHeld(runner *Runner, cluster EKSCluster, roleName, policyName string, pull []string,
+	push string) []Held {
+	var allowed map[string]stringList
+	allows := func(sid, repositories string) func(ctx context.Context) (bool, error) {
+		return func(ctx context.Context) (bool, error) {
+			if allowed == nil {
+				read, err := allowedRepositories(ctx, runner, cluster, roleName, policyName)
+				if err != nil {
+					return false, err
+				}
+				allowed = read
+			}
+			return allowed[sid].has(repositories), nil
+		}
+	}
+	held := make([]Held, 0, len(pull)+1)
+	for _, host := range pull {
+		held = append(held, Held{What: "read on " + host, Fix: moduleAppRegistries,
+			Check: allows(guardReadStatement, ecrRepositories(cluster.Partition, host, "*"))})
+	}
+	if push != "" {
+		held = append(held, Held{What: "push to " + push, Fix: moduleGuardRegistry,
+			Check: allows(guardPushStatement, guardRepositories(cluster.Partition, push))})
+	}
+	return held
+}
+
+// allowedRepositories reads the role's inline policy and lists, by statement, the resources it allows. A policy that
+// is not there allows none.
+func allowedRepositories(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
+	map[string]stringList, error) {
+	var got struct {
+		PolicyDocument json.RawMessage `json:"PolicyDocument"`
+	}
+	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
+		"--policy-name", policyName)...), &got)
+	allowed := map[string]stringList{}
+	switch {
+	case NotFound(err):
+		return allowed, nil
+	case err != nil:
+		return nil, err
+	}
+	var policy struct {
+		Statement []struct {
+			Sid      string     `json:"Sid"`
+			Effect   string     `json:"Effect"`
+			Resource stringList `json:"Resource"`
+		} `json:"Statement"`
+	}
+	if err := json.Unmarshal(decodedDocument(got.PolicyDocument), &policy); err != nil {
+		return nil, fmt.Errorf("the inline policy %s of %s could not be read: %w", policyName, roleName, err)
+	}
+	for _, statement := range policy.Statement {
+		if strings.EqualFold(statement.Effect, "Allow") {
+			allowed[statement.Sid] = append(allowed[statement.Sid], statement.Resource...)
+		}
+	}
+	return allowed, nil
 }
 
 func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries Registries) NodeDeletion {
@@ -129,11 +205,15 @@ func PlanGuardEKS(ctx context.Context, runner *Runner, input Input, registries R
 		title += " and push Guard's patched images"
 		gives += ", and push Guard's patched images under guard/ in " + registries.Push
 	}
-	plan.note("The role below may sign in to ECR, " + gives + ". It cannot delete an image or a repository.")
+	if !agent.module {
+		plan.note("The role below may sign in to ECR, " + gives + ". It cannot delete an image or a repository.")
+	}
 	plan.Steps = agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName,
 		guardRegistryPolicy(cluster.Partition, pull, registries.Push), title,
 		"The inline policy "+policyName+" lets it sign in to ECR and "+gives+". The policy is named for this "+
 			"cluster, so it never replaces another cluster's."))
+	plan.Held = agent.held(runner, guardPolicyHeld(runner, cluster, agent.name, policyName, pull,
+		registries.Push)...)
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }
 
@@ -181,16 +261,19 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 	if push != "" {
 		gives += ", and push Guard's patched images to " + push
 	}
-	plan.note("The identity below may " + gives + ". It cannot delete an image or change a registry.")
-	plan.Steps = append(plan.Steps, agent.steps...)
+	if !agent.module {
+		plan.note("The identity below may " + gives + ". It cannot delete an image or change a registry.")
+	}
+	plan.Steps, plan.Held = append(plan.Steps, agent.steps...), agent.held
 	for _, host := range pull {
 		if id := found[host]; id != "" && host != push {
-			plan.Steps = append(plan.Steps, registryAssignmentStep(runner, cluster, agent, acrPullRole, host, id))
+			agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPullRole, host, id), "read on "+host,
+				moduleAppRegistries)
 		}
 	}
 	if push != "" {
-		plan.Steps = append(plan.Steps, registryAssignmentStep(runner, cluster, agent, acrPushRole, push,
-			found[push]))
+		agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPushRole, push, found[push]),
+			"push to "+registries.Push, moduleGuardRegistry)
 	}
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
 }

@@ -205,7 +205,8 @@ CONNECT
   ClusterRoleBinding, Role and RoleBinding labelled app.kubernetes.io/part-of=zoorik-agent that the
   install no longer contains, such as a grant an earlier release installed, then each such
   ValidatingAdmissionPolicy and binding, then each such Service, ConfigMap, DaemonSet and
-  CustomResourceDefinition the install no longer contains, and prints each one.
+  CustomResourceDefinition the install no longer contains, and prints each one. It never deletes
+  an object a Helm release owns.
   Afterwards the agent follows each Zoorik release on its own: it moves its own images and
   applies its CRDs and roles, bounded by the admission policies zoorik-agent-release and
   zoorik-agent-release-images. It never widens a permission; a release that needs one waits for
@@ -219,6 +220,11 @@ CONNECT
   The connect token decides the organisation and whether live migration is installed; the install
   grants the agent what both engines need to act, and the console's policies, modes and engine
   switches decide what it actually does. Every object is applied as rendered.
+  On an agent a Helm release installed, the objects the chart owns are Helm's: connect applies
+  none of them, and Guard is as the chart installs it, whatever the connect token says. On AKS,
+  when the chart's service account names another identity than the one connect sets up, connect
+  prints the chart value to set, serviceAccount.azureClientId=<client id>; the agent restarts once
+  at the next helm upgrade.
   Before applying, it reads the cluster and adapts the install: it refuses Kubernetes older than
   1.30 and a cluster whose nodes are all neither amd64 nor arm64; on OpenShift it leaves the pods'
   user and group to OpenShift; and it sizes the agent's and the webhook's memory by the cluster's pod
@@ -304,6 +310,8 @@ CONNECT
   and its fix, changes nothing, and the cluster autoscaler stays. Each step is checked first, so
   running connect again changes nothing that is in place and carries on where a run stopped.
   --cloud-identity-client-id leaves out the cloud permission. A local cluster has no machine setup.
+  An identity or role tagged zoorik-created-by=terraform is the Terraform module's: connect adds,
+  changes and removes none of its rights or its pod identity association, and names each it lacks.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
   DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on
@@ -324,31 +332,30 @@ CONNECT
   pods onto it first. Only if that pod passes Guard's check do the rest follow; if it fails, Guard
   goes back by itself. Image contents stay with you; Zoorik gets only the image names and what
   Guard finds. The connect token carries the Connect dialog's Guard switch. With Guard on, the
-  agent gets the right to run Guard's scan pods in the namespace zoorik-guard, at the restricted
-  Pod Security level. In the cloud, the agent's identity may pull images from the registries your
-  running pods' images come from: on AKS the role AcrPull on each such Azure container registry,
-  on EKS an inline policy that may read those ECR repositories.
-  --guard            Also let Guard fix what it finds. It needs Guard on and
-                     --guard-registry. The agent gets the right to create a pod as a dry run, to
-                     evict and delete pods, to get, list and watch PodMonitors and ServiceMonitors
-                     (in monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed
-                     Prometheus) and to get and list Flagger canaries; zoorik-guard is set to the
-                     privileged Pod Security level, as the patch pods build images there. In the
-                     cloud, the agent's identity may also push to the Guard registry: on AKS the
-                     role AcrPush on it, on EKS the right to create repositories and push images
-                     under guard/ in it.
-  --guard-registry   The registry Guard pushes patched images to, one the cluster already pulls
-                     from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
-                     registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go
-                     under <registry>/guard/.
+  agent gets the right to run Guard's scan and patch pods in the namespace zoorik-guard, at the
+  privileged Pod Security level as the patch pods build images there, to create a pod as a dry
+  run, to evict and delete pods, and to list PodMonitors and ServiceMonitors (in
+  monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed Prometheus) and Flagger
+  canaries. Patch turns on once you pick the registry for patched images in the console. In the
+  cloud, the agent's identity may pull images from the registries your running pods' images come
+  from: on AKS the role AcrPull on each such Azure container registry, on EKS an inline policy
+  that may read those ECR repositories.
+  --guard            Also let the agent's identity push to --guard-registry: on AKS the role
+                     AcrPush on it, on EKS the right to create repositories and push images under
+                     guard/ in it. It needs Guard on.
+  --guard-registry   The registry picked for patched images in the console, one the cluster
+                     already pulls from: an Azure container registry, <name>.azurecr.io[/path],
+                     or an ECR registry, <account>.dkr.ecr.<region>.amazonaws.com[/path].
+                     Patched images go under <registry>/guard/.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
-  policy is ZoorikGuardRegistry-<cluster>-<hash>.
+  policy is ZoorikGuardRegistry-<cluster>-<hash>. On an identity or role the Terraform module
+  made, connect changes none of its rights and names each registry they lack with the module
+  input that adds it, app_registries or guard_registry.
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
-  yourself. A later connect with Guard on and without --guard keeps Guard's fixing and its
-  registry; one with Guard off removes Guard's grants and deletes the namespace zoorik-guard.
-  Guard's cloud access stays until disconnect. Patched images are never deleted.
+  yourself. A later connect with Guard off removes Guard's grants and deletes the namespace
+  zoorik-guard. Guard's cloud access stays until disconnect. Patched images are never deleted.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,

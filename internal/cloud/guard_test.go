@@ -161,3 +161,144 @@ esac`)
 		t.Fatalf("command = %s", command)
 	}
 }
+
+func heldWhats(held []Held) []string {
+	whats := make([]string, 0, len(held))
+	for _, right := range held {
+		whats = append(whats, right.What)
+	}
+	return whats
+}
+
+func lackingOf(t *testing.T, held []Held) []string {
+	t.Helper()
+	var lacking []string
+	for _, right := range held {
+		in, err := right.Check(context.Background())
+		if err != nil {
+			t.Fatalf("checking %s: %v", right.What, err)
+		}
+		if !in {
+			lacking = append(lacking, right.What+": "+right.Fix)
+		}
+	}
+	return lacking
+}
+
+// terraformAKS fakes az for an AKS cluster whose agent identity zoorik-agent-shop the Terraform module made, with
+// AcrPull on apps.azurecr.io and nothing on patched.azurecr.io.
+func terraformAKS(t *testing.T) Input {
+	t.Helper()
+	const subscription = "00000000-0000-0000-0000-000000000000"
+	clusterResource, parsed := kube.ParseClusterResource("/subscriptions/" + subscription +
+		"/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop")
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	cluster := AzureCluster{Subscription: subscription, ResourceGroup: "rg", Name: "shop"}
+	registry := "/subscriptions/" + subscription +
+		"/resourceGroups/rg/providers/Microsoft.ContainerRegistry/registries/"
+	fakeCLI(t, azureCLI, `case "$*" in
+"account show"*) echo '{}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
+"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"identity list"*) echo '[{"id":"/subscriptions/`+subscription+`/resourceGroups/rg/providers/x/zoorik-agent-shop",
+"name":"zoorik-agent-shop","resourceGroup":"rg","clientId":"client","principalId":"agent",
+"tags":{"zoorik-cluster":"`+cluster.ID()+`","zoorik-created-by":"terraform"}}]' ;;
+"identity federated-credential list"*) echo '[{"name":"zoorik-agent","issuer":"https://issuer/",
+"subject":"system:serviceaccount:zoorik-agent:zoorik-agent"}]' ;;
+"identity show"*) echo '{"principalId":"agent","clientId":"client"}' ;;
+"acr list"*) echo '[{"id":"`+registry+`apps","loginServer":"apps.azurecr.io"},
+{"id":"`+registry+`patched","loginServer":"patched.azurecr.io"}]' ;;
+"role assignment list"*"--role AcrPull "*) echo '[{"scope":"`+registry+`apps","principalId":"agent"}]' ;;
+*" create "*|*" update "*|*" delete "*) exit 1 ;;
+*) echo '[]' ;;
+esac`)
+	return Input{Resource: &clusterResource, Occupant: "client", Target: &kube.Target{
+		ServerURL: "https://shop.example:443", Clientset: fake.NewSimpleClientset()}}
+}
+
+func TestPlanGuardAKSLeavesATerraformIdentitysRightsAndNamesWhatItLacks(t *testing.T) {
+	input := terraformAKS(t)
+	grant := PlanGuardAKS(context.Background(), &Runner{}, input, Registries{Push: "patched.azurecr.io",
+		Images: []string{"apps.azurecr.io", "docker.io"}})
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	if len(grant.Steps) != 0 || grant.Module != "zoorik-agent-shop" {
+		t.Fatalf("module %q, steps %v", grant.Module, titlesOf(grant.Steps))
+	}
+	if want := []string{"read on apps.azurecr.io", "push to patched.azurecr.io"}; !reflect.DeepEqual(
+		heldWhats(grant.Held), want) {
+		t.Fatalf("held %v, want %v", heldWhats(grant.Held), want)
+	}
+	want := []string{"push to patched.azurecr.io: set the Terraform module's guard_registry to the registry"}
+	if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, want) {
+		t.Fatalf("lacking %v, want %v", got, want)
+	}
+	if grant.Bind == nil {
+		t.Fatal("no binding")
+	}
+}
+
+func TestPlanNodeDeletionAKSLeavesATerraformIdentitysRights(t *testing.T) {
+	input := terraformAKS(t)
+	grant := PlanNodeDeletionAKS(context.Background(), &Runner{}, input)
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	if len(grant.Steps) != 0 {
+		t.Fatalf("steps %v", titlesOf(grant.Steps))
+	}
+	want := []string{`node removal: "Zoorik Node Manager v1" on shop`,
+		`machine offers: "Zoorik Machine Offer Reader v2" on subscription 00000000-0000-0000-0000-000000000000`}
+	if got := heldWhats(grant.Held); !reflect.DeepEqual(got, want) {
+		t.Fatalf("held %v, want %v", got, want)
+	}
+}
+
+func TestPlanGuardEKSLeavesATerraformRolesRightsAndNamesWhatItLacks(t *testing.T) {
+	cluster := EKSCluster{Partition: "aws", Region: "eu-west-1", Account: "111122223333", Name: "shop"}
+	clusterResource, parsed := kube.ParseClusterResource(cluster.ARN())
+	if !parsed {
+		t.Fatal("the cluster resource does not parse")
+	}
+	role := "arn:aws:iam::111122223333:role/zoorik-agent-shop"
+	apps, other := "111122223333.dkr.ecr.eu-west-1.amazonaws.com", "444455556666.dkr.ecr.eu-west-1.amazonaws.com"
+	fakeCLI(t, awsCLI, `case "$*" in
+"sts get-caller-identity"*) echo '{"Account":"111122223333","Arn":"arn:aws:iam::111122223333:user/me"}' ;;
+"eks describe-cluster"*) echo '{"cluster":{"arn":"`+cluster.ARN()+`","endpoint":"https://shop.example",
+"status":"ACTIVE","identity":{"oidc":{"issuer":"https://oidc.eks.eu-west-1.amazonaws.com/id/ABC"}}}}' ;;
+"eks list-pod-identity-associations"*) echo '{"associations":[{"associationId":"a-1"}]}' ;;
+"eks describe-pod-identity-association"*) echo '{"association":{"associationId":"a-1","roleArn":"`+role+`"}}' ;;
+"eks describe-addon"*) echo '{}' ;;
+"iam get-role-policy"*) echo '{"PolicyDocument":`+guardRegistryPolicy("aws", []string{apps}, "")+`}' ;;
+"iam get-role "*) echo '{"Role":{"Arn":"`+role+`","AssumeRolePolicyDocument":`+agentPodIdentityTrust(cluster)+`,
+"Tags":[{"Key":"zoorik-cluster","Value":"`+cluster.ARN()+`"},{"Key":"zoorik-created-by","Value":"terraform"}]}}' ;;
+*) exit 1 ;;
+esac`)
+	input := Input{Resource: &clusterResource, Target: &kube.Target{ServerURL: "https://shop.example:443",
+		Clientset: fake.NewSimpleClientset()}}
+	grant := PlanGuardEKS(context.Background(), &Runner{}, input, Registries{Push: apps + "/team",
+		Images: []string{apps, other, "docker.io"}})
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	if grant.Module != "zoorik-agent-shop" {
+		t.Fatalf("module %q", grant.Module)
+	}
+	for _, step := range grant.Steps {
+		for _, command := range step.Commands {
+			if strings.Contains(command, "put-role-policy") || strings.Contains(command, "pod-identity-association") {
+				t.Fatalf("connect changes the module's role: %s", command)
+			}
+		}
+	}
+	want := []string{
+		"read on " + other + ": add the registry to the Terraform module's app_registries",
+		"push to " + apps + "/team: set the Terraform module's guard_registry to the registry",
+	}
+	if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, want) {
+		t.Fatalf("lacking %v, want %v", got, want)
+	}
+}

@@ -91,6 +91,11 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
   `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
 
+On an agent installed with the `coral-agent` Helm chart, `connect` applies and deletes none of the
+objects the chart owns, and Guard is as the chart installs it. On AKS, when the chart's service
+account names another identity than the one `connect` sets up, it prints the chart value to set,
+`serviceAccount.azureClientId=<client id>`.
+
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from
 `public.ecr.aws` when it installs Karpenter.
@@ -133,6 +138,9 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
   groups, bound with EKS Pod Identity. On EKS, `connect` and `grant-node-manager` write Karpenter's
   role to `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
+  An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
+  none of its rights and names each one it lacks, and for Guard's registries the module input that
+  adds it (`app_registries` or `guard_registry`).
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the
