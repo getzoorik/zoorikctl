@@ -10,6 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -634,5 +638,55 @@ func TestPrivateSubnets(t *testing.T) {
 	}
 	if !reflect.DeepEqual(private, []string{"subnet-nat", "subnet-main"}) {
 		t.Fatalf("private = %v", private)
+	}
+}
+
+func TestPlanNodeDeletionEKSLeavesATerraformRoleAndNamesWhatItMisses(t *testing.T) {
+	const agent, custom = "zoorik-agent-shop", "arn:aws:iam::111122223333:role/custom-karpenter"
+	module := karpenterControllerRole(testEKS)
+	karpenter := []runtime.Object{
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "karpenter", Namespace: "kube-system",
+			Labels: map[string]string{"app.kubernetes.io/name": "karpenter"}},
+			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				ServiceAccountName: "karpenter"}}}},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "karpenter", Namespace: "kube-system",
+			Annotations: map[string]string{kube.EKSRoleARNAnnotation: custom}}},
+	}
+	for name, test := range map[string]struct {
+		karpenter []runtime.Object
+		policy    string
+		want      []string
+	}{
+		"Karpenter runs with a role the module does not check": {karpenter, nodeRemovalPolicy(testEKS, agent,
+			[]string{module}), []string{"Karpenter's role check: iam:SimulatePrincipalPolicy on " + custom +
+			`: set the Terraform module's karpenter_role_arns to ["` + custom + `"], then apply it again`}},
+		"the module lists Karpenter's role": {karpenter, nodeRemovalPolicy(testEKS, agent, []string{module, custom}),
+			nil},
+		"the module's default role is not checked": {nil, nodeRemovalPolicy(testEKS, agent, nil), []string{
+			"Karpenter's role check: iam:SimulatePrincipalPolicy on " + module + ": apply the Terraform module again"}},
+		"the policy allows nothing": {nil, "{}", []string{
+			"node removal and machine offers: the inline policy " + nodeRemovalPolicyOf(testEKS) + " as zoorikctl " +
+				"writes it: apply the Terraform module again",
+			"Karpenter's role check: iam:SimulatePrincipalPolicy on " + module + ": apply the Terraform module again"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := eksAgentRole(t, createdByTerraform, test.policy)
+			input.Target.Clientset = fake.NewSimpleClientset(test.karpenter...)
+			grant := PlanNodeDeletionEKS(context.Background(), &Runner{}, input)
+			if len(grant.Blockers) > 0 {
+				t.Fatalf("blocked: %+v", grant.Blockers)
+			}
+			for _, step := range grant.Steps {
+				for _, command := range step.Commands {
+					if strings.Contains(command, "put-role-policy") ||
+						strings.Contains(command, "pod-identity-association") {
+						t.Fatalf("connect changes the module's role: %s", command)
+					}
+				}
+			}
+			if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("lacking %v, want %v", got, test.want)
+			}
+		})
 	}
 }

@@ -134,7 +134,7 @@ func guardPolicyHeld(runner *Runner, cluster EKSCluster, roleName, policyName st
 	allows := func(sid, repositories string) func(ctx context.Context) (bool, error) {
 		return func(ctx context.Context) (bool, error) {
 			if allowed == nil {
-				read, err := allowedRepositories(ctx, runner, cluster, roleName, policyName)
+				read, err := allowedResources(ctx, runner, cluster, roleName, policyName)
 				if err != nil {
 					return false, err
 				}
@@ -156,21 +156,14 @@ func guardPolicyHeld(runner *Runner, cluster EKSCluster, roleName, policyName st
 	return held
 }
 
-// allowedRepositories reads the role's inline policy and lists, by statement, the resources it allows. A policy that
-// is not there allows none.
-func allowedRepositories(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
+// allowedResources reads the role's inline policy and lists, by statement, the resources it allows. A policy that is
+// not there allows none.
+func allowedResources(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
 	map[string]stringList, error) {
-	var got struct {
-		PolicyDocument json.RawMessage `json:"PolicyDocument"`
-	}
-	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
-		"--policy-name", policyName)...), &got)
+	document, found, err := rolePolicy(ctx, runner, cluster, roleName, policyName)
 	allowed := map[string]stringList{}
-	switch {
-	case NotFound(err):
-		return allowed, nil
-	case err != nil:
-		return nil, err
+	if err != nil || !found {
+		return allowed, err
 	}
 	var policy struct {
 		Statement []struct {
@@ -179,7 +172,7 @@ func allowedRepositories(ctx context.Context, runner *Runner, cluster EKSCluster
 			Resource stringList `json:"Resource"`
 		} `json:"Statement"`
 	}
-	if err := json.Unmarshal(decodedDocument(got.PolicyDocument), &policy); err != nil {
+	if err := json.Unmarshal(decodedDocument(document), &policy); err != nil {
 		return nil, fmt.Errorf("the inline policy %s of %s could not be read: %w", policyName, roleName, err)
 	}
 	for _, statement := range policy.Statement {

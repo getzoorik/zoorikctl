@@ -145,8 +145,9 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   policy `ZoorikGuardRegistry-<cluster>-<hash>`, which may describe the cluster, read those ECR
   repositories and, with `--guard`, push under `guard/` in `--guard-registry`.
 - An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
-  none of its rights and names each one it lacks, and for Guard's registries the module input that
-  adds it (`app_registries` or `guard_registry`).
+  none of its rights and names each one it lacks, with the module input that adds it where there is
+  one: `app_registries` or `guard_registry` for Guard's registries, `karpenter_role_arns` for a
+  Karpenter role the module does not check.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the

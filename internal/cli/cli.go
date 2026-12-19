@@ -313,7 +313,8 @@ CONNECT
   running connect again changes nothing that is in place and carries on where a run stopped.
   --cloud-identity-client-id leaves out the cloud permission. A local cluster has no machine setup.
   An identity or role tagged zoorik-created-by=terraform is the Terraform module's: connect adds,
-  changes and removes none of its rights or its pod identity association, and names each it lacks.
+  changes and removes none of its rights or its pod identity association, and names each it lacks;
+  on EKS a Karpenter role the module does not check with the module input karpenter_role_arns.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
   DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on

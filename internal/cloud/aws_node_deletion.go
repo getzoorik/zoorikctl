@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -29,6 +30,8 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
+
+	karpenterCheckStatement = "CheckKarpenterRole"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
@@ -170,7 +173,7 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []s
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": role},
 	}
 	if len(provisionerRoles) > 0 {
-		statements = append(statements, map[string]any{"Sid": "CheckKarpenterRole", "Effect": "Allow",
+		statements = append(statements, map[string]any{"Sid": karpenterCheckStatement, "Effect": "Allow",
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": provisionerRoles})
 	}
 	statements = append(statements,
@@ -410,11 +413,99 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 			"machine or change a group's sizes.")
 	}
 	policyName := nodeRemovalPolicyOf(agent.cluster)
-	policy := nodeRemovalPolicyStep(runner, agent.cluster, agent.name, policyName, roles)
-	plan.Steps = agent.steps(runner, policy)
-	plan.Held = agent.held(runner, heldBy(policy, "node removal and machine offers: the inline policy "+policyName+
-		" as zoorikctl writes it", moduleApply))
+	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name, policyName, roles))
+	plan.Held = agent.held(runner, nodeRemovalHeld(runner, agent.cluster, agent.name, policyName, roles)...)
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), roles: roles}
+}
+
+// nodeRemovalHeld lists what a Terraform module's node-removal policy must allow: everything zoorikctl writes, and the
+// check of each Karpenter role connect found. The module checks only its default Karpenter role unless told the
+// others in karpenter_role_arns.
+func nodeRemovalHeld(runner *Runner, cluster EKSCluster, roleName, policyName string, roles []string) []Held {
+	held := []Held{{What: "node removal and machine offers: the inline policy " + policyName + " as zoorikctl " +
+		"writes it", Fix: moduleApply, Check: func(ctx context.Context) (bool, error) {
+		document, found, err := rolePolicy(ctx, runner, cluster, roleName, policyName)
+		if err != nil || !found {
+			return false, err
+		}
+		return sameDocument(withoutStatement(document, karpenterCheckStatement),
+			nodeRemovalPolicy(cluster, roleName, nil)), nil
+	}}}
+	if len(roles) == 0 {
+		return held
+	}
+	fix := moduleApply
+	if slices.ContainsFunc(roles, func(role string) bool { return role != karpenterControllerRole(cluster) }) {
+		fix = "set the Terraform module's karpenter_role_arns to " + hclList(roles) + ", then apply it again"
+	}
+	return append(held, Held{What: "Karpenter's role check: iam:SimulatePrincipalPolicy on " +
+		strings.Join(roles, ", "), Fix: fix, Check: func(ctx context.Context) (bool, error) {
+		allowed, err := allowedResources(ctx, runner, cluster, roleName, policyName)
+		if err != nil {
+			return false, err
+		}
+		for _, role := range roles {
+			if !allowed[karpenterCheckStatement].has(role) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}})
+}
+
+// karpenterControllerRole is the role connect gives the Karpenter controller it installs, which the Terraform module
+// checks by default.
+func karpenterControllerRole(cluster EKSCluster) string {
+	return "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + namesFor(cluster).controllerRole
+}
+
+// hclList writes values as a Terraform list of strings.
+func hclList(values []string) string {
+	quoted := make([]string, 0, len(values))
+	for _, value := range values {
+		quoted = append(quoted, `"`+value+`"`)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// rolePolicy reads the role's inline policy document. found is false when the role has none.
+func rolePolicy(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
+	json.RawMessage, bool, error) {
+	var got struct {
+		PolicyDocument json.RawMessage `json:"PolicyDocument"`
+	}
+	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
+		"--policy-name", policyName)...), &got)
+	switch {
+	case NotFound(err):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	return got.PolicyDocument, true, nil
+}
+
+// withoutStatement is the policy document without the statement sid.
+func withoutStatement(document json.RawMessage, sid string) json.RawMessage {
+	var policy map[string]any
+	if json.Unmarshal(decodedDocument(document), &policy) != nil {
+		return document
+	}
+	statements, _ := policy["Statement"].([]any)
+	kept := make([]any, 0, len(statements))
+	for _, statement := range statements {
+		if named, _ := statement.(map[string]any); named == nil || named["Sid"] != sid {
+			kept = append(kept, statement)
+		}
+	}
+	if statements != nil {
+		policy["Statement"] = kept
+	}
+	trimmed, err := json.Marshal(policy)
+	if err != nil {
+		return document
+	}
+	return trimmed
 }
 
 func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,
@@ -449,7 +540,7 @@ func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target
 		return nil, false
 	}
 	if len(accounts) == 0 {
-		role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + namesFor(cluster).controllerRole
+		role := karpenterControllerRole(cluster)
 		plan.Found = append(plan.Found, "No Karpenter controller runs yet, so Karpenter's role is "+role+
 			", the one connect creates")
 		return []string{role}, true
