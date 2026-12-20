@@ -232,6 +232,7 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	target := disconnectTarget([]runtime.Object{
 		autoscaler,
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: AgentWorkload, Namespace: AgentNamespace}},
+		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: SpotHandlerWorkload, Namespace: AgentNamespace}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: AgentCredentialSecret, Namespace: AgentNamespace},
 			Data: map[string][]byte{agentCredentialKey: []byte("key")}},
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: AgentConfigMap, Namespace: AgentNamespace},
@@ -257,7 +258,7 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	for _, item := range plan.Items {
 		steps = append(steps, item.Step)
 	}
-	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepGate,
+	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepSpotHandler, releaseStepGate,
 		releaseStepAdmissionPolicy}; !reflect.DeepEqual(steps, want) {
 		t.Fatalf("step 3 = %v, want %v", steps, want)
 	}
@@ -268,6 +269,10 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 		metav1.GetOptions{})
 	if gone, _ := exists(err); gone {
 		t.Fatal("the copy-first gate is still there")
+	}
+	_, err = target.Clientset.AppsV1().DaemonSets(AgentNamespace).Get(ctx, SpotHandlerWorkload, metav1.GetOptions{})
+	if left, _ := exists(err); left {
+		t.Fatal("the spot handler still runs")
 	}
 }
 

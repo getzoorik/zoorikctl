@@ -213,10 +213,11 @@ CONNECT
   the next connect.
 
   The install carries the agent, the workload autoscaler's Recommendation resources, a pod
-  webhook that sizes pods as they are created, and the lock on Zoorik's node pools and the
-  copy-first gate, which act only where Zoorik runs the machines; everything it changes on your own
-  objects is released on disconnect. The webhook and the gate fail open, so neither blocks a pod
-  while it cannot answer.
+  webhook that sizes pods as they are created, the spot handler, a DaemonSet on each spot machine
+  that closes the machine and asks its pods to leave when the cloud gives notice, and the lock on
+  Zoorik's node pools and the copy-first gate, which act only where Zoorik runs the machines;
+  everything it changes on your own objects is released on disconnect. The webhook and the gate
+  fail open, so neither blocks a pod while it cannot answer.
   The connect token decides the organisation and whether live migration is installed; the install
   grants the agent what both engines need to act, and the console's policies, modes and engine
   switches decide what it actually does. Every object is applied as rendered.
@@ -413,11 +414,12 @@ DISCONNECT
        NodePools and every NodeClaim of theirs are gone;
     3. tells Zoorik that the cluster leaves the console; Zoorik revokes the cluster's keys. It
        scales the zoorik-agent Deployment to 0 and waits for its pods to stop. It deletes the
-       ValidatingWebhookConfiguration zoorik-agent-eviction-gate (the copy-first gate) and the
-       zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
-       and scales its Deployment to 0. It deletes the roles, bindings and admission policies
-       labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools and Guard's
-       grants among them, and the namespaces zoorik-lm and zoorik-guard. It hands back
+       DaemonSet zoorik-spot-handler, the ValidatingWebhookConfiguration zoorik-agent-eviction-gate
+       (the copy-first gate) and the zoorik-agent-webhook MutatingWebhookConfiguration, so new pods
+       start at their own sizes, and scales the webhook's Deployment to 0. It deletes the roles,
+       bindings and admission policies labelled app.kubernetes.io/part-of=zoorik-agent, the lock on
+       Zoorik's NodePools, the spot handler's and Guard's grants among them, and the namespaces
+       zoorik-lm and zoorik-guard. It hands back
        what Zoorik changed on your objects, each field only if it is still as Zoorik left it: the
        bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA ScaledObjects, the
        update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
