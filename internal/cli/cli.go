@@ -414,7 +414,8 @@ DISCONNECT
        NodePools and every NodeClaim of theirs are gone;
     3. tells Zoorik that the cluster leaves the console; Zoorik revokes the cluster's keys. It
        scales the zoorik-agent Deployment to 0 and waits for its pods to stop. It deletes the
-       DaemonSet zoorik-spot-handler, the ValidatingWebhookConfiguration zoorik-agent-eviction-gate
+       DaemonSet zoorik-spot-handler, then its eviction check, the ValidatingWebhookConfiguration
+       zoorik-spot-handler-evictions, the ValidatingWebhookConfiguration zoorik-agent-eviction-gate
        (the copy-first gate) and the zoorik-agent-webhook MutatingWebhookConfiguration, so new pods
        start at their own sizes, and scales the webhook's Deployment to 0. It deletes the roles,
        bindings and admission policies labelled app.kubernetes.io/part-of=zoorik-agent, the lock on

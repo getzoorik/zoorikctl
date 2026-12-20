@@ -238,6 +238,7 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: AgentConfigMap, Namespace: AgentNamespace},
 			Data: map[string]string{AgentControlPlaneURLKey: "https://zoorik.test"}},
 		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: EvictionGate}},
+		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: SpotHandlerEvictionCheck}},
 	}, coralObject(KindNodePool, CoralNodePool, nil),
 		coralObject(KindNodeClaim, "zoorik-abc", map[string]string{LabelNodePool: CoralNodePool}), nodeManagerGrant())
 	ctx := context.Background()
@@ -258,8 +259,8 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	for _, item := range plan.Items {
 		steps = append(steps, item.Step)
 	}
-	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepSpotHandler, releaseStepGate,
-		releaseStepAdmissionPolicy}; !reflect.DeepEqual(steps, want) {
+	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepSpotHandler, releaseStepSpotHandlerCheck,
+		releaseStepGate, releaseStepAdmissionPolicy}; !reflect.DeepEqual(steps, want) {
 		t.Fatalf("step 3 = %v, want %v", steps, want)
 	}
 	if err := plan.RemoveActors(ctx, target, func(ReleaseItem) {}); err != nil {
@@ -273,6 +274,11 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	_, err = target.Clientset.AppsV1().DaemonSets(AgentNamespace).Get(ctx, SpotHandlerWorkload, metav1.GetOptions{})
 	if left, _ := exists(err); left {
 		t.Fatal("the spot handler still runs")
+	}
+	_, err = target.Clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx,
+		SpotHandlerEvictionCheck, metav1.GetOptions{})
+	if left, _ := exists(err); left {
+		t.Fatal("the spot handler's eviction check is still there")
 	}
 }
 

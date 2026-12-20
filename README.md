@@ -79,7 +79,8 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   fail open, so neither blocks a pod while it cannot answer;
 - the spot handler, a DaemonSet in `zoorik-agent` that runs only on spot machines: when the cloud gives
   notice that it takes a machine back, it closes that machine and asks each pod on it to leave before
-  the machine goes. Admission policies hold it to its own machine;
+  the machine goes. Admission policies and its own eviction check, the ValidatingWebhookConfiguration
+  `zoorik-spot-handler-evictions`, hold it to its own machine;
 - the admission policy `coral-pool-lock`, which lets only the agent change Zoorik's own node pools;
 - the `Recommendation` and `ActionRequest` resource definitions, and the roles the agent needs, all
   labelled `app.kubernetes.io/part-of=zoorik-agent`;
@@ -184,14 +185,15 @@ asks one question only when `zoorikctl` left Zoorik's access in the cloud.
    each app moves to your pools, its new copy first. `disconnect` waits until their machines are
    gone; a pod that cannot leave holds its machine, and the run names it.
 3. **It removes the rest.** It tells Zoorik that the cluster leaves the console, stops the agent,
-   deletes the spot handler, and removes the lock, the copy-first gate, the webhook, roles and
-   policies. It hands back what Zoorik changed on your autoscalers, workloads and nodes, each field
-   only if it is still as Zoorik left it. On a yes, it removes the access `zoorikctl` granted in the
-   cloud. Last, it deletes the resource definitions, the Helm release and the namespace. Node Auto
-   Provisioning and Karpenter stay installed. Where the live-migration daemon ran, the `zoorik-runc`
-   runtime in containerd's configuration and the daemon's files on the nodes stay, and so does the
-   RuntimeClass `zoorik-runc` unless a Helm uninstall deletes it. Pods a live move restored run on
-   that runtime until they are replaced, so remove those only after those pods are gone.
+   deletes the spot handler and its eviction check, and removes the lock, the copy-first gate, the
+   webhook, roles and policies. It hands back what Zoorik changed on your autoscalers, workloads and
+   nodes, each field only if it is still as Zoorik left it. On a yes, it removes the access
+   `zoorikctl` granted in the cloud. Last, it deletes the resource definitions, the Helm release and
+   the namespace. Node Auto Provisioning and Karpenter stay installed. Where the live-migration
+   daemon ran, the `zoorik-runc` runtime in containerd's configuration and the daemon's files on the
+   nodes stay, and so does the RuntimeClass `zoorik-runc` unless a Helm uninstall deletes it. Pods a
+   live move restored run on that runtime until they are replaced, so remove those only after those
+   pods are gone.
 
 If the connect record is gone, `disconnect` cannot put the pools back: it names each pool with its
 machine count, leaves the counts to you, and leaves `zoorik` and `zoorik-system` for you to delete

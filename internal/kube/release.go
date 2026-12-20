@@ -32,6 +32,8 @@ const (
 
 	SpotHandlerWorkload = "zoorik-spot-handler"
 
+	SpotHandlerEvictionCheck = "zoorik-spot-handler-evictions"
+
 	ReleaseAgentStopTimeout = 90 * time.Second
 	ReleaseNamespaceWait    = 60 * time.Second
 
@@ -39,6 +41,7 @@ const (
 	releaseStepAgent             = "agent"
 	releaseStepZoorik            = "zoorik"
 	releaseStepSpotHandler       = "spot-handler"
+	releaseStepSpotHandlerCheck  = "spot-handler-check"
 	releaseStepGate              = "gate"
 	releaseStepWebhook           = "webhook"
 	releaseStepWebhookWorkload   = "webhook-workload"
@@ -55,6 +58,7 @@ const (
 	nodeManagerPolicy            = "zoorik-agent-node-manager"
 	recommendationResourcePlural = "recommendations"
 	spotHandlerRemoved           = "the spot handler: deleted, so Zoorik stops emptying spot machines on a notice"
+	spotHandlerCheckRemoved      = "the spot handler's eviction check: deleted"
 	actionRequestResourcePlural  = "actionrequests"
 )
 
@@ -123,6 +127,7 @@ type ReleasePlan struct {
 	webhookPresent  bool
 	webhookWorkload bool
 	spotHandler     bool
+	spotCheck       bool
 	grants          []releaseGrant
 	liveMigration   bool
 	guard           bool
@@ -212,6 +217,10 @@ func (p *ReleasePlan) readActors(ctx context.Context, target *Target) error {
 	if p.gatePresent, err = exists(err); err != nil {
 		return err
 	}
+	_, err = admission.ValidatingWebhookConfigurations().Get(ctx, SpotHandlerEvictionCheck, metav1.GetOptions{})
+	if p.spotCheck, err = exists(err); err != nil {
+		return err
+	}
 	_, err = admission.MutatingWebhookConfigurations().Get(ctx, WebhookConfiguration, metav1.GetOptions{})
 	if p.webhookPresent, err = exists(err); err != nil {
 		return err
@@ -251,6 +260,10 @@ func (p *ReleasePlan) items() []ReleaseItem {
 	}
 	if p.spotHandler {
 		add(releaseStepSpotHandler, kindDaemonSet, AgentNamespace, SpotHandlerWorkload, spotHandlerRemoved)
+	}
+	if p.spotCheck {
+		add(releaseStepSpotHandlerCheck, kindValidatingWebhookConfiguration, "", SpotHandlerEvictionCheck,
+			spotHandlerCheckRemoved)
 	}
 	if p.gatePresent {
 		add(releaseStepGate, kindValidatingWebhookConfiguration, "", EvictionGate, "the copy-first gate: deleted")
@@ -380,6 +393,14 @@ func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report f
 			Name: SpotHandlerWorkload, Detail: spotHandlerRemoved})
 	}
 	admission := target.Clientset.AdmissionregistrationV1()
+	if p.spotCheck {
+		err := admission.ValidatingWebhookConfigurations().Delete(ctx, SpotHandlerEvictionCheck, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		report(ReleaseItem{Step: releaseStepSpotHandlerCheck, Kind: kindValidatingWebhookConfiguration,
+			Name: SpotHandlerEvictionCheck, Detail: spotHandlerCheckRemoved})
+	}
 	if p.gatePresent {
 		err := admission.ValidatingWebhookConfigurations().Delete(ctx, EvictionGate, metav1.DeleteOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
