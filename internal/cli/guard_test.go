@@ -162,15 +162,8 @@ func TestConnectWithThreatsOffRemovesTheSensorsNamespace(t *testing.T) {
 
 func TestConnectRemovesTheSensorBeforeItInstallsASetupWithoutOne(t *testing.T) {
 	ctx := context.Background()
-	config := setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)
-	sensor := setupDoc("v1", "ConfigMap", kube.ThreatSensorNamespace, "zoorik-agent-ca", kube.ThreatsGrant, nil)
-	for name, test := range map[string]struct {
-		docs []setup.Document
-		here bool
-	}{
-		"Threats off": {[]setup.Document{config}, false},
-		"Threats on":  {[]setup.Document{config, sensor}, true},
-	} {
+	docs := []setup.Document{setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)}
+	for _, threatsOn := range []bool{false, true} {
 		target := chartTarget()
 		target.Clientset = fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 			Name: kube.ThreatSensorNamespace, Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})
@@ -181,11 +174,11 @@ func TestConnectRemovesTheSensorBeforeItInstallsASetupWithoutOne(t *testing.T) {
 				here = append(here, err == nil)
 				return true, &unstructured.Unstructured{Object: map[string]any{}}, nil
 			})
-		if err := installSetup(ctx, ui.New(io.Discard), target, test.docs, false, ""); err != nil {
+		if err := installSetup(ctx, ui.New(io.Discard), target, docs, false, threatsOn, ""); err != nil {
 			t.Fatal(err)
 		}
-		if len(here) == 0 || here[0] != test.here {
-			t.Errorf("%s: the sensor's namespace at the first apply: %v, want %v", name, here, test.here)
+		if len(here) == 0 || here[0] != threatsOn {
+			t.Errorf("Threats on %v: the sensor's namespace at the first apply: %v", threatsOn, here)
 		}
 	}
 }

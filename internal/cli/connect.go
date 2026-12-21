@@ -350,7 +350,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	warnings.flush()
 
-	if err := installSetup(ctx, out, target, docs, occupant.Chart(), dropped); err != nil {
+	if err := installSetup(ctx, out, target, docs, occupant.Chart(), threatsOn, dropped); err != nil {
 		warnings.flush()
 		return err
 	}
@@ -437,12 +437,10 @@ func (m *nodeManager) cluster() string {
 	return ""
 }
 
-// installSetup removes an earlier install's threat sensor before it applies docs that hold none, so the agent the
-// apply restarts starts without it.
-func installSetup(ctx context.Context, out *ui.Printer, target *kube.Target, docs []setup.Document, chart bool,
-	dropped string) error {
+func installSetup(ctx context.Context, out *ui.Printer, target *kube.Target, docs []setup.Document, chart,
+	threatsOn bool, dropped string) error {
 	out.Section("Install Zoorik Agent")
-	if !kube.SetupHasThreats(docs) {
+	if !threatsOn {
 		removeLeftBehind(ctx, out, target, chart, "Threats", kube.ThreatSensorNamespace, "")
 	}
 	total := len(docs)
