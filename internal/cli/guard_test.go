@@ -20,8 +20,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -154,6 +156,36 @@ func TestConnectWithThreatsOffRemovesTheSensorsNamespace(t *testing.T) {
 		if got := strings.Join(strings.Fields(printed.String()), " "); !strings.Contains(got, test.printed) ||
 			(test.printed == "" && got != "") {
 			t.Errorf("%s: printed %q", name, got)
+		}
+	}
+}
+
+func TestConnectRemovesTheSensorBeforeItInstallsASetupWithoutOne(t *testing.T) {
+	ctx := context.Background()
+	config := setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)
+	sensor := setupDoc("v1", "ConfigMap", kube.ThreatSensorNamespace, "zoorik-agent-ca", kube.ThreatsGrant, nil)
+	for name, test := range map[string]struct {
+		docs []setup.Document
+		here bool
+	}{
+		"Threats off": {[]setup.Document{config}, false},
+		"Threats on":  {[]setup.Document{config, sensor}, true},
+	} {
+		target := chartTarget()
+		target.Clientset = fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: kube.ThreatSensorNamespace, Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})
+		var here []bool
+		target.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("patch", "*",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				_, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.ThreatSensorNamespace, metav1.GetOptions{})
+				here = append(here, err == nil)
+				return true, &unstructured.Unstructured{Object: map[string]any{}}, nil
+			})
+		if err := installSetup(ctx, ui.New(io.Discard), target, test.docs, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		if len(here) == 0 || here[0] != test.here {
+			t.Errorf("%s: the sensor's namespace at the first apply: %v, want %v", name, here, test.here)
 		}
 	}
 }

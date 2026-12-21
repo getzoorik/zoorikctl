@@ -350,28 +350,10 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	warnings.flush()
 
-	out.Section("Install Zoorik Agent")
-	total := len(docs)
-	spinner = out.Spin(fmt.Sprintf("Installing the Zoorik agent (0/%d)...", total))
-	results, err := kube.Apply(ctx, target, docs, func(result kube.Result, done int) {
-		spinner.Note(fmt.Sprintf("%-10s %s", verb(result.Created), result.Object))
-		spinner.Tick(fmt.Sprintf("Installing the Zoorik agent (%d/%d)...", done, total))
-	})
-	if err != nil {
-		spinner.Fail(fmt.Sprintf("Agent install stopped after %d of %d object(s)", len(results), total))
-		if dropped != "" {
-			out.Item("removed " + kube.AgentClusterResourceIDKey + " from " + kube.AgentNamespace +
-				"/" + kube.AgentConfigMap + " before the install stopped")
-		}
-		for _, result := range results {
-			out.Item(verb(result.Created) + " " + result.Object.String())
-		}
+	if err := installSetup(ctx, out, target, docs, occupant.Chart(), dropped); err != nil {
 		warnings.flush()
 		return err
 	}
-	created := createdCount(results)
-	spinner.Success(fmt.Sprintf("Installed the Zoorik agent: %d object(s), %d created, %d updated",
-		len(results), created, len(results)-created))
 	if err := manager.record(ctx, target); err != nil {
 		return err
 	}
@@ -387,9 +369,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if !guardOn && pruned {
 		removeLeftBehind(ctx, out, target, occupant.Chart(), "Guard", kube.GuardNamespace,
 			"; the patched images stay in your registry")
-	}
-	if !threatsOn {
-		removeLeftBehind(ctx, out, target, occupant.Chart(), "Threats", kube.ThreatSensorNamespace, "")
 	}
 	if !liveMigration {
 		if pruned {
@@ -456,6 +435,37 @@ func (m *nodeManager) cluster() string {
 		}
 	}
 	return ""
+}
+
+// installSetup removes an earlier install's threat sensor before it applies docs that hold none, so the agent the
+// apply restarts starts without it.
+func installSetup(ctx context.Context, out *ui.Printer, target *kube.Target, docs []setup.Document, chart bool,
+	dropped string) error {
+	out.Section("Install Zoorik Agent")
+	if !kube.SetupHasThreats(docs) {
+		removeLeftBehind(ctx, out, target, chart, "Threats", kube.ThreatSensorNamespace, "")
+	}
+	total := len(docs)
+	spinner := out.Spin(fmt.Sprintf("Installing the Zoorik agent (0/%d)...", total))
+	results, err := kube.Apply(ctx, target, docs, func(result kube.Result, done int) {
+		spinner.Note(fmt.Sprintf("%-10s %s", verb(result.Created), result.Object))
+		spinner.Tick(fmt.Sprintf("Installing the Zoorik agent (%d/%d)...", done, total))
+	})
+	if err != nil {
+		spinner.Fail(fmt.Sprintf("Agent install stopped after %d of %d object(s)", len(results), total))
+		if dropped != "" {
+			out.Item("removed " + kube.AgentClusterResourceIDKey + " from " + kube.AgentNamespace +
+				"/" + kube.AgentConfigMap + " before the install stopped")
+		}
+		for _, result := range results {
+			out.Item(verb(result.Created) + " " + result.Object.String())
+		}
+		return err
+	}
+	created := createdCount(results)
+	spinner.Success(fmt.Sprintf("Installed the Zoorik agent: %d object(s), %d created, %d updated",
+		len(results), created, len(results)-created))
+	return nil
 }
 
 func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
