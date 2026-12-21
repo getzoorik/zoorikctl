@@ -224,37 +224,6 @@ func TestHandBackEndsWhatTheGateHolds(t *testing.T) {
 	}
 }
 
-func TestHandBackRemovesTheSpotHandlersMarkOnlyWhereItIs(t *testing.T) {
-	kept := map[string]string{"example.com/note": "kept"}
-	marked := node("spot", "", true, nil)
-	marked.Annotations = map[string]string{AnnotationSpotNotWatched: "2026-12-21T05:13:07Z", "example.com/note": "kept"}
-	watched := node("watched", "", true, nil)
-	watched.Annotations = map[string]string{"example.com/note": "kept"}
-	target := disconnectTarget([]runtime.Object{marked, watched})
-	ctx := context.Background()
-	plan, err := PlanRelease(ctx, target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var handed []ReleaseItem
-	if err := plan.HandBack(ctx, target, func(item ReleaseItem) { handed = append(handed, item) }); err != nil {
-		t.Fatal(err)
-	}
-	want := []ReleaseItem{{Step: releaseStepNode, Kind: kindNode, Name: "spot", Detail: "Zoorik's notes removed"}}
-	if !reflect.DeepEqual(handed, want) {
-		t.Fatalf("handed back %v, want %v", handed, want)
-	}
-	for _, name := range []string{"spot", "watched"} {
-		got, err := target.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(got.Annotations, kept) {
-			t.Errorf("node %s keeps %v, want %v", name, got.Annotations, kept)
-		}
-	}
-}
-
 func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	stopped := int32(0)
 	autoscaler := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-autoscaler",
@@ -263,13 +232,11 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	target := disconnectTarget([]runtime.Object{
 		autoscaler,
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: AgentWorkload, Namespace: AgentNamespace}},
-		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: SpotHandlerWorkload, Namespace: AgentNamespace}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: AgentCredentialSecret, Namespace: AgentNamespace},
 			Data: map[string][]byte{agentCredentialKey: []byte("key")}},
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: AgentConfigMap, Namespace: AgentNamespace},
 			Data: map[string]string{AgentControlPlaneURLKey: "https://zoorik.test"}},
 		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: EvictionGate}},
-		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: SpotHandlerEvictionCheck}},
 	}, coralObject(KindNodePool, CoralNodePool, nil),
 		coralObject(KindNodeClaim, "zoorik-abc", map[string]string{LabelNodePool: CoralNodePool}), nodeManagerGrant())
 	ctx := context.Background()
@@ -290,8 +257,8 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	for _, item := range plan.Items {
 		steps = append(steps, item.Step)
 	}
-	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepSpotHandler, releaseStepSpotHandlerCheck,
-		releaseStepGate, releaseStepAdmissionPolicy}; !reflect.DeepEqual(steps, want) {
+	if want := []string{releaseStepZoorik, releaseStepAgent, releaseStepGate,
+		releaseStepAdmissionPolicy}; !reflect.DeepEqual(steps, want) {
 		t.Fatalf("step 3 = %v, want %v", steps, want)
 	}
 	if err := plan.RemoveActors(ctx, target, func(ReleaseItem) {}); err != nil {
@@ -301,15 +268,6 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 		metav1.GetOptions{})
 	if gone, _ := exists(err); gone {
 		t.Fatal("the copy-first gate is still there")
-	}
-	_, err = target.Clientset.AppsV1().DaemonSets(AgentNamespace).Get(ctx, SpotHandlerWorkload, metav1.GetOptions{})
-	if left, _ := exists(err); left {
-		t.Fatal("the spot handler still runs")
-	}
-	_, err = target.Clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx,
-		SpotHandlerEvictionCheck, metav1.GetOptions{})
-	if left, _ := exists(err); left {
-		t.Fatal("the spot handler's eviction check is still there")
 	}
 }
 
