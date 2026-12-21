@@ -74,15 +74,7 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	if options.Guard {
 		registries.Push = options.GuardRegistry
 	}
-	var resource, kept *kube.ClusterResource
-	if options.ClusterResourceGiven {
-		resource = clusterResourceOf(options.ClusterResourceID)
-	} else {
-		kept = clusterResourceOf(options.ClusterResourceID)
-	}
-	runner := &cloud.Runner{OnRun: func(command cloud.Command) { out.Log("  $ " + command.String()) }}
-	input := cloud.Input{Target: target, Resource: resource, Kept: kept, Region: identity.Region,
-		Occupant: occupant.CloudIdentityClientID}
+	runner, input := cloudInput(out, target, identity, occupant, options)
 	spinner := out.Spin("Reading what " + providerName(identity.Cloud) + " holds for Guard...")
 	switch identity.Cloud {
 	case kube.CloudAzure:
@@ -126,6 +118,19 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 		out.Success("Guard may now read " + reads + ".")
 	}
 	return g, nil
+}
+
+func cloudInput(out *ui.Printer, target *kube.Target, identity kube.Identity, occupant kube.Occupant,
+	options *connectOptions) (*cloud.Runner, cloud.Input) {
+	var resource, kept *kube.ClusterResource
+	if options.ClusterResourceGiven {
+		resource = clusterResourceOf(options.ClusterResourceID)
+	} else {
+		kept = clusterResourceOf(options.ClusterResourceID)
+	}
+	runner := &cloud.Runner{OnRun: func(command cloud.Command) { out.Log("  $ " + command.String()) }}
+	return runner, cloud.Input{Target: target, Resource: resource, Kept: kept, Region: identity.Region,
+		Occupant: occupant.CloudIdentityClientID}
 }
 
 func (g *guardGrant) unread(ctx context.Context, out *ui.Printer, err error) error {

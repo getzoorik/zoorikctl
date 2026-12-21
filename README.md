@@ -95,6 +95,9 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   inside a pod. It runs the open-source Tetragon engine with the machine's network, its process list
   read-only and five Linux capabilities, `SYS_ADMIN` among them, and sends the agent only what
   matches a rule, with secret values in commands blanked. A later connect with Threats off removes it.
+- only when the connect token has Containment on: the rights to change a pod's labels to cut it off
+  and to create and delete the network policies `zoorik-contained-*`, and the ConfigMap
+  `zoorik-agent-guard-containments`, where the agent keeps each containment it runs.
 
 On an agent installed from the `coral-agent` chart (with Helm, Terraform, the AKS app or the EKS
 add-on), `connect` applies only the node-manager grant, which the chart does not ship, changes and
@@ -154,6 +157,17 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   `AcrPush` on `--guard-registry`, each described `Zoorik Guard for <cluster id>`. On EKS: the inline
   policy `ZoorikGuardRegistry-<cluster>-<hash>`, which may describe the cluster, read those ECR
   repositories and, with `--guard`, push under `guard/` in `--guard-registry`.
+- **Guard's snapshot storage** (`connect`, when the connect token has Containment on), in your own
+  account, kept 30 days, which the same identity or role may only add to: Guard can't read, change or
+  delete a snapshot, and nothing of it reaches Zoorik. On AKS: the storage account
+  `zoorikguard<hash>` (or `--snapshot-storage`) in the cluster's resource group, its container
+  `snapshots`, the lifecycle rule `zoorik-snapshots`, and the custom role "Zoorik Guard snapshot
+  writer", which may only add a blob, on that container, described `Zoorik Guard for <cluster id>`. On
+  EKS: the bucket `zoorik-guard-snapshots-<hash>` (or `--snapshot-storage`) with all four public access
+  blocks on, its lifecycle rule `zoorik-snapshots`, and the inline policy
+  `zoorik-guard-snapshots-<cluster>`, which may only add a file under `snapshots/` where none of that
+  name is. A later connect with Containment off, and disconnect, remove that access; the storage and
+  its snapshots stay and delete themselves after 30 days.
 - An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
   none of its rights and names each one it lacks, with the module input that adds it where there is
   one: `app_registries` or `guard_registry` for Guard's registries, `karpenter_role_arns` for a

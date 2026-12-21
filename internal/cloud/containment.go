@@ -1,0 +1,524 @@
+package cloud
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/getzoorik/zoorikctl/internal/kube"
+)
+
+const (
+	containmentTitle = "Guard's snapshot storage"
+
+	snapshotContainer = "snapshots"
+
+	snapshotPrefix = "snapshots/"
+
+	snapshotDays = 30
+
+	snapshotRule = "zoorik-snapshots"
+
+	snapshotWriterRole = "Zoorik Guard snapshot writer"
+
+	snapshotWriterRoleDescription = "Lets the zoorik-agent of one AKS cluster add snapshots to Guard's snapshot " +
+		"container. It cannot read, overwrite or delete one."
+
+	snapshotAddAction = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action"
+
+	snapshotAccountPrefix = "zoorikguard"
+
+	snapshotAccountHash = 13
+
+	snapshotBucketPrefix = "zoorik-guard-snapshots-"
+
+	snapshotBucketHash = 12
+
+	snapshotPolicyPrefix = "zoorik-guard-snapshots-"
+
+	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken."
+)
+
+var (
+	snapshotWriter = customRole{name: snapshotWriterRole, description: snapshotWriterRoleDescription,
+		dataActions: []string{snapshotAddAction}, allows: "add a snapshot to the container it is assigned on, never " +
+			"read, overwrite or delete one"}
+
+	storageAccountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+
+	bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
+	aksContainment = purpose{aim: "Guard cannot keep a snapshot", allowed: "create storage accounts, managed " +
+		"identities, custom roles and role assignments in the cluster's subscription (Owner, or Contributor with " +
+		"User Access Administrator)", gives: "Guard's snapshot storage"}
+
+	eksContainment = purpose{aim: "Guard cannot keep a snapshot", allowed: "create S3 buckets and their lifecycle " +
+		"rules, IAM roles, their inline policies and EKS pod identity associations in the cluster's account",
+		gives: "Guard's snapshot storage"}
+
+	aksContainmentOff = purpose{aim: "Guard's add-only access to the snapshot storage cannot be removed",
+		allowed: "read the cluster and delete role assignments in the cluster's subscription"}
+
+	eksContainmentOff = purpose{aim: "Guard's add-only access to the snapshot storage cannot be removed",
+		allowed: "read the agent's IAM role and delete its inline policies in the cluster's account"}
+)
+
+type Containment struct {
+	NodeDeletion
+	Storage string
+	Shown   string
+}
+
+func ValidSnapshotStorage(name string) bool {
+	return bucketName.MatchString(name)
+}
+
+func snapshotAccountOf(cluster AzureCluster) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(cluster.ID())))
+	return snapshotAccountPrefix + hex.EncodeToString(sum[:])[:snapshotAccountHash]
+}
+
+func snapshotBucketOf(cluster EKSCluster) string {
+	sum := sha256.Sum256([]byte(cluster.ARN()))
+	return snapshotBucketPrefix + hex.EncodeToString(sum[:])[:snapshotBucketHash]
+}
+
+func snapshotPolicyOf(cluster EKSCluster) string {
+	return boundedName(snapshotPolicyPrefix, cluster.Name, inlinePolicyNameLimit)
+}
+
+func containmentNote(shown string) string {
+	return "Containment is on, so Guard can cut a pod off, stop it, and add snapshots to " + shown + ", kept " +
+		fmt.Sprint(snapshotDays) + " days. Guard can't read, change or delete a snapshot."
+}
+
+type storageAccount struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ResourceGroup string `json:"resourceGroup"`
+}
+
+func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name string) Containment {
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: containmentTitle, Credential: "your Azure CLI sign-in (az)"}
+	agent, ok := agentIdentityAKS(ctx, runner, &plan, input, aksContainment)
+	if !ok {
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	if agent.module {
+		plan.block("The agent's identity "+agent.chosen.Name+" was made by the Terraform module, which does not set "+
+			"up containment.", "Turn Containment off in the Connect dialog, or connect with an identity zoorikctl "+
+			"makes. Nothing has been changed for containment.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	cluster := agent.cluster
+	subscription := cluster.Subscription
+	account := name
+	if account == "" {
+		account = snapshotAccountOf(cluster)
+	}
+	if !storageAccountName.MatchString(account) {
+		plan.block("--snapshot-storage "+account+" is not an Azure storage account name: 3 to 24 lowercase "+
+			"letters and digits.", "Pass --snapshot-storage with such a name, or leave it out, and run this again. "+
+			"Nothing has been changed.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	var accounts []storageAccount
+	if err := runner.JSON(ctx, Cmd(azureCLI, "storage", "account", "list", "--subscription", subscription, "-o",
+		"json"), &accounts); err != nil {
+		plan.block("Azure would not list the storage accounts of subscription "+subscription+": "+err.Error(),
+			"Check that your sign-in may read them, and run this again. Nothing has been changed.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	group, exists := cluster.ResourceGroup, false
+	for _, found := range accounts {
+		if strings.EqualFold(found.Name, account) {
+			group, exists = found.ResourceGroup, true
+			plan.Found = append(plan.Found, "Storage account "+account+" in "+group)
+		}
+	}
+	if !exists {
+		var named struct {
+			NameAvailable bool `json:"nameAvailable"`
+		}
+		if err := runner.JSON(ctx, Cmd(azureCLI, "storage", "account", "check-name", "--name", account, "-o",
+			"json"), &named); err != nil {
+			plan.block("Azure would not say whether the storage account name "+account+" is free: "+err.Error(),
+				"Check your sign-in, and run this again. Nothing has been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
+		if !named.NameAvailable {
+			plan.block("The storage account name "+account+" is taken outside subscription "+subscription+".",
+				"Pass --snapshot-storage with another name, and run this again. Nothing has been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
+	}
+	extended, ok := roleToDefine(ctx, runner, &plan, subscription, snapshotWriter)
+	if !ok {
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	accountID := "/subscriptions/" + subscription + "/resourceGroups/" + group +
+		"/providers/Microsoft.Storage/storageAccounts/" + account
+	shown := account + "/" + snapshotContainer
+	plan.note(containmentNote(shown))
+	present := func(ctx context.Context) (bool, error) {
+		var listed []storageAccount
+		if err := runner.JSON(ctx, Cmd(azureCLI, "storage", "account", "list", "--subscription", subscription,
+			"--resource-group", group, "-o", "json"), &listed); err != nil {
+			return false, err
+		}
+		for _, found := range listed {
+			if strings.EqualFold(found.Name, account) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	plan.Steps = append(plan.Steps, agent.steps...)
+	plan.Steps = append(plan.Steps,
+		storageAccountStep(runner, cluster, agent.location, subscription, group, account, present),
+		snapshotContainerStep(runner, subscription, group, account, present),
+		managementPolicyStep(runner, subscription, group, account, present),
+		roleDefinitionStep(runner, subscription, snapshotWriter, extended),
+		guardAssignmentStep(runner, cluster, agent, snapshotWriterRole, rememberRole(func(ctx context.Context) (
+			string, error) {
+			return snapshotWriter.id(ctx, runner, subscription)
+		}), accountID+"/blobServices/default/containers/"+snapshotContainer, "the container "+shown,
+			"It lets the identity add a snapshot to "+shown+" and nothing else: it cannot read, overwrite or "+
+				"delete one, or reach another container."))
+	return Containment{NodeDeletion: NodeDeletion{Plan: plan, Bind: agent.bind(runner)},
+		Storage: "https://" + account + ".blob.core.windows.net/" + snapshotContainer, Shown: shown}
+}
+
+func storageAccountStep(runner *Runner, cluster AzureCluster, location, subscription, group, account string,
+	present func(ctx context.Context) (bool, error)) Step {
+	args := []string{"storage", "account", "create", "--subscription", subscription, "--resource-group", group,
+		"--name", account}
+	if location != "" {
+		args = append(args, "--location", location)
+	}
+	create := Cmd(azureCLI, append(args, "--kind", "StorageV2", "--sku", "Standard_LRS", "--https-only", "true",
+		"--min-tls-version", "TLS1_2", "--allow-blob-public-access", "false", "--allow-shared-key-access", "false",
+		"--tags", clusterTag+"="+clusterTagValue(cluster.ID()), createdByTag+"="+createdByZoorikctl, "-o",
+		"none")...)
+	return Step{
+		Title: "Create the storage account " + account + " in " + group,
+		Why: "Guard keeps each snapshot there, in your subscription, and nothing of it reaches Zoorik. It takes " +
+			"HTTPS only, no public access and no shared keys.",
+		Commands: []string{create.String()},
+		Check:    present,
+		Apply: func(ctx context.Context, note func(string)) error {
+			done, err := present(ctx)
+			if err != nil || done {
+				return err
+			}
+			return runner.Run(ctx, create)
+		},
+	}
+}
+
+func snapshotContainerStep(runner *Runner, subscription, group, account string,
+	present func(ctx context.Context) (bool, error)) Step {
+	selector := []string{"--subscription", subscription, "--resource-group", group, "--storage-account", account,
+		"--name", snapshotContainer}
+	create := Cmd(azureCLI, append(append([]string{"storage", "container-rm", "create"}, selector...), "-o",
+		"none")...)
+	exists := func(ctx context.Context) (bool, error) {
+		if there, err := present(ctx); err != nil || !there {
+			return false, err
+		}
+		var found struct {
+			Exists bool `json:"exists"`
+		}
+		err := runner.JSON(ctx, Cmd(azureCLI, append(append([]string{"storage", "container-rm", "exists"},
+			selector...), "-o", "json")...), &found)
+		return found.Exists, err
+	}
+	return Step{
+		Title:    "Create the container " + snapshotContainer + " in " + account,
+		Why:      "Guard adds each snapshot to it.",
+		Commands: []string{create.String()},
+		Check:    exists,
+		Apply: func(ctx context.Context, note func(string)) error {
+			done, err := exists(ctx)
+			if err != nil || done {
+				return err
+			}
+			return runner.Run(ctx, create)
+		},
+	}
+}
+
+func snapshotLifecycleRuleAzure() map[string]any {
+	return map[string]any{"enabled": true, "name": snapshotRule, "type": "Lifecycle", "definition": map[string]any{
+		"actions": map[string]any{"baseBlob": map[string]any{"delete": map[string]any{
+			"daysAfterCreationGreaterThan": snapshotDays}}},
+		"filters": map[string]any{"blobTypes": []string{"blockBlob"}, "prefixMatch": []string{snapshotPrefix}}}}
+}
+
+func managementPolicyStep(runner *Runner, subscription, group, account string,
+	present func(ctx context.Context) (bool, error)) Step {
+	selector := []string{"--subscription", subscription, "--resource-group", group, "--account-name", account}
+	rules := func(ctx context.Context) ([]json.RawMessage, bool, error) {
+		if there, err := present(ctx); err != nil || !there {
+			return nil, false, err
+		}
+		var shown struct {
+			Policy struct {
+				Rules []json.RawMessage `json:"rules"`
+			} `json:"policy"`
+		}
+		err := runner.JSON(ctx, Cmd(azureCLI, append(append([]string{"storage", "account", "management-policy",
+			"show"}, selector...), "-o", "json")...), &shown)
+		if stderrHas(err, "ManagementPolicyNotFound", "No ManagementPolicy found") || NotFound(err) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return shown.Policy.Rules, hasRuleNamed(shown.Policy.Rules, "name", snapshotRule), nil
+	}
+	policy := func(existing []json.RawMessage) Command {
+		all := append(append([]any{}, rawValues(existing)...), snapshotLifecycleRuleAzure())
+		return Cmd(azureCLI, append(append([]string{"storage", "account", "management-policy", "create"},
+			selector...), "--policy", compactJSON(map[string]any{"rules": all}), "-o", "none")...)
+	}
+	return Step{
+		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
+		Why: "The lifecycle rule " + snapshotRule + " deletes the block blobs under " + snapshotPrefix + " " +
+			fmt.Sprint(snapshotDays) + " days after creation. The account's other rules stay, and you may change " +
+			"this one.",
+		Commands: []string{policy(nil).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			_, done, err := rules(ctx)
+			return done, err
+		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			existing, done, err := rules(ctx)
+			if err != nil || done {
+				return err
+			}
+			return runner.Run(ctx, policy(existing))
+		},
+	}
+}
+
+func hasRuleNamed(rules []json.RawMessage, key, name string) bool {
+	for _, raw := range rules {
+		var rule map[string]any
+		if json.Unmarshal(raw, &rule) == nil && rule[key] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func rawValues(raws []json.RawMessage) []any {
+	values := make([]any, 0, len(raws))
+	for _, raw := range raws {
+		values = append(values, raw)
+	}
+	return values
+}
+
+func snapshotPolicy(cluster EKSCluster, bucket string) string {
+	resource := "arn:" + cluster.Partition + ":s3:::" + bucket + "/" + snapshotPrefix + "*"
+	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{
+		map[string]any{"Sid": "AddSnapshotsOnly", "Effect": "Allow", "Action": "s3:PutObject", "Resource": resource,
+			"Condition": map[string]any{"Null": map[string]any{"s3:if-none-match": "false"}}},
+		map[string]any{"Sid": "AddSnapshotsInParts", "Effect": "Allow", "Action": "s3:PutObject",
+			"Resource":  resource,
+			"Condition": map[string]any{"Bool": map[string]any{"s3:ObjectCreationOperation": "false"}}},
+	}})
+}
+
+func snapshotLifecycleRuleAWS() map[string]any {
+	return map[string]any{"ID": snapshotRule, "Status": "Enabled", "Filter": map[string]any{"Prefix": snapshotPrefix},
+		"Expiration":                     map[string]any{"Days": snapshotDays},
+		"AbortIncompleteMultipartUpload": map[string]any{"DaysAfterInitiation": snapshotDays}}
+}
+
+func s3Host(cluster EKSCluster) string {
+	if strings.HasPrefix(cluster.Partition, "aws-cn") {
+		return "s3." + cluster.Region + ".amazonaws.com.cn"
+	}
+	return "s3." + cluster.Region + ".amazonaws.com"
+}
+
+func PlanContainmentEKS(ctx context.Context, runner *Runner, input Input, name string) Containment {
+	plan := Plan{Cloud: kube.CloudAWS, Provisioner: containmentTitle, Credential: "your AWS CLI credentials (aws)"}
+	agent, ok := agentRoleEKS(ctx, runner, &plan, input, eksContainment)
+	if !ok {
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	if agent.module {
+		plan.block("The agent's role "+agent.name+" was made by the Terraform module, which does not set up "+
+			"containment.", "Turn Containment off in the Connect dialog, or connect with a role zoorikctl makes. "+
+			"Nothing has been changed for containment.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
+	cluster := agent.cluster
+	bucket := name
+	if bucket == "" {
+		bucket = snapshotBucketOf(cluster)
+	}
+	exists, err := bucketHere(ctx, runner, cluster, bucket)
+	switch {
+	case stderrHas(err, "(403)", "Forbidden"):
+		plan.block("The bucket "+bucket+" is not in account "+cluster.Account+", or your credentials may not read "+
+			"it.", "Pass --snapshot-storage with a bucket of this account, or with a free name, and run this again. "+
+			"Nothing has been changed.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	case err != nil:
+		plan.block("AWS would not say whether the bucket "+bucket+" exists: "+err.Error(),
+			"Check that your credentials may read S3 buckets in account "+cluster.Account+", and run this again. "+
+				"Nothing has been changed.")
+		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+	case exists:
+		plan.Found = append(plan.Found, "Bucket "+bucket+" in account "+cluster.Account)
+	}
+	policyName := snapshotPolicyOf(cluster)
+	plan.note(containmentNote(bucket))
+	plan.Steps = append([]Step{bucketStep(runner, cluster, bucket), lifecycleStep(runner, cluster, bucket)},
+		agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName, snapshotPolicy(cluster, bucket),
+			"Allow "+agent.name+" to add snapshots to "+bucket,
+			"The inline policy "+policyName+" lets it add a file under "+snapshotPrefix+" in "+bucket+" only "+
+				"when no file of that name is there, so it never reads, replaces or deletes a snapshot. The policy "+
+				"is named for this cluster, so it never replaces another cluster's."))...)
+	return Containment{NodeDeletion: NodeDeletion{Plan: plan, Bind: agent.bind(runner)},
+		Storage: "https://" + bucket + "." + s3Host(cluster), Shown: bucket}
+}
+
+func bucketHere(ctx context.Context, runner *Runner, cluster EKSCluster, bucket string) (bool, error) {
+	err := runner.Run(ctx, Cmd(awsCLI, awsArgs(cluster, "s3api", "head-bucket", "--bucket", bucket,
+		"--expected-bucket-owner", cluster.Account)...))
+	if stderrHas(err, "(404)", "Not Found", "NoSuchBucket") {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func bucketStep(runner *Runner, cluster EKSCluster, bucket string) Step {
+	args := []string{"s3api", "create-bucket", "--bucket", bucket}
+	if cluster.Region != "us-east-1" {
+		args = append(args, "--create-bucket-configuration", "LocationConstraint="+cluster.Region)
+	}
+	create := Cmd(awsCLI, awsArgs(cluster, args...)...)
+	block := Cmd(awsCLI, awsArgs(cluster, "s3api", "put-public-access-block", "--bucket", bucket,
+		"--public-access-block-configuration",
+		"BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true")...)
+	present := func(ctx context.Context) (bool, error) {
+		return bucketHere(ctx, runner, cluster, bucket)
+	}
+	return Step{
+		Title: "Create the bucket " + bucket + " in " + cluster.Region,
+		Why: "Guard keeps each snapshot there, in your account, and nothing of it reaches Zoorik. All four public " +
+			"access blocks are on.",
+		Commands: []string{create.String(), block.String()},
+		Check:    present,
+		Apply: func(ctx context.Context, note func(string)) error {
+			done, err := present(ctx)
+			if err != nil || done {
+				return err
+			}
+			if err := runner.Run(ctx, create); err != nil {
+				return err
+			}
+			return runner.Run(ctx, block)
+		},
+	}
+}
+
+func lifecycleStep(runner *Runner, cluster EKSCluster, bucket string) Step {
+	rules := func(ctx context.Context) ([]json.RawMessage, bool, error) {
+		var shown struct {
+			Rules []json.RawMessage `json:"Rules"`
+		}
+		err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "s3api", "get-bucket-lifecycle-configuration",
+			"--bucket", bucket)...), &shown)
+		if stderrHas(err, "NoSuchLifecycleConfiguration", "NoSuchBucket", "(404)") {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		return shown.Rules, hasRuleNamed(shown.Rules, "ID", snapshotRule), nil
+	}
+	put := func(existing []json.RawMessage) Command {
+		all := append(append([]any{}, rawValues(existing)...), snapshotLifecycleRuleAWS())
+		return Cmd(awsCLI, awsArgs(cluster, "s3api", "put-bucket-lifecycle-configuration", "--bucket", bucket,
+			"--lifecycle-configuration", compactJSON(map[string]any{"Rules": all}))...)
+	}
+	return Step{
+		Title: "Delete each snapshot in " + bucket + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
+		Why: "The lifecycle rule " + snapshotRule + " expires the objects under " + snapshotPrefix + " after " +
+			fmt.Sprint(snapshotDays) + " days, and aborts an upload left unfinished after " + fmt.Sprint(snapshotDays) +
+			" days. The bucket's other rules stay, and you may change this one.",
+		Commands: []string{put(nil).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			_, done, err := rules(ctx)
+			return done, err
+		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			existing, done, err := rules(ctx)
+			if err != nil || done {
+				return err
+			}
+			return runner.Run(ctx, put(existing))
+		},
+	}
+}
+
+func snapshotAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster) ([]string, error) {
+	return describedAssignments(ctx, runner, cluster, cluster.Subscription, []string{snapshotWriterRole})
+}
+
+func PlanContainmentOffAKS(ctx context.Context, runner *Runner, input Input) Plan {
+	plan := Plan{Cloud: kube.CloudAzure, Provisioner: containmentTitle, Credential: "your Azure CLI sign-in (az)"}
+	cluster, _, _, ok := signInAKS(ctx, runner, &plan, input, aksContainmentOff)
+	if !ok {
+		return plan
+	}
+	ids, err := snapshotAssignmentsIn(ctx, runner, cluster)
+	if err != nil {
+		plan.block("Azure would not list the role assignments of subscription "+cluster.Subscription+": "+
+			err.Error(), "Check that your sign-in may read them, and run this again. Nothing has been changed.")
+		return plan
+	}
+	if len(ids) > 0 {
+		plan.Found = append(plan.Found, fmt.Sprintf("%d \"%s\" assignment(s) for this cluster", len(ids),
+			snapshotWriterRole))
+		plan.Steps = append(plan.Steps, describedAssignmentRemovalStep(runner, cluster.Subscription,
+			"Guard's add-only access to the snapshot storage",
+			"It let the agent's identity add snapshots to the storage. "+SnapshotsStay, ids,
+			func(ctx context.Context) ([]string, error) { return snapshotAssignmentsIn(ctx, runner, cluster) }))
+	}
+	return plan
+}
+
+func PlanContainmentOffEKS(ctx context.Context, runner *Runner, input Input) Plan {
+	plan := Plan{Cloud: kube.CloudAWS, Provisioner: containmentTitle, Credential: "your AWS CLI credentials (aws)"}
+	agent, ok := agentRoleEKS(ctx, runner, &plan, input, eksContainmentOff)
+	if !ok {
+		return plan
+	}
+	policy := snapshotPolicyOf(agent.cluster)
+	present, err := hasInlinePolicy(ctx, runner, agent.cluster, agent.name, policy)
+	if err != nil {
+		plan.block("AWS would not read the inline policies of "+agent.name+": "+err.Error(),
+			"Check that your credentials may read IAM roles in account "+agent.cluster.Account+", and run this "+
+				"again. Nothing has been changed.")
+		return plan
+	}
+	if present {
+		plan.Found = append(plan.Found, "Role "+agent.name+" holds the inline policy "+policy)
+		plan.Steps = append(plan.Steps, policyRemovalStep(runner, agent.cluster, agent.name, policy,
+			snapshotPolicyRemoved))
+	}
+	return plan
+}
+
+const snapshotPolicyRemoved = "It let the role add snapshots to the snapshot storage. " + SnapshotsStay

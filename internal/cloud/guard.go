@@ -422,19 +422,24 @@ func scopeAssignments(ctx context.Context, runner *Runner, subscription, scope, 
 	return ids, nil
 }
 
-// guardAssignmentsIn lists the AcrPull and AcrPush assignments described as Guard's for this cluster in the
-// subscription and, in the cluster's own subscription, where its one cluster read is, the "Zoorik Cluster Reader v1"
-// assignment.
 func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string) ([]string,
 	error) {
-	roles := []string{acrPullRole, acrPushRole}
+	var custom []string
 	if strings.EqualFold(subscription, cluster.Subscription) {
-		readers, err := customRoles(ctx, runner, subscription, clusterReaderRole)
+		custom = []string{clusterReaderRole, snapshotWriterRole}
+	}
+	return describedAssignments(ctx, runner, cluster, subscription, custom, acrPullRole, acrPushRole)
+}
+
+func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string,
+	custom []string, roles ...string) ([]string, error) {
+	for _, name := range custom {
+		defined, err := customRoles(ctx, runner, subscription, name)
 		if err != nil {
 			return nil, err
 		}
-		for _, reader := range readers {
-			roles = append(roles, reader.ID)
+		for _, role := range defined {
+			roles = append(roles, role.ID)
 		}
 	}
 	var ids []string
@@ -472,14 +477,20 @@ func planGuardCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluste
 }
 
 func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, subscription string, idsAtPlan []string) Step {
-	assigned := func(ctx context.Context) ([]string, error) {
+	return describedAssignmentRemovalStep(runner, subscription, "Guard's role assignments in subscription "+
+		subscription, "They let the agent's identity read this cluster, pull the apps' images, push Guard's patched "+
+		"images and add snapshots to Guard's snapshot storage. The patched images stay in the registry. "+
+		SnapshotsStay, idsAtPlan, func(ctx context.Context) ([]string, error) {
 		return guardAssignmentsIn(ctx, runner, cluster, subscription)
-	}
-	cleanup := &lockedCleanup{what: "Guard's role assignments in subscription " + subscription}
+	})
+}
+
+func describedAssignmentRemovalStep(runner *Runner, subscription, what, why string, idsAtPlan []string,
+	assigned func(ctx context.Context) ([]string, error)) Step {
+	cleanup := &lockedCleanup{what: what}
 	return Step{
-		Title: "Remove Guard's role assignments in subscription " + subscription,
-		Why: "They let the agent's identity read this cluster, pull the apps' images and push Guard's patched " +
-			"images. The patched images stay in the registry.",
+		Title:    "Remove " + what,
+		Why:      why,
 		Commands: []string{unassignCommand(subscription, idsAtPlan).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			ids, err := assigned(ctx)

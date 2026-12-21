@@ -105,15 +105,15 @@ type roleDefinition struct {
 	Permissions      []rolePermission `json:"permissions"`
 }
 
-func (d roleDefinition) only(allowed []string) bool {
-	var actions, others []string
+func (d roleDefinition) only(allowed []string, allowedData ...string) bool {
+	var actions, data, others []string
 	for _, permission := range d.Permissions {
 		actions = append(actions, permission.Actions...)
+		data = append(data, permission.DataActions...)
 		others = append(others, permission.NotActions...)
-		others = append(others, permission.DataActions...)
 		others = append(others, permission.NotDataActions...)
 	}
-	return len(others) == 0 && sameSet(actions, allowed)
+	return len(others) == 0 && sameSet(actions, allowed) && sameSet(data, allowedData)
 }
 
 func (d roleDefinition) allows() string {
@@ -141,6 +141,7 @@ type customRole struct {
 	name        string
 	description string
 	actions     []string
+	dataActions []string
 	allows      string
 }
 
@@ -161,9 +162,9 @@ func (r customRole) document(scopes []string) map[string]any {
 		"Name":             r.name,
 		"IsCustom":         true,
 		"Description":      r.description,
-		"Actions":          r.actions,
+		"Actions":          append([]string{}, r.actions...),
 		"NotActions":       []string{},
-		"DataActions":      []string{},
+		"DataActions":      append([]string{}, r.dataActions...),
 		"NotDataActions":   []string{},
 		"AssignableScopes": scopes,
 	}
@@ -181,18 +182,19 @@ func (r customRole) extension(existing roleDefinition, subscription string) stri
 }
 
 func (r customRole) id(ctx context.Context, runner *Runner, subscription string) (string, error) {
-	return customRoleID(ctx, runner, subscription, r.name, r.actions)
+	return customRoleID(ctx, runner, subscription, r.name, r.actions, r.dataActions...)
 }
 
 // agentIdentity is the managed identity the agent signs in with. module is set when a Terraform module made it: then
 // steps change none of its rights, and held lists the ones connect only checks.
 type agentIdentity struct {
-	cluster AzureCluster
-	chosen  azureIdentity
-	show    Command
-	steps   []Step
-	module  bool
-	held    []Held
+	cluster  AzureCluster
+	location string
+	chosen   azureIdentity
+	show     Command
+	steps    []Step
+	module   bool
+	held     []Held
 }
 
 func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentIdentity, bool) {
@@ -243,7 +245,7 @@ func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Inp
 
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
 		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
-	agent := agentIdentity{cluster: cluster, chosen: chosen, show: identityShow,
+	agent := agentIdentity{cluster: cluster, location: shown.Location, chosen: chosen, show: identityShow,
 		module: tagValue(chosen.Tags, createdByTag) == createdByTerraform}
 	if agent.module {
 		plan.Module = chosen.Name
@@ -941,7 +943,7 @@ func federatedCredentialStep(runner *Runner, cluster AzureCluster, chosen azureI
 // assignable here.
 func roleDefinitionStep(runner *Runner, subscription string, role customRole, extended *roleDefinition) Step {
 	ready := func(ctx context.Context) (bool, error) {
-		return customRoleReady(ctx, runner, subscription, role.name, role.actions)
+		return customRoleReady(ctx, runner, subscription, role.name, role.actions, role.dataActions...)
 	}
 	unlisted := fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
 		role.name, subscription, crdWait)
@@ -995,7 +997,8 @@ func roleDefinitionStep(runner *Runner, subscription string, role customRole, ex
 				return awaitListed(ctx, note, fmt.Errorf("a custom role named %q already exists in this Azure "+
 					"tenant, in a subscription your sign-in cannot list; check that it allows exactly %s and nothing "+
 					"else, add \"/subscriptions/%s\" to its AssignableScopes with az role definition update, and run "+
-					"this again: %w", role.name, strings.Join(role.actions, ", "), subscription, err))
+					"this again: %w", role.name, strings.Join(append(append([]string{}, role.actions...),
+					role.dataActions...), ", "), subscription, err))
 			}
 			if err != nil {
 				return err
@@ -1352,20 +1355,20 @@ func roleListed(ctx context.Context, note func(string), subscription string,
 	return waitFor(ctx, func() (bool, error) { return ready(ctx) })
 }
 
-func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string) (bool,
-	error) {
-	id, err := customRoleID(ctx, runner, subscription, role, actions)
+func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string,
+	dataActions ...string) (bool, error) {
+	id, err := customRoleID(ctx, runner, subscription, role, actions, dataActions...)
 	return id != "", err
 }
 
-func customRoleID(ctx context.Context, runner *Runner, subscription, role string, actions []string) (string,
-	error) {
+func customRoleID(ctx context.Context, runner *Runner, subscription, role string, actions []string,
+	dataActions ...string) (string, error) {
 	definitions, err := customRoles(ctx, runner, subscription, role)
 	if err != nil || len(definitions) == 0 {
 		return "", err
 	}
 	for _, definition := range definitions {
-		if !definition.only(actions) {
+		if !definition.only(actions, dataActions...) {
 			return "", nil
 		}
 	}
@@ -1381,13 +1384,13 @@ func roleToDefine(ctx context.Context, runner *Runner, plan *Plan, subscription 
 		return nil, false
 	}
 	if len(definitions) > 0 {
-		return nil, !blockCustomRole(plan, role.name, role.actions, definitions[0])
+		return nil, !blockCustomRole(plan, role.name, role.actions, definitions[0], role.dataActions...)
 	}
 	existing, found := definedElsewhere(ctx, runner, subscription, role.name)
 	if !found {
 		return nil, true
 	}
-	if blockCustomRole(plan, role.name, role.actions, existing) {
+	if blockCustomRole(plan, role.name, role.actions, existing, role.dataActions...) {
 		return nil, false
 	}
 	plan.Found = append(plan.Found, "The role \""+role.name+"\" is already defined in this Azure tenant, "+
@@ -1438,8 +1441,9 @@ func tenantSubscriptions(ctx context.Context, runner *Runner, subscription strin
 	return subscriptions
 }
 
-func blockCustomRole(plan *Plan, role string, actions []string, definition roleDefinition) bool {
-	if definition.only(actions) {
+func blockCustomRole(plan *Plan, role string, actions []string, definition roleDefinition,
+	dataActions ...string) bool {
+	if definition.only(actions, dataActions...) {
 		return false
 	}
 	scope := "/subscriptions/<subscription>"
@@ -1450,7 +1454,8 @@ func blockCustomRole(plan *Plan, role string, actions []string, definition roleD
 		") and allows "+definition.allows()+", not exactly what zoorikctl defines, so zoorikctl will not assign it.",
 		"Check what it allows and where it is assigned (`az role definition list --custom-role-only true --name "+
 			kube.ShellWord(role)+" --scope "+scope+" -o json`). If it is an older or hand-made copy of "+
-			"Zoorik's role, set its actions to exactly "+strings.Join(actions, ", ")+" with `az role "+
+			"Zoorik's role, set its actions to exactly "+strings.Join(append(append([]string{}, actions...),
+			dataActions...), ", ")+" with `az role "+
 			"definition update`, or delete it; then run this again. Nothing has been changed.")
 	return true
 }

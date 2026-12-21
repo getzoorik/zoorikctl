@@ -164,6 +164,7 @@ USAGE
                             [--cloud-identity-client-id=<client-id|role-arn>]
                             [--webhook-host-network]
                             [--guard --guard-registry=<registry>]
+                            [--snapshot-storage=<account|bucket>]
   zoorikctl cluster disconnect [--kube-context=<context>] [--yes] [--dry-run]
   zoorikctl cluster grant-node-manager [--kube-context=<context>] [--cluster-resource-id=<arm-id|eks-arn>]
                                        [--dry-run] [--yes]
@@ -376,6 +377,25 @@ CONNECT
   them, and sends the agent only what matches a rule, with secret values in commands blanked. A
   later connect with Threats off removes the sensor, its rights and its namespace.
 
+  Containment. With Containment on in the Connect dialog, under Threats, Guard can cut a pod off,
+  save its snapshot and stop it. The agent gets three rights: change a pod's labels to cut it off,
+  write network policies named zoorik-contained-*, and add files to your own snapshot storage,
+  which connect makes with your az or aws sign-in, kept 30 days. On AKS: the storage account
+  zoorikguard<hash> in the cluster's resource group (HTTPS only, no public access, no shared keys),
+  its container snapshots, the lifecycle rule zoorik-snapshots that deletes each snapshot 30 days
+  after it was taken, and the custom role "Zoorik Guard snapshot writer", which may only add a
+  blob, assigned to the agent's identity on that container with the description "Zoorik Guard for
+  <cluster id>". On EKS: the bucket zoorik-guard-snapshots-<hash> with all four public access
+  blocks on, its lifecycle rule zoorik-snapshots (expire after 30 days, and abort an unfinished
+  upload after 30 days), and the inline policy zoorik-guard-snapshots-<cluster> on the agent's
+  role, which may only add a file under snapshots/ where none of that name is. Guard can't read,
+  change or delete a snapshot, and nothing of it reaches Zoorik. Containment needs AKS or EKS, and
+  an identity or role zoorikctl makes: --cloud-identity-client-id and the Terraform module's
+  leave it out. A later connect with Containment off, and disconnect, remove that role assignment
+  or inline policy; the storage and its snapshots stay and delete themselves after 30 days.
+  --snapshot-storage The storage account (AKS) or S3 bucket (EKS) to keep the snapshots in,
+                     made when it is missing; without it connect names one from the cluster.
+
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,
                      for a control plane that cannot reach pod IPs (EKS with an overlay CNI, some
@@ -438,10 +458,11 @@ DISCONNECT
        "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription;
        the federated credential and the managed identity zoorik-agent-<cluster>, only when
        zoorikctl created that identity; the seven roles, unless something else is still assigned
-       them or your sign-in may not delete them; and Guard's "AcrPull", "AcrPush" and "Zoorik
-       Cluster Reader v1" assignments described "Zoorik Guard for <cluster id>". On
-       EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
-       ZoorikGuardRegistry-<cluster>-<hash>, and the pod identity association and the IAM role
+       them or your sign-in may not delete them; and Guard's "AcrPull", "AcrPush", "Zoorik
+       Cluster Reader v1" and "Zoorik Guard snapshot writer" assignments described "Zoorik Guard
+       for <cluster id>". On EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash>,
+       ZoorikGuardRegistry-<cluster>-<hash> and zoorik-guard-snapshots-<cluster>, and the pod
+       identity association and the IAM role
        zoorik-agent-<cluster>, only when zoorikctl created that role.
        An identity or role zoorikctl did not create keeps everything else it holds. Last, it
        uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.

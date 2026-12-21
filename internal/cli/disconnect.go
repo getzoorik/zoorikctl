@@ -381,13 +381,13 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 		changes.Disconnect = cloud.PlanDisconnectAKS(ctx, runner, input, recorded, lost)
 		created = "the \"Zoorik Node Manager v1\", \"Zoorik Node Removal v2\" or \"Zoorik Node Removal v1\" role " +
 			"assignments on the cluster, the \"Zoorik Machine Offer Reader v2\", \"Zoorik Spot Quota Reader v1\" or " +
-			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the \"AcrPull\", \"AcrPush\" and " +
-			"\"Zoorik Cluster Reader v1\" assignments described \"Zoorik Guard for <cluster id>\" and the managed " +
-			"identity zoorik-agent-<cluster> in its resource group"
+			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the \"AcrPull\", \"AcrPush\", " +
+			"\"Zoorik Cluster Reader v1\" and \"Zoorik Guard snapshot writer\" assignments described \"Zoorik Guard " +
+			"for <cluster id>\" and the managed identity zoorik-agent-<cluster> in its resource group"
 	case kube.CloudAWS:
 		changes.Disconnect = cloud.PlanDisconnectEKS(ctx, runner, input, recorded, lost)
-		created = "the inline policies ZoorikNodeRemoval-<cluster>-<hash> and ZoorikGuardRegistry-<cluster>-<hash> " +
-			"on the agent's role and the IAM role zoorik-agent-<cluster>"
+		created = "the inline policies ZoorikNodeRemoval-<cluster>-<hash>, ZoorikGuardRegistry-<cluster>-<hash> " +
+			"and zoorik-guard-snapshots-<cluster> on the agent's role and the IAM role zoorik-agent-<cluster>"
 	}
 	spinner.Stop()
 	if changes.Undo.Cluster != "" {
