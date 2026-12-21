@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -768,13 +769,17 @@ func printPlan(out *ui.Printer, target *kube.Target, summary setup.Summary, dryR
 // printShortPlan says in one or two lines what connect installs; --verbose and --dry-run print the full plan.
 func printShortPlan(out *ui.Printer, target *kube.Target, summary setup.Summary, liveMigration bool) {
 	out.Section("Agent Setup")
-	adds := "the agent and its pod webhook"
-	if liveMigration {
-		adds = "the agent, its pod webhook and the live-migration daemon, a privileged pod that adds the runtime " +
-			"zoorik-runc to each Linux node's containerd and restarts containerd (--verbose prints the details)"
+	adds := []string{"the agent", "its pod webhook"}
+	if slices.Contains(summary.Objects, setup.Object{Kind: "DaemonSet", Name: kube.SpotHandlerWorkload,
+		Namespace: kube.AgentNamespace}) {
+		adds = append(adds, "the spot handler on each spot machine")
 	}
-	out.Info(fmt.Sprintf("Installs %s into %s: %d objects, needs cluster-admin", adds, target.ContextName,
-		len(summary.Objects)))
+	if liveMigration {
+		adds = append(adds, "the live-migration daemon, a privileged pod that adds the runtime zoorik-runc to each "+
+			"Linux node's containerd and restarts containerd (--verbose prints the details)")
+	}
+	out.Info(fmt.Sprintf("Installs %s and %s into %s: %d objects, needs cluster-admin",
+		strings.Join(adds[:len(adds)-1], ", "), adds[len(adds)-1], target.ContextName, len(summary.Objects)))
 	out.Detail("--dry-run prints every object and command without changing anything.")
 }
 
