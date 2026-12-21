@@ -14,13 +14,16 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
 	"github.com/getzoorik/zoorikctl/internal/refusal"
+	"github.com/getzoorik/zoorikctl/internal/setup"
 	"github.com/getzoorik/zoorikctl/internal/ui"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -71,7 +74,7 @@ func TestGuardOffAddsNoGuardStep(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	var printed bytes.Buffer
 	g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false)
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false, false)
 	if err != nil || g.unfinished || len(g.grant.Steps) > 0 {
 		t.Fatalf("unfinished %v, %d step(s), %v", g.unfinished, len(g.grant.Steps), err)
 	}
@@ -101,10 +104,82 @@ esac`), 0o755); err != nil {
 	t.Setenv("PATH", dir)
 	var printed bytes.Buffer
 	_, _ = askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, true)
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, true, false)
 	commands, err := os.ReadFile(ran)
 	if err != nil || !strings.Contains(string(commands), " create ") {
 		t.Fatalf("no change was made with no terminal and no question:\n%s\n%s", commands, printed.String())
+	}
+}
+
+func TestConnectNamesThreatsOnlyWhenTheSetupHoldsTheSensor(t *testing.T) {
+	line := "Threats is on, so a sensor runs on each Linux machine, in namespace zoorik-threat-sensor"
+	for name, test := range map[string]struct {
+		docs  []setup.Document
+		named bool
+	}{
+		"Guard alone": {guardSetup(), false},
+		"Guard and Threats": {append(guardSetup(), setupDoc("apps/v1", "DaemonSet", kube.ThreatSensorNamespace,
+			"zoorik-threat-sensor", kube.ThreatsGrant, nil)), true},
+	} {
+		var printed bytes.Buffer
+		if _, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
+			kube.Identity{Cloud: kube.CloudLocal}, kube.Occupant{}, guardOptions(), &nodeManager{}, true,
+			kube.SetupHasThreats(test.docs)); err != nil {
+			t.Fatal(err)
+		}
+		if named := strings.Contains(strings.Join(strings.Fields(printed.String()), " "), line); named != test.named {
+			t.Errorf("%s: Threats named %v, want %v\n%s", name, named, test.named, printed.String())
+		}
+	}
+}
+
+func TestConnectWithThreatsOffRemovesTheSensorsNamespace(t *testing.T) {
+	ctx := context.Background()
+	for name, test := range map[string]struct {
+		annotations map[string]string
+		gone        bool
+		printed     string
+	}{
+		"an earlier connect's": {nil, true, "Removed Threats from an earlier install (namespace zoorik-threat-sensor " +
+			"deleted), as this connect does not turn it on"},
+		"the chart's": {chartOwned, false, ""},
+	} {
+		target := &kube.Target{Clientset: fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: kube.ThreatSensorNamespace, Annotations: test.annotations,
+			Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})}
+		var printed bytes.Buffer
+		removeLeftBehind(ctx, ui.New(&printed), target, false, "Threats", kube.ThreatSensorNamespace, "")
+		_, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.ThreatSensorNamespace, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) != test.gone {
+			t.Errorf("%s: namespace gone %v, want %v", name, apierrors.IsNotFound(err), test.gone)
+		}
+		if got := strings.Join(strings.Fields(printed.String()), " "); !strings.Contains(got, test.printed) ||
+			(test.printed == "" && got != "") {
+			t.Errorf("%s: printed %q", name, got)
+		}
+	}
+}
+
+func TestConnectRemovesTheSensorBeforeItInstallsASetupWithoutOne(t *testing.T) {
+	ctx := context.Background()
+	docs := []setup.Document{setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)}
+	for _, threatsOn := range []bool{false, true} {
+		target := chartTarget()
+		target.Clientset = fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: kube.ThreatSensorNamespace, Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})
+		var here []bool
+		target.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("patch", "*",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				_, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.ThreatSensorNamespace, metav1.GetOptions{})
+				here = append(here, err == nil)
+				return true, &unstructured.Unstructured{Object: map[string]any{}}, nil
+			})
+		if err := installSetup(ctx, ui.New(io.Discard), target, docs, false, threatsOn, ""); err != nil {
+			t.Fatal(err)
+		}
+		if len(here) == 0 || here[0] != threatsOn {
+			t.Errorf("Threats on %v: the sensor's namespace at the first apply: %v", threatsOn, here)
+		}
 	}
 }
 

@@ -178,7 +178,8 @@ func TestConnectLeavesTheChartsObjectsAndGuardToTheChart(t *testing.T) {
 		}
 		got := strings.Join(strings.Fields(printed.String()), " ")
 		lines := append([]string{"The agent was installed from its chart (" + test.route + "), so connect applies " +
-			"only the node-manager grant, which the chart does not ship, and Guard is as the chart installs it"},
+			"only the node-manager grant, which the chart does not ship, and Guard and Threats are as the chart " +
+			"installs them"},
 			test.left...)
 		for _, line := range lines {
 			if !strings.Contains(got, line) {
@@ -332,7 +333,7 @@ func TestGuardNamesTheRegistriesATerraformIdentityLacks(t *testing.T) {
 	var printed bytes.Buffer
 	g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
 		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{Present: true, CloudIdentityClientID: "client"}, options,
-		&nodeManager{}, true)
+		&nodeManager{}, true, false)
 	if err != nil || !g.unfinished || g.binding == nil || g.binding.Identity != "client" {
 		t.Fatalf("unfinished %v, binding %+v, %v\n%s", g.unfinished, g.binding, err, printed.String())
 	}
@@ -383,7 +384,7 @@ func TestPruneKeepsWhatTheChartOwnsInTheCluster(t *testing.T) {
 		Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}, Annotations: chartOwned}}
 	target := &kube.Target{Clientset: fake.NewSimpleClientset(guardNamespace)}
 	var printed bytes.Buffer
-	removeStaleGuard(ctx, ui.New(&printed), target, false)
+	removeLeftBehind(ctx, ui.New(&printed), target, false, "Guard", kube.GuardNamespace, "")
 	if _, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.GuardNamespace, metav1.GetOptions{}); err != nil {
 		t.Fatalf("the chart's %s is gone: %v\n%s", kube.GuardNamespace, err, printed.String())
 	}

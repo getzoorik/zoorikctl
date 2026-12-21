@@ -41,8 +41,6 @@ const (
 	releaseStepWebhookWorkload   = "webhook-workload"
 	releaseStepGrant             = "grant"
 	releaseStepAdmissionPolicy   = "admission-policy"
-	releaseStepLiveMigration     = "live-migration"
-	releaseStepGuard             = "guard"
 	releaseStepCRD               = "crd"
 	releaseStepHelm              = "helm"
 	releaseStepNamespace         = "namespace"
@@ -106,6 +104,23 @@ func (g releaseGrant) item(detail string) ReleaseItem {
 	return ReleaseItem{Step: step, Kind: g.kind, Namespace: g.namespace, Name: g.name, Detail: detail}
 }
 
+type zoorikPart struct {
+	namespace string
+	what      string
+	stays     string
+}
+
+func (p zoorikPart) item(detail string) ReleaseItem {
+	return ReleaseItem{Step: releaseStepNamespace, Kind: kindNamespace, Name: p.namespace,
+		Detail: p.what + ": " + detail + p.stays}
+}
+
+var zoorikParts = []zoorikPart{
+	{namespace: LiveMigrationNamespace, what: "the live-migration daemon"},
+	{namespace: ThreatSensorNamespace, what: "the threat sensor"},
+	{namespace: GuardNamespace, what: "Guard's scan and patch pods", stays: "; the patched images stay in your registry"},
+}
+
 type ReleasePlan struct {
 	Wake            []ReleaseItem
 	PutBack         []ReleaseItem
@@ -119,8 +134,7 @@ type ReleasePlan struct {
 	webhookPresent  bool
 	webhookWorkload bool
 	grants          []releaseGrant
-	liveMigration   bool
-	guard           bool
+	parts           []zoorikPart
 	floors          []autoscalerFloor
 	hpas            []autoscalingv2.HorizontalPodAutoscaler
 	vpas            []unstructured.Unstructured
@@ -210,11 +224,16 @@ func (p *ReleasePlan) readActors(ctx context.Context, target *Target) error {
 	if p.grants, err = labelledGrants(ctx, target); err != nil {
 		return err
 	}
-	if p.guard, err = GuardInstalled(ctx, target); err != nil {
-		return err
+	for _, part := range zoorikParts {
+		namespace, err := zoorikNamespaceNamed(ctx, target, part.namespace)
+		if err != nil {
+			return err
+		}
+		if namespace != nil {
+			p.parts = append(p.parts, part)
+		}
 	}
-	p.liveMigration, err = LiveMigrationInstalled(ctx, target)
-	return err
+	return nil
 }
 
 func (p *ReleasePlan) readDefinitions(ctx context.Context, target *Target) error {
@@ -253,11 +272,8 @@ func (p *ReleasePlan) items() []ReleaseItem {
 	for _, grant := range p.grants {
 		items = append(items, grant.item("deleted"))
 	}
-	if p.liveMigration {
-		add(releaseStepLiveMigration, kindNamespace, "", LiveMigrationNamespace, "the live-migration daemon: deleted")
-	}
-	if p.guard {
-		add(releaseStepGuard, kindNamespace, "", GuardNamespace, guardRemoved("deleted"))
+	for _, part := range p.parts {
+		items = append(items, part.item("deleted"))
 	}
 	items = append(items, p.handBackItems()...)
 	for _, name := range p.crds {
@@ -390,27 +406,18 @@ func (p *ReleasePlan) RemoveActors(ctx context.Context, target *Target, report f
 		}
 		report(grant.item("deleted"))
 	}
-	if p.liveMigration {
-		detail, err := deleteNamespaceNamed(ctx, target, LiveMigrationNamespace)
+	for _, part := range p.parts {
+		detail, err := RemoveNamespace(ctx, target, part.namespace)
 		if err != nil {
 			return err
 		}
-		report(ReleaseItem{Step: releaseStepLiveMigration, Kind: kindNamespace, Name: LiveMigrationNamespace,
-			Detail: "the live-migration daemon: " + detail})
-	}
-	if p.guard {
-		detail, err := RemoveGuard(ctx, target)
-		if err != nil {
-			return err
-		}
-		report(ReleaseItem{Step: releaseStepGuard, Kind: kindNamespace, Name: GuardNamespace,
-			Detail: guardRemoved(detail)})
+		report(part.item(detail))
 	}
 	return nil
 }
 
 func (p *ReleasePlan) Refresh(ctx context.Context, target *Target, found func(ReleaseItem)) error {
-	if !p.agentPresent && !p.liveMigration && !p.guard {
+	if !p.agentPresent && len(p.parts) == 0 {
 		return nil
 	}
 	fresh, err := PlanRelease(ctx, target)
@@ -457,7 +464,7 @@ func (p *ReleasePlan) DeleteNamespace(ctx context.Context, target *Target, repor
 	if !p.namespace {
 		return nil
 	}
-	detail, err := deleteNamespaceNamed(ctx, target, AgentNamespace)
+	detail, err := RemoveNamespace(ctx, target, AgentNamespace)
 	if err != nil {
 		return err
 	}
@@ -475,7 +482,7 @@ func exists(err error) (bool, error) {
 	return false, err
 }
 
-func deleteNamespaceNamed(ctx context.Context, target *Target, name string) (string, error) {
+func RemoveNamespace(ctx context.Context, target *Target, name string) (string, error) {
 	namespaces := target.Clientset.CoreV1().Namespaces()
 	err := namespaces.Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {

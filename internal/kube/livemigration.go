@@ -12,22 +12,7 @@ import (
 
 const GrantLabel = ZoorikKeyPrefix + "grant"
 
-func LiveMigrationInstalled(ctx context.Context, target *Target) (bool, error) {
-	return zoorikNamespace(ctx, target, LiveMigrationNamespace)
-}
-
-func zoorikNamespace(ctx context.Context, target *Target, name string) (bool, error) {
-	namespace, err := zoorikNamespaceNamed(ctx, target, name)
-	return namespace != nil, err
-}
-
-// LiveMigrationLeftBehind says whether an earlier install's live-migration daemon is here for connect to remove: the
-// chart does not own it.
-func LiveMigrationLeftBehind(ctx context.Context, target *Target, chart bool) (bool, error) {
-	return leftBehind(ctx, target, LiveMigrationNamespace, chart)
-}
-
-func leftBehind(ctx context.Context, target *Target, name string, chart bool) (bool, error) {
+func LeftBehind(ctx context.Context, target *Target, name string, chart bool) (bool, error) {
 	namespace, err := zoorikNamespaceNamed(ctx, target, name)
 	return namespace != nil && !ChartOwns(namespace, chart), err
 }
@@ -44,10 +29,6 @@ func zoorikNamespaceNamed(ctx context.Context, target *Target, name string) (*co
 		return nil, nil
 	}
 	return namespace, nil
-}
-
-func RemoveLiveMigration(ctx context.Context, target *Target) (string, error) {
-	return deleteNamespaceNamed(ctx, target, LiveMigrationNamespace)
 }
 
 func SetupHasLiveMigration(docs []setup.Document) bool {

@@ -255,6 +255,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	threatsOn := kube.SetupHasThreats(docs)
 	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
@@ -271,7 +272,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn)
+	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn, threatsOn)
 	if err != nil {
 		return err
 	}
@@ -349,28 +350,10 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	warnings.flush()
 
-	out.Section("Install Zoorik Agent")
-	total := len(docs)
-	spinner = out.Spin(fmt.Sprintf("Installing the Zoorik agent (0/%d)...", total))
-	results, err := kube.Apply(ctx, target, docs, func(result kube.Result, done int) {
-		spinner.Note(fmt.Sprintf("%-10s %s", verb(result.Created), result.Object))
-		spinner.Tick(fmt.Sprintf("Installing the Zoorik agent (%d/%d)...", done, total))
-	})
-	if err != nil {
-		spinner.Fail(fmt.Sprintf("Agent install stopped after %d of %d object(s)", len(results), total))
-		if dropped != "" {
-			out.Item("removed " + kube.AgentClusterResourceIDKey + " from " + kube.AgentNamespace +
-				"/" + kube.AgentConfigMap + " before the install stopped")
-		}
-		for _, result := range results {
-			out.Item(verb(result.Created) + " " + result.Object.String())
-		}
+	if err := installSetup(ctx, out, target, docs, occupant.Chart(), threatsOn, dropped); err != nil {
 		warnings.flush()
 		return err
 	}
-	created := createdCount(results)
-	spinner.Success(fmt.Sprintf("Installed the Zoorik agent: %d object(s), %d created, %d updated",
-		len(results), created, len(results)-created))
 	if err := manager.record(ctx, target); err != nil {
 		return err
 	}
@@ -384,7 +367,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	pruned := pruneStaleGrants(ctx, out, target, docs, occupant.Chart())
 	pruneStaleObjects(ctx, out, target, docs, occupant.Chart())
 	if !guardOn && pruned {
-		removeStaleGuard(ctx, out, target, occupant.Chart())
+		removeLeftBehind(ctx, out, target, occupant.Chart(), "Guard", kube.GuardNamespace,
+			"; the patched images stay in your registry")
 	}
 	if !liveMigration {
 		if pruned {
@@ -451,6 +435,35 @@ func (m *nodeManager) cluster() string {
 		}
 	}
 	return ""
+}
+
+func installSetup(ctx context.Context, out *ui.Printer, target *kube.Target, docs []setup.Document, chart,
+	threatsOn bool, dropped string) error {
+	out.Section("Install Zoorik Agent")
+	if !threatsOn {
+		removeLeftBehind(ctx, out, target, chart, "Threats", kube.ThreatSensorNamespace, "")
+	}
+	total := len(docs)
+	spinner := out.Spin(fmt.Sprintf("Installing the Zoorik agent (0/%d)...", total))
+	results, err := kube.Apply(ctx, target, docs, func(result kube.Result, done int) {
+		spinner.Note(fmt.Sprintf("%-10s %s", verb(result.Created), result.Object))
+		spinner.Tick(fmt.Sprintf("Installing the Zoorik agent (%d/%d)...", done, total))
+	})
+	if err != nil {
+		spinner.Fail(fmt.Sprintf("Agent install stopped after %d of %d object(s)", len(results), total))
+		if dropped != "" {
+			out.Item("removed " + kube.AgentClusterResourceIDKey + " from " + kube.AgentNamespace +
+				"/" + kube.AgentConfigMap + " before the install stopped")
+		}
+		for _, result := range results {
+			out.Item(verb(result.Created) + " " + result.Object.String())
+		}
+		return err
+	}
+	created := createdCount(results)
+	spinner.Success(fmt.Sprintf("Installed the Zoorik agent: %d object(s), %d created, %d updated",
+		len(results), created, len(results)-created))
+	return nil
 }
 
 func pruneStaleGrants(ctx context.Context, out *ui.Printer, target *kube.Target,
@@ -701,7 +714,7 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 }
 
 func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
-	installed, err := kube.LiveMigrationLeftBehind(ctx, target, chart)
+	installed, err := kube.LeftBehind(ctx, target, kube.LiveMigrationNamespace, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+
@@ -711,7 +724,7 @@ func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube
 	if !installed {
 		return
 	}
-	detail, err := kube.RemoveLiveMigration(ctx, target)
+	detail, err := kube.RemoveNamespace(ctx, target, kube.LiveMigrationNamespace)
 	if err != nil {
 		out.Warn("The live-migration daemon from an earlier install could not be removed")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This setup does not contain it; remove it with `" +

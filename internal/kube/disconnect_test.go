@@ -10,6 +10,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -268,6 +269,53 @@ func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 		metav1.GetOptions{})
 	if gone, _ := exists(err); gone {
 		t.Fatal("the copy-first gate is still there")
+	}
+}
+
+func TestDisconnectRemovesTheThreatSensorAndItsRights(t *testing.T) {
+	meta := func(namespace, name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: zoorikLabels}
+	}
+	target := disconnectTarget([]runtime.Object{
+		&corev1.Namespace{ObjectMeta: meta("", ThreatSensorNamespace)},
+		&corev1.Namespace{ObjectMeta: meta("", GuardNamespace)},
+		&rbacv1.ClusterRole{ObjectMeta: meta("", "zoorik-threat-sensor")},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: meta("", "zoorik-threat-sensor")},
+		&rbacv1.Role{ObjectMeta: meta(ThreatSensorNamespace, "zoorik-agent-threats")},
+		&rbacv1.RoleBinding{ObjectMeta: meta(ThreatSensorNamespace, "zoorik-agent-threats")},
+	})
+	ctx := context.Background()
+	plan, err := PlanRelease(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planned, removed []string
+	for _, item := range plan.Items {
+		if item.Step != releaseStepZoorik {
+			planned = append(planned, item.Describe())
+		}
+	}
+	want := []string{
+		"ClusterRoleBinding zoorik-threat-sensor: deleted",
+		"ClusterRole zoorik-threat-sensor: deleted",
+		"RoleBinding zoorik-threat-sensor/zoorik-agent-threats: deleted",
+		"Role zoorik-threat-sensor/zoorik-agent-threats: deleted",
+		"Namespace zoorik-threat-sensor: the threat sensor: deleted",
+		"Namespace zoorik-guard: Guard's scan and patch pods: deleted; the patched images stay in your registry",
+	}
+	if !reflect.DeepEqual(planned, want) {
+		t.Fatalf("planned %q, want %q", planned, want)
+	}
+	if err := plan.RemoveActors(ctx, target, func(item ReleaseItem) {
+		removed = append(removed, item.Describe())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(removed, want) {
+		t.Fatalf("removed %q, want %q", removed, want)
+	}
+	if again, err := PlanRelease(ctx, target); err != nil || !again.Empty() {
+		t.Fatalf("a second disconnect still finds %v, %v", again.Items, err)
 	}
 }
 
