@@ -89,12 +89,17 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   Zoorik's runc wrapper at `/usr/local/bin/zoorik-runc`, records the node's runc at
   `/etc/zoorik/runc-real`, rewrites `/etc/containerd/config.toml` with a second runtime,
   `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
-  `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
+  `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages;
+- only when the connect token has Threats on: the DaemonSet `zoorik-threat-sensor` in the namespace
+  `zoorik-threat-sensor`, one pod on each Linux machine, which shows an attack while it happens
+  inside a pod. It runs the open-source Tetragon engine with the machine's network, its process list
+  read-only and five Linux capabilities, `SYS_ADMIN` among them, and sends the agent only what
+  matches a rule, with secret values in commands blanked. A later connect with Threats off removes it.
 
 On an agent installed from the `coral-agent` chart (with Helm, Terraform, the AKS app or the EKS
 add-on), `connect` applies only the node-manager grant, which the chart does not ship, changes and
-deletes none of the objects the chart owns, and Guard is as the chart installs it. When the agent's
-service account names another identity, or the agent another cluster resource, than the ones
+deletes none of the objects the chart owns, and Guard and Threats are as the chart installs them. When
+the agent's service account names another identity, or the agent another cluster resource, than the ones
 `connect` finds, it prints what to set, the way the route takes it: `serviceAccount.azureClientId`
 and `clusterResourceId` as chart values, the managed identity in the AKS app's form, or the EKS
 add-on's service account role. On EKS, when EKS Pod Identity hands the agent its role and the

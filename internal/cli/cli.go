@@ -224,8 +224,8 @@ CONNECT
   the agent container's CORAL_AGENT_INSTALLED_BY names the route, or Helm's metadata is on its
   objects), connect applies only the node-manager grant, which the chart does not ship, and changes
   and deletes no object the chart owns: one with Helm's metadata, or one zoorikctl never applied.
-  Guard is as the chart installs it, whatever the connect token says, and --guard is set aside
-  when the chart has Guard off. --cluster-resource-id, --cloud-identity-client-id and
+  Guard and Threats are as the chart installs them, whatever the connect token says, and --guard is
+  set aside when the chart has Guard off. --cluster-resource-id, --cloud-identity-client-id and
   --webhook-host-network are the chart's own values there. When the agent's service account names
   another identity, or the agent another cluster resource, than the ones connect finds, connect
   prints what to set, the way the route takes it: serviceAccount.azureClientId=<client id> and
@@ -369,6 +369,13 @@ CONNECT
   yourself. A later connect with Guard off removes Guard's grants and deletes the namespace
   zoorik-guard. Guard's cloud access stays until disconnect. Patched images are never deleted.
 
+  Threats. Threats shows an attack while it happens inside a pod. With Threats on in the Connect
+  dialog, under Guard, connect adds the sensor: DaemonSet zoorik-threat-sensor in the namespace
+  zoorik-threat-sensor, one pod on each Linux machine. It runs the open-source Tetragon engine with
+  the machine's network, its process list read-only and five Linux capabilities, SYS_ADMIN among
+  them, and sends the agent only what matches a rule, with secret values in commands blanked. A
+  later connect with Threats off removes the sensor, its rights and its namespace.
+
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,
                      for a control plane that cannot reach pod IPs (EKS with an overlay CNI, some
@@ -417,8 +424,9 @@ DISCONNECT
        zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
        and scales its Deployment to 0. It deletes the roles, bindings and admission policies
        labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools and Guard's
-       grants among them, and the namespaces zoorik-lm and zoorik-guard. It hands back
-       what Zoorik changed on your objects, each field only if it is still as Zoorik left it: the
+       grants among them, and the namespaces zoorik-lm, zoorik-threat-sensor and zoorik-guard.
+       It hands back what Zoorik changed on your objects, each field only if it is still as Zoorik
+       left it: the
        bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA ScaledObjects, the
        update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
        notes on your workloads, and its taints, cordons, pins and notes on your nodes. A

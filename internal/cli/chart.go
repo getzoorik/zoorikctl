@@ -36,7 +36,7 @@ func chartSetup(ctx context.Context, out *ui.Printer, target *kube.Target, occup
 	}
 	kept := kube.OnlyGrant(docs, kube.NodeManagerGrant)
 	out.Info("The agent was installed from its chart (" + occupant.Route + "), so connect applies only the " +
-		"node-manager grant, which the chart does not ship, and Guard is as the chart installs it")
+		"node-manager grant, which the chart does not ship, and Guard and Threats are as the chart installs them")
 	if !out.Quiet() {
 		left, err := kube.InCluster(ctx, target, kube.WithoutGrant(docs, kube.NodeManagerGrant))
 		if err != nil {

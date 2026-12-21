@@ -217,12 +217,12 @@ func sameObjects(got, want []setup.Object) bool {
 func TestConnectRemovesNoNamespaceTheChartOwns(t *testing.T) {
 	ctx := context.Background()
 	namespaces := func(labels, annotations map[string]string, managers ...metav1.ManagedFieldsEntry) []runtime.Object {
-		var both []runtime.Object
-		for _, name := range []string{GuardNamespace, LiveMigrationNamespace} {
-			both = append(both, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels,
+		var all []runtime.Object
+		for _, part := range zoorikParts {
+			all = append(all, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: part.namespace, Labels: labels,
 				Annotations: annotations, ManagedFields: managers}})
 		}
-		return both
+		return all
 	}
 	for name, test := range map[string]struct {
 		namespaces          []runtime.Object
@@ -238,16 +238,16 @@ func TestConnectRemovesNoNamespaceTheChartOwns(t *testing.T) {
 		"none":                            {nil, false, false, false},
 	} {
 		target := &Target{Clientset: fake.NewSimpleClientset(test.namespaces...)}
-		guard, err := GuardLeftBehind(ctx, target, test.chart)
-		if err != nil || guard != test.leftover {
-			t.Errorf("%s: GuardLeftBehind = %v, %v; want %v", name, guard, err, test.leftover)
-		}
-		daemon, err := LiveMigrationLeftBehind(ctx, target, test.chart)
-		if err != nil || daemon != test.leftover {
-			t.Errorf("%s: LiveMigrationLeftBehind = %v, %v; want %v", name, daemon, err, test.leftover)
-		}
-		if installed, err := GuardInstalled(ctx, target); err != nil || installed != test.installed {
-			t.Errorf("%s: GuardInstalled = %v, %v; want %v", name, installed, err, test.installed)
+		for _, part := range zoorikParts {
+			left, err := LeftBehind(ctx, target, part.namespace, test.chart)
+			if err != nil || left != test.leftover {
+				t.Errorf("%s: LeftBehind %s = %v, %v; want %v", name, part.namespace, left, err, test.leftover)
+			}
+			installed, err := zoorikNamespaceNamed(ctx, target, part.namespace)
+			if err != nil || (installed != nil) != test.installed {
+				t.Errorf("%s: %s installed = %v, %v; want %v", name, part.namespace, installed != nil, err,
+					test.installed)
+			}
 		}
 	}
 }

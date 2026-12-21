@@ -255,6 +255,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	threatsOn := kube.SetupHasThreats(docs)
 	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
@@ -271,7 +272,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn)
+	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn, threatsOn)
 	if err != nil {
 		return err
 	}
@@ -384,7 +385,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	pruned := pruneStaleGrants(ctx, out, target, docs, occupant.Chart())
 	pruneStaleObjects(ctx, out, target, docs, occupant.Chart())
 	if !guardOn && pruned {
-		removeStaleGuard(ctx, out, target, occupant.Chart())
+		removeLeftBehind(ctx, out, target, occupant.Chart(), "Guard", kube.GuardNamespace,
+			"; the patched images stay in your registry")
+	}
+	if !threatsOn {
+		removeLeftBehind(ctx, out, target, occupant.Chart(), "Threats", kube.ThreatSensorNamespace, "")
 	}
 	if !liveMigration {
 		if pruned {
@@ -701,7 +706,7 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 }
 
 func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
-	installed, err := kube.LiveMigrationLeftBehind(ctx, target, chart)
+	installed, err := kube.LeftBehind(ctx, target, kube.LiveMigrationNamespace, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+
@@ -711,7 +716,7 @@ func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube
 	if !installed {
 		return
 	}
-	detail, err := kube.RemoveLiveMigration(ctx, target)
+	detail, err := kube.RemoveNamespace(ctx, target, kube.LiveMigrationNamespace)
 	if err != nil {
 		out.Warn("The live-migration daemon from an earlier install could not be removed")
 		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This setup does not contain it; remove it with `" +

@@ -21,19 +21,6 @@ const (
 	dockerHubRegistry = "docker.io"
 )
 
-func GuardInstalled(ctx context.Context, target *Target) (bool, error) {
-	return zoorikNamespace(ctx, target, GuardNamespace)
-}
-
-// GuardLeftBehind says whether an earlier install's Guard is here for connect to remove: the chart does not own it.
-func GuardLeftBehind(ctx context.Context, target *Target, chart bool) (bool, error) {
-	return leftBehind(ctx, target, GuardNamespace, chart)
-}
-
-func RemoveGuard(ctx context.Context, target *Target) (string, error) {
-	return deleteNamespaceNamed(ctx, target, GuardNamespace)
-}
-
 func ImageRegistries(ctx context.Context, target *Target) ([]string, error) {
 	pods, err := target.Clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -73,8 +60,4 @@ func imageRegistry(image string) string {
 		return dockerHubRegistry
 	}
 	return strings.ToLower(first)
-}
-
-func guardRemoved(detail string) string {
-	return "Guard's scan and patch pods: " + detail + "; the patched images stay in your registry"
 }

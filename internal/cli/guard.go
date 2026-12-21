@@ -34,7 +34,7 @@ func guardFlag(out *ui.Printer, options *connectOptions, occupant kube.Occupant,
 }
 
 func askGuard(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,
-	occupant kube.Occupant, options *connectOptions, manager *nodeManager, guard bool) (*guardGrant, error) {
+	occupant kube.Occupant, options *connectOptions, manager *nodeManager, guard, threats bool) (*guardGrant, error) {
 	g := &guardGrant{}
 	out := s.out
 	out.Section("Guard")
@@ -51,6 +51,9 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 	out.Info("Guard is on, so Zoorik scans the images your pods run for known flaws, in namespace " +
 		kube.GuardNamespace)
 	out.Detail("To patch them, pick the registry for patched images in the console.")
+	if threats {
+		out.Info("Threats is on, so a sensor runs on each Linux machine, in namespace " + kube.ThreatSensorNamespace)
+	}
 	if identity.Cloud == kube.CloudLocal {
 		return g, nil
 	}
@@ -168,24 +171,25 @@ func withoutSteps(steps, done []cloud.Step) []cloud.Step {
 	return kept
 }
 
-func removeStaleGuard(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
-	installed, err := kube.GuardLeftBehind(ctx, target, chart)
+func removeLeftBehind(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool, name, namespace,
+	stays string) {
+	installed, err := kube.LeftBehind(ctx, target, namespace, chart)
 	if err != nil {
-		out.Warn("Whether an earlier install's Guard is still here could not be checked")
-		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+
-			kube.GuardNamespace) + "` shows it; this connect does not turn Guard on.")
+		out.Warn("Whether an earlier install's " + name + " is still here could not be checked")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ". `" + target.Kubectl("get namespace "+namespace) +
+			"` shows it; this connect does not turn " + name + " on.")
 		return
 	}
 	if !installed {
 		return
 	}
-	detail, err := kube.RemoveGuard(ctx, target)
+	detail, err := kube.RemoveNamespace(ctx, target, namespace)
 	if err != nil {
-		out.Warn("Guard from an earlier install could not be removed")
-		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This connect does not turn Guard on; remove it with `" +
-			target.Kubectl("delete namespace "+kube.GuardNamespace) + "`.")
+		out.Warn(name + " from an earlier install could not be removed")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This connect does not turn " + name +
+			" on; remove it with `" + target.Kubectl("delete namespace "+namespace) + "`.")
 		return
 	}
-	out.Success("Removed Guard from an earlier install (namespace " + kube.GuardNamespace + " " + detail +
-		"), as this connect does not turn it on; the patched images stay in your registry")
+	out.Success("Removed " + name + " from an earlier install (namespace " + namespace + " " + detail +
+		"), as this connect does not turn it on" + stays)
 }
