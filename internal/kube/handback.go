@@ -40,7 +40,6 @@ const (
 	AnnotationRebalancingFloor  = ZoorikKeyPrefix + "rebalancing-floor"
 	AnnotationDoNotDisruptBy    = ZoorikKeyPrefix + "do-not-disrupt-by"
 	AnnotationRestoreClaim      = ZoorikKeyPrefix + "restore-claim"
-	AnnotationSpotNotWatched    = ZoorikKeyPrefix + "spot-not-watched-since"
 	AnnotationDoNotDisrupt      = "karpenter.sh/do-not-disrupt"
 	AnnotationDeletionCost      = "controller.kubernetes.io/pod-deletion-cost"
 
@@ -99,7 +98,7 @@ var (
 		AnnotationHpaConversion, AnnotationHpaReleaseStarted, AnnotationHpaAppliedSpec}
 	nodeAnnotations = []string{AnnotationEvictedAt, AnnotationEvictionStatus, AnnotationCordonAction,
 		AnnotationRebalancingStatus, AnnotationUncordonAfter, LiveMigrationAnnotation,
-		LiveMigrationKeyAnnotation, AnnotationSpotNotWatched}
+		LiveMigrationKeyAnnotation}
 )
 
 type autoscalerFloor struct {
