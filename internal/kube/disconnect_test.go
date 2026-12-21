@@ -224,6 +224,37 @@ func TestHandBackEndsWhatTheGateHolds(t *testing.T) {
 	}
 }
 
+func TestHandBackRemovesTheSpotHandlersMarkOnlyWhereItIs(t *testing.T) {
+	kept := map[string]string{"example.com/note": "kept"}
+	marked := node("spot", "", true, nil)
+	marked.Annotations = map[string]string{AnnotationSpotNotWatched: "2026-12-21T05:13:07Z", "example.com/note": "kept"}
+	watched := node("watched", "", true, nil)
+	watched.Annotations = map[string]string{"example.com/note": "kept"}
+	target := disconnectTarget([]runtime.Object{marked, watched})
+	ctx := context.Background()
+	plan, err := PlanRelease(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handed []ReleaseItem
+	if err := plan.HandBack(ctx, target, func(item ReleaseItem) { handed = append(handed, item) }); err != nil {
+		t.Fatal(err)
+	}
+	want := []ReleaseItem{{Step: releaseStepNode, Kind: kindNode, Name: "spot", Detail: "Zoorik's notes removed"}}
+	if !reflect.DeepEqual(handed, want) {
+		t.Fatalf("handed back %v, want %v", handed, want)
+	}
+	for _, name := range []string{"spot", "watched"} {
+		got, err := target.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Annotations, kept) {
+			t.Errorf("node %s keeps %v, want %v", name, got.Annotations, kept)
+		}
+	}
+}
+
 func TestPlanReleaseSplitsTheThreeSteps(t *testing.T) {
 	stopped := int32(0)
 	autoscaler := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-autoscaler",

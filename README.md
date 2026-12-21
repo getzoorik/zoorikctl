@@ -79,8 +79,9 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   fail open, so neither blocks a pod while it cannot answer;
 - the spot handler, a DaemonSet in `zoorik-agent` that runs only on spot machines: when the cloud gives
   notice that it takes a machine back, it closes that machine and asks each pod on it to leave before
-  the machine goes. Admission policies and its own eviction check, the ValidatingWebhookConfiguration
-  `zoorik-spot-handler-evictions`, hold it to its own machine;
+  the machine goes. While it cannot read the cloud's notice on its machine, it marks that machine, and
+  Zoorik shows the machine as not watched. Admission policies and its own eviction check, the
+  ValidatingWebhookConfiguration `zoorik-spot-handler-evictions`, hold it to its own machine;
 - the admission policy `coral-pool-lock`, which lets only the agent change Zoorik's own node pools;
 - the `Recommendation` and `ActionRequest` resource definitions, and the roles the agent needs, all
   labelled `app.kubernetes.io/part-of=zoorik-agent`;
