@@ -94,11 +94,11 @@ func askAudit(ctx context.Context, s *session, target *kube.Target, identity kub
 		return a, nil
 	}
 	if err := applySteps(ctx, out, a.grant.Plan, a.grant.Pending()); err != nil {
-		return a, err
+		return a, a.unread(ctx, out, err)
 	}
 	binding, err := bindNodeDeletion(ctx, a.grant.NodeDeletion)
 	if err != nil {
-		return a, err
+		return a, a.unread(ctx, out, err)
 	}
 	a.binding, a.line = binding, a.grant.Line
 	return a, nil

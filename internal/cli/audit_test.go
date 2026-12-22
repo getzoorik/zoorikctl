@@ -96,8 +96,15 @@ case "$*" in
 "account show"*) echo '{}' ;;
 "aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
 "securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
-"identity show"*) echo '{"principalId":"agent"}' ;;
+"identity list"*) echo '[{"id":"x/zoorik-agent-shop","name":"zoorik-agent-shop","resourceGroup":"rg",
+"clientId":"client","principalId":"agent","tags":{"zoorik-cluster":"`+guardOptions().ClusterResourceID+`"}}]' ;;
+"identity federated-credential list"*) echo '[{"name":"zoorik-agent","issuer":"https://issuer/",
+"subject":"system:serviceaccount:zoorik-agent:zoorik-agent"}]' ;;
+"identity show"*) echo '{"principalId":"agent","clientId":"client"}' ;;
 "monitor diagnostic-settings list"*) echo '`+settings+`' ;;
+"monitor log-analytics workspace show"*) echo '{"name":"team-logs","customerId":"team-logs-id"}' ;;
+"role assignment create"*) echo "ERROR: (AuthorizationFailed) The client may not perform roleAssignments/write" >&2
+exit 1 ;;
 *"role assignment list"*"--role Log Analytics Data Reader --all"*) [ -f `+ran+`.gone ] && echo '[]' ||
 echo '[{"id":"as-logs","scope":"/w","description":"Zoorik Guard for `+guardOptions().ClusterResourceID+`"}]' ;;
 "role assignment delete"*) touch `+ran+`.gone ;;
@@ -137,5 +144,25 @@ func TestAuditOnWithoutAuditLogsRemovesTheEarlierRead(t *testing.T) {
 		&guardGrant{}, true)
 	if err != nil || a.line != kube.AuditLogsOff || !ranRemoval(t, ran) {
 		t.Fatalf("audit = %+v, %v, removed %v", a, err, ranRemoval(t, ran))
+	}
+}
+
+func TestARefusedAuditReadLeavesTheLineOutAndTheConnectGoesOn(t *testing.T) {
+	ran := fakeAuditAz(t, `[{"workspaceId":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/`+
+		`logs/providers/Microsoft.OperationalInsights/workspaces/team-logs","logs":[{"category":"kube-audit",`+
+		`"enabled":true}]}]`)
+	var printed bytes.Buffer
+	s := &session{out: ui.New(&printed)}
+	a, err := askAudit(context.Background(), s, guardTarget(), kube.Identity{Cloud: kube.CloudAzure},
+		kube.Occupant{Present: true, CloudIdentityClientID: "client"}, guardOptions(), &nodeManager{},
+		&guardGrant{}, true)
+	commands, _ := os.ReadFile(ran)
+	if err != nil || a.line != "" || !a.unfinished || !strings.Contains(string(commands), "role assignment create") {
+		t.Fatalf("audit = %+v, %v\n%s\n%s", a, err, printed.String(), commands)
+	}
+	got := strings.Join(strings.Fields(printed.String()), " ")
+	if !strings.Contains(got, "Guard can't read the audit logs yet") ||
+		!strings.Contains(got, "The install goes ahead, and Guard sees only the changes it can watch") {
+		t.Fatalf("printed %q", printed.String())
 	}
 }
