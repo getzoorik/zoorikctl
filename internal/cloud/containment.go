@@ -25,6 +25,8 @@ const (
 
 	snapshotRule = "zoorik-snapshots"
 
+	snapshotCreateOnly = "ZoorikSnapshotsCreateOnly"
+
 	snapshotWriterRole = "Zoorik Guard snapshot writer"
 
 	snapshotWriterRoleDescription = "Lets the zoorik-agent of one AKS cluster add snapshots to Guard's snapshot " +
@@ -45,7 +47,8 @@ const (
 	allPublicAccessBlocked = "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true," +
 		"RestrictPublicBuckets=true"
 
-	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken."
+	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken, " +
+		"or once a longer retention policy on the storage ends."
 )
 
 var (
@@ -61,8 +64,9 @@ var (
 		"identities, custom roles and role assignments in the cluster's subscription (Owner, or Contributor with " +
 		"User Access Administrator)", gives: "Guard's snapshot storage"}
 
-	eksContainment = purpose{aim: "Guard cannot keep a snapshot", allowed: "create S3 buckets and their lifecycle " +
-		"rules, IAM roles, their inline policies and EKS pod identity associations in the cluster's account",
+	eksContainment = purpose{aim: "Guard cannot keep a snapshot", allowed: "create S3 buckets, their lifecycle " +
+		"rules and bucket policies, IAM roles, their inline policies and EKS pod identity associations in the " +
+		"cluster's account",
 		gives: "Guard's snapshot storage"}
 
 	aksContainmentOff = purpose{aim: "Guard's add-only access to the snapshot storage cannot be removed",
@@ -96,9 +100,54 @@ func snapshotPolicyOf(cluster EKSCluster) string {
 	return boundedName(snapshotPolicyPrefix, cluster.Name, inlinePolicyNameLimit)
 }
 
-func containmentNote(shown string) string {
+func containmentNote(shown string, days int) string {
 	return "Containment is on, so Guard can cut a pod off, stop it, and add snapshots to " + shown + ", kept " +
-		fmt.Sprint(snapshotDays) + " days. Guard can't read, change or delete a snapshot."
+		fmt.Sprint(days) + " days. Guard can't read, replace or delete a snapshot."
+}
+
+type retentionPolicy struct {
+	Days      int    `json:"immutabilityPeriodSinceCreationInDays"`
+	State     string `json:"state"`
+	Append    bool   `json:"allowProtectedAppendWrites"`
+	AppendAll bool   `json:"allowProtectedAppendWritesAll"`
+}
+
+func (p retentionPolicy) appends() bool {
+	return p.Append || p.AppendAll
+}
+
+func (p retentionPolicy) held() bool {
+	return p.Days > 0 && p.appends()
+}
+
+func (p retentionPolicy) refusesAppends() bool {
+	return strings.EqualFold(p.State, "Locked") && !p.appends()
+}
+
+func (p retentionPolicy) days() int {
+	if p.Days > 0 {
+		return p.Days
+	}
+	return snapshotDays
+}
+
+func (p retentionPolicy) kept() int {
+	return max(p.days(), snapshotDays)
+}
+
+func retentionSelector(subscription, group, account string) []string {
+	return []string{"--subscription", subscription, "--resource-group", group, "--account-name", account,
+		"--container-name", snapshotContainer}
+}
+
+func retentionOf(ctx context.Context, runner *Runner, subscription, group, account string) (retentionPolicy, error) {
+	var shown retentionPolicy
+	err := runner.JSON(ctx, Cmd(azureCLI, append(append([]string{"storage", "container", "immutability-policy",
+		"show"}, retentionSelector(subscription, group, account)...), "-o", "json")...), &shown)
+	if stderrHas(err, "ContainerNotFound") || NotFound(err) {
+		return retentionPolicy{}, nil
+	}
+	return shown, err
 }
 
 type storageAccount struct {
@@ -153,6 +202,21 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 			}
 		}
 	}
+	var retention retentionPolicy
+	if exists {
+		var err error
+		if retention, err = retentionOf(ctx, runner, subscription, group, account); err != nil {
+			plan.block("Azure would not show the retention policy of "+account+"/"+snapshotContainer+": "+
+				err.Error(), "Check that your sign-in may read it, and run this again. Nothing has been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
+		if retention.refusesAppends() {
+			plan.block("The container "+account+"/"+snapshotContainer+" keeps a locked retention policy that "+
+				"refuses appends, so Guard could not write a snapshot to it.", "Pass --snapshot-storage with another "+
+				"storage account, and run this again. Nothing has been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
+	}
 	if !exists {
 		var named struct {
 			NameAvailable bool `json:"nameAvailable"`
@@ -176,7 +240,7 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 	accountID := "/subscriptions/" + subscription + "/resourceGroups/" + group +
 		"/providers/Microsoft.Storage/storageAccounts/" + account
 	shown := account + "/" + snapshotContainer
-	plan.note(containmentNote(shown))
+	plan.note(containmentNote(shown, retention.kept()))
 	present := func(ctx context.Context) (bool, error) {
 		var listed []storageAccount
 		if err := runner.JSON(ctx, Cmd(azureCLI, "storage", "account", "list", "--subscription", subscription,
@@ -194,7 +258,8 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 	plan.Steps = append(plan.Steps,
 		storageAccountStep(runner, cluster, agent.location, subscription, group, account, present),
 		snapshotContainerStep(runner, subscription, group, account, present),
-		managementPolicyStep(runner, subscription, group, account, present),
+		retentionStep(runner, subscription, group, account, retention, present),
+		managementPolicyStep(runner, subscription, group, account, retention.kept(), present),
 		roleDefinitionStep(runner, subscription, snapshotWriter, extended),
 		guardAssignmentStep(runner, cluster, agent, snapshotWriterRole, rememberRole(func(ctx context.Context) (
 			string, error) {
@@ -265,6 +330,44 @@ func snapshotContainerStep(runner *Runner, subscription, group, account string,
 	}
 }
 
+func retentionStep(runner *Runner, subscription, group, account string, found retentionPolicy,
+	present func(ctx context.Context) (bool, error)) Step {
+	create := func(days int) Command {
+		return Cmd(azureCLI, append(append([]string{"storage", "container", "immutability-policy", "create"},
+			retentionSelector(subscription, group, account)...), "--period", fmt.Sprint(days),
+			"--allow-protected-append-writes", "true", "-o", "none")...)
+	}
+	read := func(ctx context.Context) (retentionPolicy, error) {
+		if there, err := present(ctx); err != nil || !there {
+			return retentionPolicy{}, err
+		}
+		return retentionOf(ctx, runner, subscription, group, account)
+	}
+	days := fmt.Sprint(found.days())
+	return Step{
+		Title: "Refuse to replace or delete a snapshot in " + account + "/" + snapshotContainer + " for " + days +
+			" days",
+		Why: "The container's time-based retention policy, unlocked, lets a blob be added and an append blob grow, " +
+			"and refuses an overwrite or a delete until " + days + " days after the blob's last append. So even a " +
+			"stolen credential cannot replace or delete a snapshot, though one that may add can grow a snapshot's " +
+			"file, which then stays " + days + " days after that append. A policy already there keeps its period " +
+			"and only gets append writes allowed. The lifecycle rule deletes each snapshot after. You may change " +
+			"this policy.",
+		Commands: []string{create(found.days()).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			held, err := read(ctx)
+			return err == nil && held.held(), err
+		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			held, err := read(ctx)
+			if err != nil || held.held() {
+				return err
+			}
+			return runner.Run(ctx, create(held.days()))
+		},
+	}
+}
+
 func snapshotLifecycleRuleAzure() map[string]any {
 	return map[string]any{"enabled": true, "name": snapshotRule, "type": "Lifecycle", "definition": map[string]any{
 		"actions": map[string]any{"baseBlob": map[string]any{"delete": map[string]any{
@@ -273,7 +376,7 @@ func snapshotLifecycleRuleAzure() map[string]any {
 			"prefixMatch": []string{snapshotPrefix}}}}
 }
 
-func managementPolicyStep(runner *Runner, subscription, group, account string,
+func managementPolicyStep(runner *Runner, subscription, group, account string, kept int,
 	present func(ctx context.Context) (bool, error)) Step {
 	selector := []string{"--subscription", subscription, "--resource-group", group, "--account-name", account}
 	rules := func(ctx context.Context) ([]json.RawMessage, bool, error) {
@@ -301,10 +404,10 @@ func managementPolicyStep(runner *Runner, subscription, group, account string,
 			selector...), "--policy", compactJSON(map[string]any{"rules": all}), "-o", "none")...)
 	}
 	return Step{
-		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
+		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(kept) + " days after it was taken",
 		Why: "The lifecycle rule " + snapshotRule + " deletes the blobs under " + snapshotPrefix + " " +
-			fmt.Sprint(snapshotDays) + " days after creation. The account's other rules stay, and you may change " +
-			"this one.",
+			fmt.Sprint(snapshotDays) + " days after creation, once their retention has ended. The account's other " +
+			"rules stay, and you may change this one.",
 		Commands: []string{policy(nil).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			_, done, err := rules(ctx)
@@ -348,6 +451,13 @@ func snapshotPolicy(cluster EKSCluster, bucket string) string {
 			"Resource": resource, "Condition": map[string]any{
 				"Bool": map[string]any{"s3:ObjectCreationOperation": "false"}, "StringEquals": owned}},
 	}})
+}
+
+func snapshotCreateOnlyStatement(cluster EKSCluster, bucket string) map[string]any {
+	return map[string]any{"Sid": snapshotCreateOnly, "Effect": "Deny", "Principal": "*", "Action": "s3:PutObject",
+		"Resource": "arn:" + cluster.Partition + ":s3:::" + bucket + "/" + snapshotPrefix + "*",
+		"Condition": map[string]any{"Null": map[string]any{"s3:if-none-match": "true"},
+			"Bool": map[string]any{"s3:ObjectCreationOperation": "true"}}}
 }
 
 func snapshotLifecycleRuleAWS() map[string]any {
@@ -410,8 +520,9 @@ func PlanContainmentEKS(ctx context.Context, runner *Runner, input Input, name s
 		}
 	}
 	policyName := snapshotPolicyOf(cluster)
-	plan.note(containmentNote(bucket))
-	plan.Steps = append([]Step{bucketStep(runner, cluster, bucket), lifecycleStep(runner, cluster, bucket)},
+	plan.note(containmentNote(bucket, snapshotDays))
+	plan.Steps = append([]Step{bucketStep(runner, cluster, bucket), lifecycleStep(runner, cluster, bucket),
+		createOnlyStep(runner, cluster, bucket)},
 		agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName, snapshotPolicy(cluster, bucket),
 			"Allow "+agent.name+" to add snapshots to "+bucket,
 			"The inline policy "+policyName+" lets it add a file under "+snapshotPrefix+" in "+bucket+" only "+
@@ -516,6 +627,58 @@ func lifecycleStep(runner *Runner, cluster EKSCluster, bucket string) Step {
 				return err
 			}
 			return runner.Run(ctx, put(existing))
+		},
+	}
+}
+
+func createOnlyStep(runner *Runner, cluster EKSCluster, bucket string) Step {
+	policy := func(ctx context.Context) (map[string]json.RawMessage, []json.RawMessage, bool, error) {
+		var shown struct {
+			Policy string `json:"Policy"`
+		}
+		err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "s3api", "get-bucket-policy", "--bucket", bucket)...),
+			&shown)
+		if stderrHas(err, "NoSuchBucketPolicy", "NoSuchBucket", "(404)") {
+			return nil, nil, false, nil
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		var document map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(shown.Policy), &document); err != nil {
+			return nil, nil, false, fmt.Errorf("the bucket policy of %s is not JSON: %w", bucket, err)
+		}
+		var statements []json.RawMessage
+		if raw := document["Statement"]; len(raw) > 0 && json.Unmarshal(raw, &statements) != nil {
+			statements = []json.RawMessage{raw}
+		}
+		return document, statements, hasRuleNamed(statements, "Sid", snapshotCreateOnly), nil
+	}
+	put := func(document map[string]json.RawMessage, statements []json.RawMessage) Command {
+		written := map[string]any{"Version": "2012-10-17"}
+		for key, value := range document {
+			written[key] = value
+		}
+		written["Statement"] = append(rawValues(statements), snapshotCreateOnlyStatement(cluster, bucket))
+		return Cmd(awsCLI, awsArgs(cluster, "s3api", "put-bucket-policy", "--bucket", bucket, "--policy",
+			compactJSON(written))...)
+	}
+	return Step{
+		Title: "Refuse any write over a snapshot in " + bucket,
+		Why: "The bucket policy statement " + snapshotCreateOnly + " refuses, for anyone, a write under " +
+			snapshotPrefix + " that does not carry If-None-Match, so even a stolen credential cannot replace a " +
+			"snapshot. The bucket's other statements stay.",
+		Commands: []string{put(nil, nil).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			_, _, done, err := policy(ctx)
+			return done, err
+		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			document, statements, done, err := policy(ctx)
+			if err != nil || done {
+				return err
+			}
+			return runner.Run(ctx, put(document, statements))
 		},
 	}
 }

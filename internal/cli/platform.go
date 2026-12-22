@@ -20,8 +20,8 @@ const (
 )
 
 func adaptToPlatform(ctx context.Context, out *ui.Printer, target *kube.Target,
-	docs []setup.Document, options *connectOptions) error {
-	platform, err := kube.DetectPlatform(ctx, target)
+	docs []setup.Document, guard, chart bool, options *connectOptions) error {
+	platform, err := kube.DetectPlatform(ctx, target, guard)
 	if err != nil {
 		out.Fail("This cluster cannot run the Zoorik agent")
 		return err
@@ -51,6 +51,13 @@ func adaptToPlatform(ctx context.Context, out *ui.Printer, target *kube.Target,
 		}
 	}
 
+	return adaptSetup(out, platform, docs, chart)
+}
+
+func adaptSetup(out *ui.Printer, platform kube.Platform, docs []setup.Document, chart bool) error {
+	if chart {
+		return nil
+	}
 	adaptation, err := platform.Adapt(docs)
 	if err != nil {
 		return err
@@ -70,6 +77,9 @@ func adaptToPlatform(ctx context.Context, out *ui.Printer, target *kube.Target,
 		out.Success(fmt.Sprintf("%d pod(s): size tier up to %d pods (agent %s, pod webhook %s)",
 			platform.Pods, platform.Tier.MaxPods, platform.Tier.AgentMemory,
 			platform.Tier.WebhookMemory))
+	}
+	if platform.AgentLimit != platform.Tier.AgentMemory {
+		out.Info("Guard is on, so the agent's memory limit is " + platform.AgentLimit)
 	}
 	for _, resized := range adaptation.Resized {
 		out.Log("    " + resized)
