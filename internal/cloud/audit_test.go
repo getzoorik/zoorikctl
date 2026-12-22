@@ -210,3 +210,27 @@ esac`)
 		t.Fatalf("steps = %s", titles)
 	}
 }
+
+func TestPlanAuditAKSRemovesTheReadOnAWorkspaceTheClusterNoLongerSendsTo(t *testing.T) {
+	other := strings.Replace(auditWorkspace, "team-logs", "old-logs", 1)
+	guard := "Zoorik Guard for " + containmentAKS.ID()
+	input := containmentAKSInput(t, `"monitor diagnostic-settings list"*) echo '[{"workspaceId":"`+auditWorkspace+`",
+"logs":[{"category":"kube-audit","enabled":true}]}]' ;;
+"monitor log-analytics workspace show"*) echo '{"name":"team-logs","customerId":"11111111-2222-3333-4444-555555555555"}' ;;
+*"role assignment list"*"--role Log Analytics Data Reader --all"*) echo '[{"id":"as-team","scope":"`+
+		strings.ToLower(auditWorkspace)+`","description":"`+guard+`"},{"id":"as-old","scope":"`+other+
+		`","description":"`+guard+`"},{"id":"as-theirs","scope":"`+other+`","description":"theirs"}]' ;;`)
+	grant := PlanAuditAKS(context.Background(), &Runner{}, input, "")
+	if len(grant.Blockers) > 0 {
+		t.Fatalf("blocked: %+v", grant.Blockers)
+	}
+	last := grant.Steps[len(grant.Steps)-1]
+	if last.Title != "Remove Guard's read of the audit logs on another workspace in subscription "+
+		containmentSubscription || !strings.Contains(last.Commands[0], "--ids as-old -o none") {
+		t.Fatalf("steps = %v, last command %v", titlesOf(grant.Steps), last.Commands)
+	}
+	assign := grant.Steps[len(grant.Steps)-2]
+	if assign.Title != `Assign "Log Analytics Data Reader" to zoorik-agent-shop on the workspace team-logs` {
+		t.Fatalf("steps = %v", titlesOf(grant.Steps))
+	}
+}

@@ -212,41 +212,52 @@ func PlanAuditAKS(ctx context.Context, runner *Runner, input Input, workspace st
 		logAnalyticsReaderRole, func(context.Context) (string, error) { return logAnalyticsReaderRole, nil },
 		setting.WorkspaceID, "the workspace "+shown.Name, "It lets the identity read the logs in "+shown.Name+
 			", so Guard sees who changed the cluster; it changes nothing there."))
+	if !planAuditRemovalAKS(ctx, runner, &plan, cluster, setting.WorkspaceID) {
+		return Audit{NodeDeletion: NodeDeletion{Plan: plan}}
+	}
 	return Audit{NodeDeletion: NodeDeletion{Plan: plan, Bind: agent.bind(runner)},
 		Line: setting.line(shown.CustomerID), Shown: shown.Name}
 }
 
-func auditAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string) ([]string,
-	error) {
-	return describedAssignments(ctx, runner, cluster, subscription, nil, logAnalyticsReaderRole)
+func auditAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription, kept string) (
+	[]string, error) {
+	return describedAssignments(ctx, runner, cluster, subscription, kept, nil, logAnalyticsReaderRole)
 }
 
 func PlanAuditOffAKS(ctx context.Context, runner *Runner, input Input) Plan {
 	plan := Plan{Cloud: kube.CloudAzure, Provisioner: auditTitle, Credential: "your Azure CLI sign-in (az)"}
 	cluster, _, _, ok := signInAKS(ctx, runner, &plan, input, aksAuditOff)
-	if !ok {
-		return plan
+	if ok {
+		planAuditRemovalAKS(ctx, runner, &plan, cluster, "")
+	}
+	return plan
+}
+
+func planAuditRemovalAKS(ctx context.Context, runner *Runner, plan *Plan, cluster AzureCluster, kept string) bool {
+	where, why := "", "It let the agent's identity read the cluster's audit logs. The logs stay where they are."
+	if kept != "" {
+		where, why = " on another workspace", "The cluster no longer sends its audit logs there, so Guard reads "+
+			"only the workspace it does. The logs stay where they are."
 	}
 	for index, subscription := range tenantSubscriptions(ctx, runner, cluster.Subscription) {
-		ids, err := auditAssignmentsIn(ctx, runner, cluster, subscription)
+		ids, err := auditAssignmentsIn(ctx, runner, cluster, subscription, kept)
 		switch {
 		case err != nil && index == 0:
 			plan.block("Azure would not list the role assignments of subscription "+subscription+": "+err.Error(),
 				"Check that your sign-in may read them, and run this again. Nothing has been changed.")
-			return plan
+			return false
 		case err != nil || len(ids) == 0:
 			continue
 		}
-		plan.Found = append(plan.Found, fmt.Sprintf("%d \"%s\" assignment(s) for this cluster in subscription %s",
-			len(ids), logAnalyticsReaderRole, subscription))
+		plan.Found = append(plan.Found, fmt.Sprintf("%d \"%s\" assignment(s) for this cluster%s in subscription %s",
+			len(ids), logAnalyticsReaderRole, where, subscription))
 		plan.Steps = append(plan.Steps, describedAssignmentRemovalStep(runner, subscription,
-			"Guard's read of the audit logs in subscription "+subscription, "It let the agent's identity read the "+
-				"cluster's audit logs. The logs stay where they are.", ids,
+			"Guard's read of the audit logs"+where+" in subscription "+subscription, why, ids,
 			func(ctx context.Context) ([]string, error) {
-				return auditAssignmentsIn(ctx, runner, cluster, subscription)
+				return auditAssignmentsIn(ctx, runner, cluster, subscription, kept)
 			}))
 	}
-	return plan
+	return true
 }
 
 func PlanAuditOffEKS(ctx context.Context, runner *Runner, input Input) Plan {

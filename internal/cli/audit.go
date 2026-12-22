@@ -78,7 +78,7 @@ func askAudit(ctx context.Context, s *session, target *kube.Target, identity kub
 	if a.grant.Line == kube.AuditLogsOff {
 		a.line = a.grant.Line
 		out.Info("Audit logs are off, so Guard sees only the changes it can watch")
-		return a, nil
+		return a, a.turnOff(ctx, out, target, identity, occupant, options)
 	}
 	if manager.grantKept {
 		a.grant.Steps = withoutSteps(a.grant.Steps, manager.grant.Steps)
@@ -120,7 +120,7 @@ func (a *auditGrant) unread(ctx context.Context, out *ui.Printer, err error) err
 
 func (a *auditGrant) turnOff(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,
 	occupant kube.Occupant, options *connectOptions) error {
-	if occupant.AuditLogs == "" || occupant.AuditLogs == kube.AuditLogsOff || options.CloudIdentity != "" ||
+	if !occupant.Present || options.CloudIdentity != "" ||
 		(identity.Cloud != kube.CloudAzure && identity.Cloud != kube.CloudAWS) {
 		return nil
 	}

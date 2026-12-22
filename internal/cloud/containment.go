@@ -521,7 +521,7 @@ func lifecycleStep(runner *Runner, cluster EKSCluster, bucket string) Step {
 }
 
 func snapshotAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster) ([]string, error) {
-	return describedAssignments(ctx, runner, cluster, cluster.Subscription, []string{snapshotWriterRole})
+	return describedAssignments(ctx, runner, cluster, cluster.Subscription, "", []string{snapshotWriterRole})
 }
 
 func PlanContainmentOffAKS(ctx context.Context, runner *Runner, input Input) Plan {

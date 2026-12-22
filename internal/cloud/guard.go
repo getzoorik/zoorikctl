@@ -428,11 +428,11 @@ func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluste
 	if strings.EqualFold(subscription, cluster.Subscription) {
 		custom = []string{clusterReaderRole, snapshotWriterRole}
 	}
-	return describedAssignments(ctx, runner, cluster, subscription, custom, acrPullRole, acrPushRole,
+	return describedAssignments(ctx, runner, cluster, subscription, "", custom, acrPullRole, acrPushRole,
 		logAnalyticsReaderRole)
 }
 
-func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string,
+func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription, kept string,
 	custom []string, roles ...string) ([]string, error) {
 	for _, name := range custom {
 		defined, err := customRoles(ctx, runner, subscription, name)
@@ -451,7 +451,8 @@ func describedAssignments(ctx context.Context, runner *Runner, cluster AzureClus
 			return nil, err
 		}
 		for _, assignment := range listed {
-			if assignment.Description == guardDescription(cluster) {
+			if assignment.Description == guardDescription(cluster) &&
+				(kept == "" || !strings.EqualFold(assignment.Scope, kept)) {
 				ids = append(ids, assignment.ID)
 			}
 		}

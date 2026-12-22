@@ -383,8 +383,9 @@ CONNECT
   /aws/eks/<name>/cluster. On AKS, connect reads the cluster's diagnostic settings for one that
   sends kube-audit or kube-audit-admin to a Log Analytics workspace, and assigns the built-in role
   "Log Analytics Data Reader" on that workspace to the agent's identity, with the description
-  "Zoorik Guard for <cluster id>". With no audit logs Guard sees only the changes it can watch. A
-  later connect with Threats off, and disconnect, remove that inline policy or role assignment.
+  "Zoorik Guard for <cluster id>", and removes Guard's assignment on any other workspace. With no
+  audit logs Guard sees only the changes it can watch, and the read is removed. A later connect
+  with Threats off, and disconnect, remove that inline policy or role assignment.
   --audit-workspace  The resource id of the Log Analytics workspace to read, when the AKS cluster
                      sends its audit logs to several.
 

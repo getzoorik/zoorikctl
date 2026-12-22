@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -81,5 +83,59 @@ func TestTheAuditLineGoesInTheAgentConfigAndLeavesWithThreats(t *testing.T) {
 	}
 	if _, kept := config.Data[kube.AgentAuditLogsKey]; kept || config.Data["clusterName"] != "shop" {
 		t.Fatalf("data = %v", config.Data)
+	}
+}
+
+func fakeAuditAz(t *testing.T, settings string) string {
+	t.Helper()
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	if err := os.WriteFile(filepath.Join(dir, "az"), []byte(`#!/bin/sh
+echo "$*" >> `+ran+`
+case "$*" in
+"account show"*) echo '{}' ;;
+"aks show"*) echo '{"fqdn":"shop.example","oidcIssuerProfile":{"enabled":true,"issuerUrl":"https://issuer/"},
+"securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
+"identity show"*) echo '{"principalId":"agent"}' ;;
+"monitor diagnostic-settings list"*) echo '`+settings+`' ;;
+*"role assignment list"*"--role Log Analytics Data Reader --all"*) [ -f `+ran+`.gone ] && echo '[]' ||
+echo '[{"id":"as-logs","scope":"/w","description":"Zoorik Guard for `+guardOptions().ClusterResourceID+`"}]' ;;
+"role assignment delete"*) touch `+ran+`.gone ;;
+*) echo '[]' ;;
+esac`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return ran
+}
+
+func ranRemoval(t *testing.T, ran string) bool {
+	t.Helper()
+	commands, err := os.ReadFile(ran)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Contains(string(commands), "role assignment delete --subscription "+
+		"00000000-0000-0000-0000-000000000000 --ids as-logs")
+}
+
+func TestAuditOffRemovesTheReadOfAnInstallWithoutTheLine(t *testing.T) {
+	ran := fakeAuditAz(t, "[]")
+	s := &session{out: ui.New(io.Discard)}
+	a, err := askAudit(context.Background(), s, guardTarget(), kube.Identity{Cloud: kube.CloudAzure},
+		kube.Occupant{Present: true}, guardOptions(), &nodeManager{}, &guardGrant{}, false)
+	if err != nil || a.line != "" || !ranRemoval(t, ran) {
+		t.Fatalf("audit = %+v, %v, removed %v", a, err, ranRemoval(t, ran))
+	}
+}
+
+func TestAuditOnWithoutAuditLogsRemovesTheEarlierRead(t *testing.T) {
+	ran := fakeAuditAz(t, "[]")
+	s := &session{out: ui.New(io.Discard)}
+	a, err := askAudit(context.Background(), s, guardTarget(), kube.Identity{Cloud: kube.CloudAzure},
+		kube.Occupant{Present: true, AuditLogs: "loganalytics:w:AKSAudit:all"}, guardOptions(), &nodeManager{},
+		&guardGrant{}, true)
+	if err != nil || a.line != kube.AuditLogsOff || !ranRemoval(t, ran) {
+		t.Fatalf("audit = %+v, %v, removed %v", a, err, ranRemoval(t, ran))
 	}
 }
