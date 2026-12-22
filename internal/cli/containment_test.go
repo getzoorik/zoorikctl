@@ -33,6 +33,16 @@ func TestConnectSnapshotStorageIsAStorageAccountOrBucketName(t *testing.T) {
 	}
 }
 
+func TestConnectHelpSaysTheBucketAbortsAnUnfinishedUploadAfterOneDay(t *testing.T) {
+	var help bytes.Buffer
+	printUsage(&help)
+	words := strings.Join(strings.Fields(help.String()), " ")
+	if !strings.Contains(words, "its lifecycle rule zoorik-snapshots (expire after 30 days, and abort an unfinished "+
+		"upload after 1 day)") {
+		t.Fatalf("the connect help does not name the bucket's 1-day abort of an unfinished upload: %s", words)
+	}
+}
+
 func TestContainmentOnAClusterOfNoCloudSetsNoStorage(t *testing.T) {
 	var printed bytes.Buffer
 	s := &session{out: ui.New(&printed)}
