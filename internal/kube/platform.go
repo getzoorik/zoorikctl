@@ -41,6 +41,8 @@ const (
 	kindValidatingAdmissionPolicyBinding = "ValidatingAdmissionPolicyBinding"
 
 	platformPage = 500
+
+	guardAgentMemory = "1Gi"
 )
 
 var SupportedArchitectures = []string{"amd64", "arm64"}
@@ -69,6 +71,7 @@ type Platform struct {
 	PodsCounted   bool
 	Tier          SizeTier
 	BeyondTiers   bool
+	AgentLimit    string
 }
 
 type Adaptation struct {
@@ -76,7 +79,7 @@ type Adaptation struct {
 	Resized           []string
 }
 
-func DetectPlatform(ctx context.Context, target *Target) (Platform, error) {
+func DetectPlatform(ctx context.Context, target *Target, guard bool) (Platform, error) {
 	platform := Platform{Architectures: map[string]int{}, Unsupported: map[string]int{}}
 
 	version, err := target.Clientset.Discovery().ServerVersion()
@@ -123,11 +126,19 @@ func DetectPlatform(ctx context.Context, target *Target) (Platform, error) {
 	}
 
 	platform.Pods, platform.PodsCounted = countPods(ctx, client)
-	platform.Tier = sizeTiers[0]
-	if platform.PodsCounted {
-		platform.Tier, platform.BeyondTiers = tierFor(platform.Pods)
-	}
+	platform.size(guard)
 	return platform, nil
+}
+
+func (p *Platform) size(guard bool) {
+	p.Tier = sizeTiers[0]
+	if p.PodsCounted {
+		p.Tier, p.BeyondTiers = tierFor(p.Pods)
+	}
+	p.AgentLimit = p.Tier.AgentMemory
+	if tier := resource.MustParse(p.AgentLimit); guard && tier.Cmp(resource.MustParse(guardAgentMemory)) < 0 {
+		p.AgentLimit = guardAgentMemory
+	}
 }
 
 func (p Platform) VersionText() string {
@@ -166,11 +177,15 @@ func (p Platform) Adapt(docs []setup.Document) (Adaptation, error) {
 }
 
 func (p Platform) resize(object *unstructured.Unstructured) (string, error) {
-	memory := p.Tier.AgentMemory
+	memory, limitMemory := p.Tier.AgentMemory, p.AgentLimit
 	if object.GetName() == WebhookWorkload {
-		memory = p.Tier.WebhookMemory
+		memory, limitMemory = p.Tier.WebhookMemory, p.Tier.WebhookMemory
 	}
-	wanted, err := resource.ParseQuantity(memory)
+	sized, err := resource.ParseQuantity(memory)
+	if err != nil {
+		return "", err
+	}
+	wanted, err := resource.ParseQuantity(limitMemory)
 	if err != nil {
 		return "", err
 	}
@@ -194,9 +209,9 @@ func (p Platform) resize(object *unstructured.Unstructured) (string, error) {
 			continue
 		}
 		if request, hasRequest, _ := unstructured.NestedString(container, "resources", "requests",
-			"memory"); hasRequest {
+			"memory"); hasRequest && current.Cmp(sized) < 0 {
 			if requested, err := resource.ParseQuantity(request); err == nil {
-				scaled := resource.NewQuantity(requested.Value()*wanted.Value()/current.Value(),
+				scaled := resource.NewQuantity(requested.Value()*sized.Value()/current.Value(),
 					resource.BinarySI)
 				if err := unstructured.SetNestedField(container, scaled.String(), "resources",
 					"requests", "memory"); err != nil {
