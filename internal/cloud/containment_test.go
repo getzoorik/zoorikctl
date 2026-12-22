@@ -132,39 +132,46 @@ esac`)
 	}
 }
 
-func TestRetentionStepRefusesAnOverwriteFor30DaysAndLetsAppendBlobsGrow(t *testing.T) {
-	for _, shown := range []string{`echo '{"immutabilityPeriodSinceCreationInDays":0}'`,
-		`echo '{"immutabilityPeriodSinceCreationInDays":60,"allowProtectedAppendWrites":false}'`,
-		`echo 'ERROR: (ContainerNotFound) The specified container does not exist.' >&2; exit 1`} {
+func TestRetentionStepRefusesAnOverwriteFor30DaysAndLetsAppendBlobsGrowKeepingThePeriodOfAPolicyThere(t *testing.T) {
+	for shown, period := range map[string]string{`echo '{"immutabilityPeriodSinceCreationInDays":0}'`: "30",
+		`echo '{"immutabilityPeriodSinceCreationInDays":365,"state":"Unlocked","allowProtectedAppendWrites":false}'`: "365",
+		`echo 'ERROR: (ContainerNotFound) The specified container does not exist.' >&2; exit 1`:                      "30"} {
 		path, captured := capturedArgs(t)
 		fakeCLI(t, azureCLI, `case "$*" in
 "storage container immutability-policy show"*) `+shown+` ;;
 "storage container immutability-policy create"*) echo "$*" > `+path+` ;;
 *) exit 1 ;;
 esac`)
-		step := retentionStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) { return true, nil })
+		step := retentionStep(&Runner{}, "sub", "rg", "acct", retentionPolicy{},
+			func(context.Context) (bool, error) { return true, nil })
 		if done, err := step.Check(context.Background()); err != nil || done {
 			t.Fatalf("%s: check = %v, %v", shown, done, err)
 		}
 		if err := step.Apply(context.Background(), func(string) {}); err != nil {
 			t.Fatal(err)
 		}
-		want := "--subscription sub --resource-group rg --account-name acct --container-name snapshots --period 30 " +
-			"--allow-protected-append-writes true"
+		want := "--subscription sub --resource-group rg --account-name acct --container-name snapshots --period " +
+			period + " --allow-protected-append-writes true"
 		if got := captured(); !strings.Contains(got, want) {
 			t.Fatalf("create = %s, want %s", got, want)
 		}
 	}
 	for _, shown := range []string{`{"immutabilityPeriodSinceCreationInDays":30,"allowProtectedAppendWrites":true}`,
-		`{"immutabilityPeriodSinceCreationInDays":90,"allowProtectedAppendWritesAll":true}`} {
+		`{"immutabilityPeriodSinceCreationInDays":90,"state":"Locked","allowProtectedAppendWritesAll":true}`} {
 		fakeCLI(t, azureCLI, `case "$*" in
 "storage container immutability-policy show"*) echo '`+shown+`' ;;
 *) exit 1 ;;
 esac`)
-		step := retentionStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) { return true, nil })
+		step := retentionStep(&Runner{}, "sub", "rg", "acct", retentionPolicy{},
+			func(context.Context) (bool, error) { return true, nil })
 		if done, err := step.Check(context.Background()); err != nil || !done {
 			t.Fatalf("%s: check = %v, %v", shown, done, err)
 		}
+	}
+	step := retentionStep(&Runner{}, "sub", "rg", "acct", retentionPolicy{Days: 365},
+		func(context.Context) (bool, error) { return true, nil })
+	if !strings.HasSuffix(step.Title, "for 365 days") || !strings.Contains(step.Commands[0], "--period 365") {
+		t.Fatalf("step = %s, %v", step.Title, step.Commands)
 	}
 }
 
@@ -195,7 +202,7 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 	const account = "zoorikguard8af3caf00feed"
 	want := []string{"Create the storage account " + account + " in rg",
 		"Create the container snapshots in " + account,
-		"Refuse any change to a snapshot in " + account + "/snapshots for 30 days",
+		"Refuse to replace or delete a snapshot in " + account + "/snapshots for 30 days",
 		"Delete each snapshot in " + account + " 30 days after it was taken",
 		`Define the role "Zoorik Guard snapshot writer" in subscription ` + containmentSubscription,
 		`Assign "Zoorik Guard snapshot writer" to zoorik-agent-shop on the container ` + account + "/snapshots"}
@@ -224,7 +231,7 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 		t.Fatalf("storage = %s, shown %s", grant.Storage, grant.Shown)
 	}
 	if !strings.Contains(strings.Join(grant.Notes, " "), "Containment is on, so Guard can cut a pod off, stop it, "+
-		"and add snapshots to "+account+"/snapshots, kept 30 days. Guard can't read, change or delete a snapshot.") {
+		"and add snapshots to "+account+"/snapshots, kept 30 days. Guard can't read, replace or delete a snapshot.") {
 		t.Fatalf("notes = %v", grant.Notes)
 	}
 	if grant.Bind == nil {
@@ -234,7 +241,8 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 
 func TestPlanContainmentAKSUsesTheNamedAccountWhereItIs(t *testing.T) {
 	input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data",
-"allowBlobPublicAccess":false}]' ;;`)
+"allowBlobPublicAccess":false}]' ;;
+"storage container immutability-policy show"*) echo '{"immutabilityPeriodSinceCreationInDays":0}' ;;`)
 	grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "acmeguard")
 	if len(grant.Blockers) > 0 {
 		t.Fatalf("blocked: %+v", grant.Blockers)
@@ -242,6 +250,22 @@ func TestPlanContainmentAKSUsesTheNamedAccountWhereItIs(t *testing.T) {
 	if titles := titlesOf(grant.Steps); !strings.Contains(strings.Join(titles, "|"),
 		"Create the storage account acmeguard in data") {
 		t.Fatalf("steps = %v", titles)
+	}
+}
+
+func TestPlanContainmentAKSRefusesANamedAccountWhoseRetentionRefusesAppendsOrCannotBeRead(t *testing.T) {
+	locked := `echo '{"immutabilityPeriodSinceCreationInDays":365,"state":"Locked","allowProtectedAppendWrites":false}'`
+	refused := `echo 'ERROR: (AuthorizationFailed) The client does not have authorization.' >&2; exit 1`
+	for shown, what := range map[string]string{
+		locked:  "acmeguard/snapshots keeps a locked retention policy that refuses appends",
+		refused: "Azure would not show the retention policy of acmeguard/snapshots"} {
+		input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data",
+"allowBlobPublicAccess":false}]' ;;
+"storage container immutability-policy show"*) `+shown+` ;;`)
+		grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "acmeguard")
+		if len(grant.Blockers) != 1 || !strings.Contains(grant.Blockers[0].What, what) || grant.Storage != "" {
+			t.Fatalf("blockers = %+v, storage %q", grant.Blockers, grant.Storage)
+		}
 	}
 }
 

@@ -383,7 +383,8 @@ CONNECT
   snapshot storage, which connect makes with your az or aws sign-in, kept 30 days. On AKS: the
   storage account zoorikguard<hash> in the cluster's resource group (HTTPS only, no public access,
   no shared keys), its container snapshots with an unlocked 30-day retention policy that refuses
-  any change to a snapshot but lets append blobs grow, the lifecycle rule zoorik-snapshots that
+  to replace or delete a snapshot but lets its append blobs grow, each kept 30 days after its last
+  append (a policy already there keeps its period), the lifecycle rule zoorik-snapshots that
   deletes each snapshot 30 days after it was taken, and the custom role "Zoorik Guard snapshot
   writer", which may only add a blob, assigned to the agent's identity on that container with the
   description "Zoorik Guard for <cluster id>". On EKS: the bucket zoorik-guard-snapshots-<hash>
@@ -391,7 +392,7 @@ CONNECT
   days, and abort an unfinished upload after 1 day), the bucket policy statement
   ZoorikSnapshotsCreateOnly that refuses anyone a write under snapshots/ without If-None-Match,
   and the inline policy zoorik-guard-snapshots-<cluster> on the agent's role, which may only add
-  a file under snapshots/ where none of that name is. Guard can't read, change or delete a
+  a file under snapshots/ where none of that name is. Guard can't read, replace or delete a
   snapshot, and nothing of it reaches Zoorik. Containment needs AKS or EKS, and
   an identity or role zoorikctl makes: --cloud-identity-client-id and the Terraform module's
   leave it out. A later connect with Containment off, and disconnect, remove that role assignment

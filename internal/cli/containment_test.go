@@ -48,7 +48,8 @@ func TestConnectHelpSaysTheStorageRefusesToReplaceASnapshotAndTheAgentReadsAPods
 	printUsage(&help)
 	words := strings.Join(strings.Fields(help.String()), " ")
 	for _, said := range []string{"read a pod's logs for its snapshot",
-		"an unlocked 30-day retention policy that refuses any change to a snapshot but lets append blobs grow",
+		"an unlocked 30-day retention policy that refuses to replace or delete a snapshot but lets its append " +
+			"blobs grow, each kept 30 days after its last append (a policy already there keeps its period)",
 		"the bucket policy statement ZoorikSnapshotsCreateOnly that refuses anyone a write under snapshots/ " +
 			"without If-None-Match"} {
 		if !strings.Contains(words, said) {

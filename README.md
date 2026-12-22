@@ -159,10 +159,11 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   policy `ZoorikGuardRegistry-<cluster>-<hash>`, which may describe the cluster, read those ECR
   repositories and, with `--guard`, push under `guard/` in `--guard-registry`.
 - **Guard's snapshot storage** (`connect`, when the connect token has Containment on), in your own
-  account, kept 30 days, which the same identity or role may only add to: Guard can't read, change or
+  account, kept 30 days, which the same identity or role may only add to: Guard can't read, replace or
   delete a snapshot, and nothing of it reaches Zoorik. On AKS: the storage account
   `zoorikguard<hash>` (or `--snapshot-storage`) in the cluster's resource group, its container
-  `snapshots` with an unlocked 30-day time-based retention policy that lets append blobs grow, the
+  `snapshots` with an unlocked 30-day time-based retention policy that lets append blobs grow and
+  keeps each 30 days after its last append (a policy already there keeps its period), the
   lifecycle rule `zoorik-snapshots`, and the custom role "Zoorik Guard snapshot writer", which may only
   add a blob, on that container, described `Zoorik Guard for <cluster id>`. On EKS: the bucket
   `zoorik-guard-snapshots-<hash>` (or `--snapshot-storage`) with all four public access blocks on, its
@@ -170,7 +171,8 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   refuses anyone a write under `snapshots/` without `If-None-Match`, and the inline policy
   `zoorik-guard-snapshots-<cluster>`, which may only add a file under `snapshots/` where none of that
   name is, in a bucket of the cluster's account. So the storage itself refuses to replace a snapshot,
-  whoever holds the credential. A storage account or bucket you name must already keep its blobs
+  whoever holds the credential; on AKS the add right can still grow a snapshot's file, which then stays
+  30 days after that append. A storage account or bucket you name must already keep its blobs
   private. A later connect with Containment off, and disconnect, remove that access; the
   storage and its snapshots stay and delete themselves after 30 days. Containment stays on while Guard
   is containing a pod, and without a storage the setup carries no containment rights. A snapshot
