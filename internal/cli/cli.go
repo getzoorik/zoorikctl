@@ -387,7 +387,7 @@ CONNECT
   blob, assigned to the agent's identity on that container with the description "Zoorik Guard for
   <cluster id>". On EKS: the bucket zoorik-guard-snapshots-<hash> with all four public access
   blocks on, its lifecycle rule zoorik-snapshots (expire after 30 days, and abort an unfinished
-  upload after 30 days), and the inline policy zoorik-guard-snapshots-<cluster> on the agent's
+  upload after 1 day), and the inline policy zoorik-guard-snapshots-<cluster> on the agent's
   role, which may only add a file under snapshots/ where none of that name is. Guard can't read,
   change or delete a snapshot, and nothing of it reaches Zoorik. Containment needs AKS or EKS, and
   an identity or role zoorikctl makes: --cloud-identity-client-id and the Terraform module's
