@@ -40,6 +40,9 @@ const (
 
 	snapshotPolicyPrefix = "zoorik-guard-snapshots-"
 
+	allPublicAccessBlocked = "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true," +
+		"RestrictPublicBuckets=true"
+
 	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken."
 )
 
@@ -97,9 +100,10 @@ func containmentNote(shown string) string {
 }
 
 type storageAccount struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	ResourceGroup string `json:"resourceGroup"`
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	ResourceGroup         string `json:"resourceGroup"`
+	AllowBlobPublicAccess *bool  `json:"allowBlobPublicAccess"`
 }
 
 func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name string) Containment {
@@ -138,6 +142,13 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 		if strings.EqualFold(found.Name, account) {
 			group, exists = found.ResourceGroup, true
 			plan.Found = append(plan.Found, "Storage account "+account+" in "+group)
+			if found.AllowBlobPublicAccess == nil || *found.AllowBlobPublicAccess {
+				plan.block("The storage account "+account+" lets anyone read a blob it makes public, so a "+
+					"snapshot could be read from outside.", "Turn that off with az storage account update --name "+
+					account+" --resource-group "+group+" --allow-blob-public-access false, or pass another "+
+					"--snapshot-storage, and run this again. Nothing has been changed.")
+				return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+			}
 		}
 	}
 	if !exists {
@@ -256,7 +267,8 @@ func snapshotLifecycleRuleAzure() map[string]any {
 	return map[string]any{"enabled": true, "name": snapshotRule, "type": "Lifecycle", "definition": map[string]any{
 		"actions": map[string]any{"baseBlob": map[string]any{"delete": map[string]any{
 			"daysAfterCreationGreaterThan": snapshotDays}}},
-		"filters": map[string]any{"blobTypes": []string{"blockBlob"}, "prefixMatch": []string{snapshotPrefix}}}}
+		"filters": map[string]any{"blobTypes": []string{"blockBlob", "appendBlob"},
+			"prefixMatch": []string{snapshotPrefix}}}}
 }
 
 func managementPolicyStep(runner *Runner, subscription, group, account string,
@@ -288,7 +300,7 @@ func managementPolicyStep(runner *Runner, subscription, group, account string,
 	}
 	return Step{
 		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
-		Why: "The lifecycle rule " + snapshotRule + " deletes the block blobs under " + snapshotPrefix + " " +
+		Why: "The lifecycle rule " + snapshotRule + " deletes the blobs under " + snapshotPrefix + " " +
 			fmt.Sprint(snapshotDays) + " days after creation. The account's other rules stay, and you may change " +
 			"this one.",
 		Commands: []string{policy(nil).String()},
@@ -326,12 +338,13 @@ func rawValues(raws []json.RawMessage) []any {
 
 func snapshotPolicy(cluster EKSCluster, bucket string) string {
 	resource := "arn:" + cluster.Partition + ":s3:::" + bucket + "/" + snapshotPrefix + "*"
+	owned := map[string]any{"s3:ResourceAccount": cluster.Account}
 	return compactJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{
 		map[string]any{"Sid": "AddSnapshotsOnly", "Effect": "Allow", "Action": "s3:PutObject", "Resource": resource,
-			"Condition": map[string]any{"Null": map[string]any{"s3:if-none-match": "false"}}},
+			"Condition": map[string]any{"Null": map[string]any{"s3:if-none-match": "false"}, "StringEquals": owned}},
 		map[string]any{"Sid": "AddSnapshotsInParts", "Effect": "Allow", "Action": "s3:PutObject",
-			"Resource":  resource,
-			"Condition": map[string]any{"Bool": map[string]any{"s3:ObjectCreationOperation": "false"}}},
+			"Resource": resource, "Condition": map[string]any{
+				"Bool": map[string]any{"s3:ObjectCreationOperation": "false"}, "StringEquals": owned}},
 	}})
 }
 
@@ -379,6 +392,20 @@ func PlanContainmentEKS(ctx context.Context, runner *Runner, input Input, name s
 		return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
 	case exists:
 		plan.Found = append(plan.Found, "Bucket "+bucket+" in account "+cluster.Account)
+		blocked, err := publicAccessBlocked(ctx, runner, cluster, bucket)
+		if err != nil {
+			plan.block("AWS would not say whether the bucket "+bucket+" blocks public access: "+err.Error(),
+				"Check that your credentials may read its public access block, and run this again. Nothing has "+
+					"been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
+		if !blocked {
+			plan.block("The bucket "+bucket+" does not block public access, so a snapshot could be read from "+
+				"outside.", "Turn on its four public access blocks with aws s3api put-public-access-block --bucket "+
+				bucket+" --public-access-block-configuration "+allPublicAccessBlocked+", or pass another "+
+				"--snapshot-storage, and run this again. Nothing has been changed.")
+			return Containment{NodeDeletion: NodeDeletion{Plan: plan}}
+		}
 	}
 	policyName := snapshotPolicyOf(cluster)
 	plan.note(containmentNote(bucket))
@@ -386,8 +413,9 @@ func PlanContainmentEKS(ctx context.Context, runner *Runner, input Input, name s
 		agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName, snapshotPolicy(cluster, bucket),
 			"Allow "+agent.name+" to add snapshots to "+bucket,
 			"The inline policy "+policyName+" lets it add a file under "+snapshotPrefix+" in "+bucket+" only "+
-				"when no file of that name is there, so it never reads, replaces or deletes a snapshot. The policy "+
-				"is named for this cluster, so it never replaces another cluster's."))...)
+				"when no file of that name is there and the bucket belongs to account "+cluster.Account+", so it "+
+				"never reads, replaces or deletes a snapshot. The policy is named for this cluster, so it never "+
+				"replaces another cluster's."))...)
 	return Containment{NodeDeletion: NodeDeletion{Plan: plan, Bind: agent.bind(runner)},
 		Storage: "https://" + bucket + "." + s3Host(cluster), Shown: bucket}
 }
@@ -401,6 +429,25 @@ func bucketHere(ctx context.Context, runner *Runner, cluster EKSCluster, bucket 
 	return err == nil, err
 }
 
+func publicAccessBlocked(ctx context.Context, runner *Runner, cluster EKSCluster, bucket string) (bool, error) {
+	var shown struct {
+		Configuration struct {
+			BlockPublicAcls       bool
+			IgnorePublicAcls      bool
+			BlockPublicPolicy     bool
+			RestrictPublicBuckets bool
+		} `json:"PublicAccessBlockConfiguration"`
+	}
+	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "s3api", "get-public-access-block", "--bucket", bucket,
+		"--expected-bucket-owner", cluster.Account)...), &shown)
+	if stderrHas(err, "NoSuchPublicAccessBlockConfiguration") {
+		return false, nil
+	}
+	blocks := shown.Configuration
+	return blocks.BlockPublicAcls && blocks.IgnorePublicAcls && blocks.BlockPublicPolicy &&
+		blocks.RestrictPublicBuckets, err
+}
+
 func bucketStep(runner *Runner, cluster EKSCluster, bucket string) Step {
 	args := []string{"s3api", "create-bucket", "--bucket", bucket}
 	if cluster.Region != "us-east-1" {
@@ -408,8 +455,7 @@ func bucketStep(runner *Runner, cluster EKSCluster, bucket string) Step {
 	}
 	create := Cmd(awsCLI, awsArgs(cluster, args...)...)
 	block := Cmd(awsCLI, awsArgs(cluster, "s3api", "put-public-access-block", "--bucket", bucket,
-		"--public-access-block-configuration",
-		"BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true")...)
+		"--public-access-block-configuration", allPublicAccessBlocked)...)
 	present := func(ctx context.Context) (bool, error) {
 		return bucketHere(ctx, runner, cluster, bucket)
 	}

@@ -3,10 +3,12 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
 	"github.com/getzoorik/zoorikctl/internal/refusal"
+	"github.com/getzoorik/zoorikctl/internal/setup"
 	"github.com/getzoorik/zoorikctl/internal/text"
 	"github.com/getzoorik/zoorikctl/internal/ui"
 )
@@ -17,6 +19,34 @@ type containmentGrant struct {
 	storage    string
 	off        bool
 	unfinished bool
+}
+
+func containmentStays(ctx context.Context, target *kube.Target, on bool) error {
+	if on {
+		return nil
+	}
+	held, err := kube.ContainmentsHeld(ctx, target)
+	if err != nil {
+		return refusal.Wrap(refusal.CodePermission, err, "Guard's containments on this cluster could not be read.",
+			"Check that your kubeconfig may read ConfigMaps in "+kube.AgentNamespace+", and run this again. "+
+				"Nothing has been applied.")
+	}
+	if held == 0 {
+		return nil
+	}
+	return refusal.New(refusal.CodeUsage, fmt.Sprintf("Guard is containing %d pod(s) on this cluster, so "+
+		"Containment can't be turned off yet.", held), "Answer Guard on the Threats page, or let the containment "+
+		"finish, then run this again. Nothing has been applied.")
+}
+
+func (c *containmentGrant) setup(docs []setup.Document, occupant kube.Occupant) []setup.Document {
+	switch {
+	case c.storage != "":
+		setAgentConfig(docs, kube.AgentSnapshotStorageKey, c.storage)
+	case occupant.SnapshotStorage == "":
+		return kube.WithoutGrant(docs, kube.ContainmentGrant)
+	}
+	return docs
 }
 
 func askContainment(ctx context.Context, s *session, target *kube.Target, identity kube.Identity,

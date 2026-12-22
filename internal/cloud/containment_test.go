@@ -68,9 +68,11 @@ func TestACustomRoleMatchesOnlyWithExactlyItsDataActions(t *testing.T) {
 }
 
 func TestSnapshotPolicyAddsUnderSnapshotsOnlyWhenNoneIsThere(t *testing.T) {
-	want := `{"Statement":[{"Action":"s3:PutObject","Condition":{"Null":{"s3:if-none-match":"false"}},` +
+	want := `{"Statement":[{"Action":"s3:PutObject","Condition":{"Null":{"s3:if-none-match":"false"},` +
+		`"StringEquals":{"s3:ResourceAccount":"111122223333"}},` +
 		`"Effect":"Allow","Resource":"arn:aws:s3:::b/snapshots/*","Sid":"AddSnapshotsOnly"},` +
-		`{"Action":"s3:PutObject","Condition":{"Bool":{"s3:ObjectCreationOperation":"false"}},"Effect":"Allow",` +
+		`{"Action":"s3:PutObject","Condition":{"Bool":{"s3:ObjectCreationOperation":"false"},` +
+		`"StringEquals":{"s3:ResourceAccount":"111122223333"}},"Effect":"Allow",` +
 		`"Resource":"arn:aws:s3:::b/snapshots/*","Sid":"AddSnapshotsInParts"}],"Version":"2012-10-17"}`
 	if got := snapshotPolicy(testEKS, "b"); got != want {
 		t.Fatalf("policy\n%s\nwant\n%s", got, want)
@@ -141,7 +143,8 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 }
 
 func TestPlanContainmentAKSUsesTheNamedAccountWhereItIs(t *testing.T) {
-	input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data"}]' ;;`)
+	input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data",
+"allowBlobPublicAccess":false}]' ;;`)
 	grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "acmeguard")
 	if len(grant.Blockers) > 0 {
 		t.Fatalf("blocked: %+v", grant.Blockers)
@@ -149,6 +152,18 @@ func TestPlanContainmentAKSUsesTheNamedAccountWhereItIs(t *testing.T) {
 	if titles := titlesOf(grant.Steps); !strings.Contains(strings.Join(titles, "|"),
 		"Create the storage account acmeguard in data") {
 		t.Fatalf("steps = %v", titles)
+	}
+}
+
+func TestPlanContainmentAKSRefusesANamedAccountThatAllowsPublicBlobs(t *testing.T) {
+	for _, allows := range []string{`,"allowBlobPublicAccess":true`, ``} {
+		input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"teamlogs","resourceGroup":"data"`+
+			allows+`}]' ;;`)
+		grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "teamlogs")
+		if len(grant.Blockers) != 1 || !strings.Contains(grant.Blockers[0].What, "lets anyone read a blob") ||
+			!strings.Contains(grant.Blockers[0].Remedy, "--allow-blob-public-access false") || grant.Storage != "" {
+			t.Fatalf("blockers = %+v, storage %q", grant.Blockers, grant.Storage)
+		}
 	}
 }
 
@@ -198,7 +213,7 @@ esac`)
 		t.Fatal(err)
 	}
 	want := `--policy {"rules":[{"name":"keep-logs","enabled":true},{"definition":{"actions":{"baseBlob":` +
-		`{"delete":{"daysAfterCreationGreaterThan":30}}},"filters":{"blobTypes":["blockBlob"],"prefixMatch":` +
+		`{"delete":{"daysAfterCreationGreaterThan":30}}},"filters":{"blobTypes":["blockBlob","appendBlob"],"prefixMatch":` +
 		`["snapshots/"]}},"enabled":true,"name":"zoorik-snapshots","type":"Lifecycle"}]}`
 	if got := captured(); !strings.Contains(got, want) {
 		t.Fatalf("create = %s, want %s", got, want)
@@ -271,6 +286,28 @@ func TestPlanContainmentEKSMakesTheBucketAndLetsTheRoleOnlyAddToIt(t *testing.T)
 	}
 	if grant.Storage != "https://"+bucket+".s3.eu-west-1.amazonaws.com" || grant.Shown != bucket {
 		t.Fatalf("storage = %s, shown %s", grant.Storage, grant.Shown)
+	}
+}
+
+func TestPlanContainmentEKSTakesANamedBucketOnlyWhenItBlocksPublicAccess(t *testing.T) {
+	blocked := containmentEKSInput(t, `"s3api head-bucket"*) echo '{}' ;;
+"s3api get-public-access-block"*) echo '{"PublicAccessBlockConfiguration":{"BlockPublicAcls":true,
+"IgnorePublicAcls":true,"BlockPublicPolicy":true,"RestrictPublicBuckets":true}}' ;;`)
+	if grant := PlanContainmentEKS(context.Background(), &Runner{}, blocked, "acme-guard"); len(grant.Blockers) > 0 ||
+		grant.Storage == "" {
+		t.Fatalf("blockers = %+v, storage %q", grant.Blockers, grant.Storage)
+	}
+	for _, answer := range []string{`echo '{"PublicAccessBlockConfiguration":{"BlockPublicAcls":true}}'`,
+		`echo 'An error occurred (NoSuchPublicAccessBlockConfiguration) when calling the GetPublicAccessBlock ` +
+			`operation' >&2; exit 254`} {
+		open := containmentEKSInput(t, `"s3api head-bucket"*) echo '{}' ;;
+"s3api get-public-access-block"*) `+answer+` ;;`)
+		grant := PlanContainmentEKS(context.Background(), &Runner{}, open, "team-logs")
+		if len(grant.Blockers) != 1 || !strings.Contains(grant.Blockers[0].What, "does not block public access") ||
+			!strings.Contains(grant.Blockers[0].Remedy, "put-public-access-block --bucket team-logs") ||
+			grant.Storage != "" {
+			t.Fatalf("blockers = %+v, storage %q", grant.Blockers, grant.Storage)
+		}
 	}
 }
 

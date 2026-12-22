@@ -166,8 +166,10 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   EKS: the bucket `zoorik-guard-snapshots-<hash>` (or `--snapshot-storage`) with all four public access
   blocks on, its lifecycle rule `zoorik-snapshots`, and the inline policy
   `zoorik-guard-snapshots-<cluster>`, which may only add a file under `snapshots/` where none of that
-  name is. A later connect with Containment off, and disconnect, remove that access; the storage and
-  its snapshots stay and delete themselves after 30 days.
+  name is, in a bucket of the cluster's account. A storage account or bucket you name must already keep
+  its blobs private. A later connect with Containment off, and disconnect, remove that access; the
+  storage and its snapshots stay and delete themselves after 30 days. Containment stays on while Guard
+  is containing a pod, and without a storage the setup carries no containment rights.
 - An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
   none of its rights and names each one it lacks, with the module input that adds it where there is
   one: `app_registries` or `guard_registry` for Guard's registries, `karpenter_role_arns` for a

@@ -267,6 +267,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	threatsOn := kube.SetupHasThreats(docs)
 	containmentOn := kube.SetupHasContainment(docs)
+	if err := containmentStays(ctx, target, containmentOn); err != nil {
+		return err
+	}
 	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
@@ -291,9 +294,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
-	if containment.storage != "" {
-		setAgentConfig(docs, kube.AgentSnapshotStorageKey, containment.storage)
-	}
+	docs = containment.setup(docs, occupant)
+	summary = setup.Summarize(docs)
 	binding := manager.binding
 	if binding == nil {
 		binding = guard.binding

@@ -34,3 +34,16 @@ func TestInspectOccupantReadsTheSnapshotStorage(t *testing.T) {
 		t.Fatalf("occupant = %+v, %v", occupant, err)
 	}
 }
+
+func TestContainmentsHeldCountsTheAgentsContainmentRecords(t *testing.T) {
+	none := &Target{Clientset: fake.NewSimpleClientset()}
+	if held, err := ContainmentsHeld(context.Background(), none); err != nil || held != 0 {
+		t.Fatalf("held = %d, %v", held, err)
+	}
+	two := &Target{Clientset: fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: ContainmentsConfigMap, Namespace: AgentNamespace},
+		Data:       map[string]string{"t1": "{}", "t2": "{}"}})}
+	if held, err := ContainmentsHeld(context.Background(), two); err != nil || held != 2 {
+		t.Fatalf("held = %d, %v", held, err)
+	}
+}
