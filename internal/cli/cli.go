@@ -396,7 +396,8 @@ CONNECT
   snapshot, and nothing of it reaches Zoorik. Containment needs AKS or EKS, and
   an identity or role zoorikctl makes: --cloud-identity-client-id and the Terraform module's
   leave it out. A later connect with Containment off, and disconnect, remove that role assignment
-  or inline policy; the storage and its snapshots stay and delete themselves after 30 days.
+  or inline policy; the storage and its snapshots stay and delete themselves after 30 days, or
+  once a longer retention policy on the storage ends.
   --snapshot-storage The storage account (AKS) or S3 bucket (EKS) to keep the snapshots in,
                      made when it is missing; without it connect names one from the cluster.
 

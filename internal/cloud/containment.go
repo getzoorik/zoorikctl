@@ -47,7 +47,8 @@ const (
 	allPublicAccessBlocked = "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true," +
 		"RestrictPublicBuckets=true"
 
-	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken."
+	SnapshotsStay = "The storage and its snapshots stay, and each snapshot deletes itself 30 days after it was taken, " +
+		"or once a longer retention policy on the storage ends."
 )
 
 var (
@@ -99,9 +100,9 @@ func snapshotPolicyOf(cluster EKSCluster) string {
 	return boundedName(snapshotPolicyPrefix, cluster.Name, inlinePolicyNameLimit)
 }
 
-func containmentNote(shown string) string {
+func containmentNote(shown string, days int) string {
 	return "Containment is on, so Guard can cut a pod off, stop it, and add snapshots to " + shown + ", kept " +
-		fmt.Sprint(snapshotDays) + " days. Guard can't read, replace or delete a snapshot."
+		fmt.Sprint(days) + " days. Guard can't read, replace or delete a snapshot."
 }
 
 type retentionPolicy struct {
@@ -128,6 +129,10 @@ func (p retentionPolicy) days() int {
 		return p.Days
 	}
 	return snapshotDays
+}
+
+func (p retentionPolicy) kept() int {
+	return max(p.days(), snapshotDays)
 }
 
 func retentionSelector(subscription, group, account string) []string {
@@ -235,7 +240,7 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 	accountID := "/subscriptions/" + subscription + "/resourceGroups/" + group +
 		"/providers/Microsoft.Storage/storageAccounts/" + account
 	shown := account + "/" + snapshotContainer
-	plan.note(containmentNote(shown))
+	plan.note(containmentNote(shown, retention.kept()))
 	present := func(ctx context.Context) (bool, error) {
 		var listed []storageAccount
 		if err := runner.JSON(ctx, Cmd(azureCLI, "storage", "account", "list", "--subscription", subscription,
@@ -254,7 +259,7 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 		storageAccountStep(runner, cluster, agent.location, subscription, group, account, present),
 		snapshotContainerStep(runner, subscription, group, account, present),
 		retentionStep(runner, subscription, group, account, retention, present),
-		managementPolicyStep(runner, subscription, group, account, present),
+		managementPolicyStep(runner, subscription, group, account, retention.kept(), present),
 		roleDefinitionStep(runner, subscription, snapshotWriter, extended),
 		guardAssignmentStep(runner, cluster, agent, snapshotWriterRole, rememberRole(func(ctx context.Context) (
 			string, error) {
@@ -371,7 +376,7 @@ func snapshotLifecycleRuleAzure() map[string]any {
 			"prefixMatch": []string{snapshotPrefix}}}}
 }
 
-func managementPolicyStep(runner *Runner, subscription, group, account string,
+func managementPolicyStep(runner *Runner, subscription, group, account string, kept int,
 	present func(ctx context.Context) (bool, error)) Step {
 	selector := []string{"--subscription", subscription, "--resource-group", group, "--account-name", account}
 	rules := func(ctx context.Context) ([]json.RawMessage, bool, error) {
@@ -399,7 +404,7 @@ func managementPolicyStep(runner *Runner, subscription, group, account string,
 			selector...), "--policy", compactJSON(map[string]any{"rules": all}), "-o", "none")...)
 	}
 	return Step{
-		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
+		Title: "Delete each snapshot in " + account + " " + fmt.Sprint(kept) + " days after it was taken",
 		Why: "The lifecycle rule " + snapshotRule + " deletes the blobs under " + snapshotPrefix + " " +
 			fmt.Sprint(snapshotDays) + " days after creation, once their retention has ended. The account's other " +
 			"rules stay, and you may change this one.",
@@ -515,7 +520,7 @@ func PlanContainmentEKS(ctx context.Context, runner *Runner, input Input, name s
 		}
 	}
 	policyName := snapshotPolicyOf(cluster)
-	plan.note(containmentNote(bucket))
+	plan.note(containmentNote(bucket, snapshotDays))
 	plan.Steps = append([]Step{bucketStep(runner, cluster, bucket), lifecycleStep(runner, cluster, bucket),
 		createOnlyStep(runner, cluster, bucket)},
 		agent.steps(runner, inlinePolicyStep(runner, cluster, agent.name, policyName, snapshotPolicy(cluster, bucket),

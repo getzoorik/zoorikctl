@@ -239,17 +239,26 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 	}
 }
 
-func TestPlanContainmentAKSUsesTheNamedAccountWhereItIs(t *testing.T) {
-	input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data",
+func TestPlanContainmentAKSUsesTheNamedAccountWhereItIsAndSaysThePeriodItsRetentionKeeps(t *testing.T) {
+	for shown, kept := range map[string]string{`{"immutabilityPeriodSinceCreationInDays":0}`: "30",
+		`{"immutabilityPeriodSinceCreationInDays":7,"state":"Unlocked","allowProtectedAppendWrites":true}`:    "30",
+		`{"immutabilityPeriodSinceCreationInDays":365,"state":"Unlocked","allowProtectedAppendWrites":false}`: "365"} {
+		input := containmentAKSInput(t, `"storage account list"*) echo '[{"name":"acmeguard","resourceGroup":"data",
 "allowBlobPublicAccess":false}]' ;;
-"storage container immutability-policy show"*) echo '{"immutabilityPeriodSinceCreationInDays":0}' ;;`)
-	grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "acmeguard")
-	if len(grant.Blockers) > 0 {
-		t.Fatalf("blocked: %+v", grant.Blockers)
-	}
-	if titles := titlesOf(grant.Steps); !strings.Contains(strings.Join(titles, "|"),
-		"Create the storage account acmeguard in data") {
-		t.Fatalf("steps = %v", titles)
+"storage container immutability-policy show"*) echo '`+shown+`' ;;`)
+		grant := PlanContainmentAKS(context.Background(), &Runner{}, input, "acmeguard")
+		if len(grant.Blockers) > 0 {
+			t.Fatalf("%s: blocked: %+v", shown, grant.Blockers)
+		}
+		titles := strings.Join(titlesOf(grant.Steps), "|")
+		if !strings.Contains(titles, "Create the storage account acmeguard in data") ||
+			!strings.Contains(titles, "Delete each snapshot in acmeguard "+kept+" days after it was taken") {
+			t.Fatalf("%s: steps = %v", shown, titles)
+		}
+		if !strings.Contains(strings.Join(grant.Notes, " "), "add snapshots to acmeguard/snapshots, kept "+kept+
+			" days.") {
+			t.Fatalf("%s: notes = %v", shown, grant.Notes)
+		}
 	}
 }
 
@@ -317,7 +326,7 @@ func TestManagementPolicyStepAddsItsRuleBesideTheAccountsOwn(t *testing.T) {
 "storage account management-policy create"*) echo "$*" > `+path+` ;;
 *) exit 1 ;;
 esac`)
-	step := managementPolicyStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) {
+	step := managementPolicyStep(&Runner{}, "sub", "rg", "acct", snapshotDays, func(context.Context) (bool, error) {
 		return true, nil
 	})
 	if done, err := step.Check(context.Background()); err != nil || done {
@@ -339,7 +348,7 @@ func TestManagementPolicyStepLeavesARuleTheCustomerChanged(t *testing.T) {
 "storage account management-policy show"*) echo '{"policy":{"rules":[{"name":"zoorik-snapshots","enabled":false}]}}' ;;
 *) exit 1 ;;
 esac`)
-	step := managementPolicyStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) {
+	step := managementPolicyStep(&Runner{}, "sub", "rg", "acct", snapshotDays, func(context.Context) (bool, error) {
 		return true, nil
 	})
 	if done, err := step.Check(context.Background()); err != nil || !done {
