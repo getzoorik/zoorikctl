@@ -35,6 +35,7 @@ type connectOptions struct {
 	Guard                bool
 	GuardRegistry        string
 	SnapshotStorage      string
+	AuditWorkspace       string
 	Verbose              bool
 }
 
@@ -43,6 +44,8 @@ const agentWait = 3 * time.Minute
 var (
 	azureClientID = regexp.MustCompile(`^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$`)
 	iamRoleARN    = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$`)
+	workspaceID   = regexp.MustCompile(`(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/` +
+		`Microsoft\.OperationalInsights/workspaces/[^/]+$`)
 )
 
 func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error) {
@@ -74,6 +77,9 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 	set.StringVar(&options.SnapshotStorage, "snapshot-storage", "",
 		"the storage account (AKS) or S3 bucket (EKS) Guard keeps its containment snapshots in; made when it is "+
 			"missing, and named from the cluster when this is left out")
+	set.StringVar(&options.AuditWorkspace, "audit-workspace", "",
+		"the resource id of the Log Analytics workspace Guard reads the AKS audit logs in, when the cluster sends "+
+			"them to several")
 	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
 	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
@@ -102,6 +108,12 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		return nil, usageError(set.Name(), fmt.Sprintf("--snapshot-storage=%q is neither an Azure storage account "+
 			"name (3 to 24 lowercase letters and digits) nor an S3 bucket name without dots (3 to 63 lowercase "+
 			"letters, digits and hyphens).", options.SnapshotStorage))
+	}
+	options.AuditWorkspace = strings.TrimSpace(options.AuditWorkspace)
+	if options.AuditWorkspace != "" && !workspaceID.MatchString(options.AuditWorkspace) {
+		return nil, usageError(set.Name(), fmt.Sprintf("--audit-workspace=%q is not a Log Analytics workspace's "+
+			"resource id (/subscriptions/<subscription>/resourceGroups/<resource-group>/providers/"+
+			"Microsoft.OperationalInsights/workspaces/<name>).", options.AuditWorkspace))
 	}
 	options.ClusterResourceID = strings.TrimSpace(options.ClusterResourceID)
 	options.ClusterResourceGiven = options.ClusterResourceID != ""
@@ -295,6 +307,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	docs = containment.setup(docs, occupant)
+	audit, err := askAudit(ctx, s, target, identity, occupant, options, manager, guard, threatsOn)
+	if err != nil {
+		return err
+	}
+	docs = audit.setup(docs)
 	summary = setup.Summarize(docs)
 	binding := manager.binding
 	if binding == nil {
@@ -302,6 +319,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	}
 	if binding == nil {
 		binding = containment.binding
+	}
+	if binding == nil {
+		binding = audit.binding
 	}
 	if !manager.grantKept {
 		docs = kube.WithoutGrant(docs, kube.NodeManagerGrant)
@@ -368,6 +388,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 				"The existing install's snapshot storage could not be removed from its configuration.",
 				"Nothing has been applied. Run this again.")
 		}
+	}
+	if err := audit.remove(ctx, target, occupant); err != nil {
+		return err
 	}
 	if dropped != "" {
 		if err := kube.RemoveAgentConfigKey(ctx, target, kube.AgentClusterResourceIDKey); err != nil {
@@ -454,7 +477,7 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	warnings.flush()
 
 	printComplete(out, options, target, summary, status,
-		manager.unfinished || guard.unfinished || containment.unfinished || unbound)
+		manager.unfinished || guard.unfinished || containment.unfinished || audit.unfinished || unbound)
 	printLeftovers(out, manager.leftovers())
 	return nil
 }

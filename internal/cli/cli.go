@@ -165,6 +165,7 @@ USAGE
                             [--webhook-host-network]
                             [--guard --guard-registry=<registry>]
                             [--snapshot-storage=<account|bucket>]
+                            [--audit-workspace=<workspace-id>]
   zoorikctl cluster disconnect [--kube-context=<context>] [--yes] [--dry-run]
   zoorikctl cluster grant-node-manager [--kube-context=<context>] [--cluster-resource-id=<arm-id|eks-arn>]
                                        [--dry-run] [--yes]
@@ -376,6 +377,16 @@ CONNECT
   the machine's network, its process list read-only and five Linux capabilities, SYS_ADMIN among
   them, and sends the agent only what matches a rule, with secret values in commands blanked. A
   later connect with Threats off removes the sensor, its rights and its namespace.
+  Where the cluster keeps audit logs, connect lets the agent read them, read only, so Guard names
+  who changed the cluster. On EKS, when the cluster sends its audit logs to CloudWatch, the agent's
+  role gets the inline policy zoorik-guard-audit-<cluster>, which may only filter the events of
+  /aws/eks/<name>/cluster. On AKS, connect reads the cluster's diagnostic settings for one that
+  sends kube-audit or kube-audit-admin to a Log Analytics workspace, and assigns the built-in role
+  "Log Analytics Data Reader" on that workspace to the agent's identity, with the description
+  "Zoorik Guard for <cluster id>". With no audit logs Guard sees only the changes it can watch. A
+  later connect with Threats off, and disconnect, remove that inline policy or role assignment.
+  --audit-workspace  The resource id of the Log Analytics workspace to read, when the AKS cluster
+                     sends its audit logs to several.
 
   Containment. With Containment on in the Connect dialog, under Threats, Guard can cut a pod off,
   save its snapshot and stop it. The agent gets three rights: change a pod's labels to cut it off,

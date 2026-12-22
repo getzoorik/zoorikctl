@@ -227,6 +227,7 @@ type agentRole struct {
 	exists      bool
 	autoMode    bool
 	module      bool
+	auditLogged bool
 	association *podAssociation
 }
 
@@ -342,7 +343,8 @@ func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, 
 			"them")
 	}
 	return agentRole{cluster: cluster, via: via, arn: roleARN, name: roleNameOf(roleARN), reused: reused,
-		exists: ownExists, autoMode: autoMode, module: module, association: association}, true
+		exists: ownExists, autoMode: autoMode, module: module, auditLogged: info.auditLogged(),
+		association: association}, true
 }
 
 func (a agentRole) steps(runner *Runner, grant Step) []Step {
@@ -642,7 +644,7 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 		}
 		checked = append(checked, name)
 		for _, guard := range []struct{ policy, why string }{{guardPolicyOf(cluster), guardPolicyRemoved},
-			{snapshotPolicyOf(cluster), snapshotPolicyRemoved}} {
+			{snapshotPolicyOf(cluster), snapshotPolicyRemoved}, {auditPolicyOf(cluster), auditPolicyRemoved}} {
 			if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard.policy); err == nil && !present {
 				continue
 			}

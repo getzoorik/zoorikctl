@@ -146,6 +146,21 @@ type eksClusterInfo struct {
 			Issuer string `json:"issuer"`
 		} `json:"oidc"`
 	} `json:"identity"`
+	Logging struct {
+		ClusterLogging []struct {
+			Types   []string `json:"types"`
+			Enabled bool     `json:"enabled"`
+		} `json:"clusterLogging"`
+	} `json:"logging"`
+}
+
+func (i eksClusterInfo) auditLogged() bool {
+	for _, setting := range i.Logging.ClusterLogging {
+		if setting.Enabled && stringList(setting.Types).has(eksAuditLogType) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d eksDescription) autoModeOn() bool {
