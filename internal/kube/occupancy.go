@@ -43,6 +43,7 @@ type Occupant struct {
 	ClusterName           string
 	ClusterResourceID     string
 	CloudIdentityClientID string
+	SnapshotStorage       string
 }
 
 // Chart says whether the coral-agent chart installed the agent.
@@ -63,6 +64,7 @@ func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
 		Present:           true,
 		ClusterName:       configMap.Data[AgentClusterNameKey],
 		ClusterResourceID: strings.TrimSpace(configMap.Data[AgentClusterResourceIDKey]),
+		SnapshotStorage:   strings.TrimSpace(configMap.Data[AgentSnapshotStorageKey]),
 	}
 	owners := []metav1.Object{configMap}
 	account, err := target.Clientset.CoreV1().ServiceAccounts(AgentNamespace).

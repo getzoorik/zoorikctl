@@ -34,6 +34,7 @@ type connectOptions struct {
 	WebhookHostNetwork   bool
 	Guard                bool
 	GuardRegistry        string
+	SnapshotStorage      string
 	Verbose              bool
 }
 
@@ -70,6 +71,9 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 	set.StringVar(&options.GuardRegistry, "guard-registry", "",
 		"the registry picked for patched images in the console: <name>.azurecr.io[/path] or "+
 			"<account>.dkr.ecr.<region>.amazonaws.com[/path]")
+	set.StringVar(&options.SnapshotStorage, "snapshot-storage", "",
+		"the storage account (AKS) or S3 bucket (EKS) Guard keeps its containment snapshots in; made when it is "+
+			"missing, and named from the cluster when this is left out")
 	set.BoolVar(&options.Verbose, "verbose", false, "print everything connect reads and does")
 	set.BoolVar(&options.Verbose, "v", false, "the same as --verbose")
 	if parsed, err := parseCommon(set, args, out, errOut, &options.commonOptions); !parsed {
@@ -92,6 +96,12 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 				"pushes patched images to: an Azure container registry (<name>.azurecr.io[/path]) or an ECR "+
 				"registry (<account>.dkr.ecr.<region>.amazonaws.com[/path]); got %q.", options.GuardRegistry))
 		}
+	}
+	options.SnapshotStorage = strings.TrimSpace(options.SnapshotStorage)
+	if options.SnapshotStorage != "" && !cloud.ValidSnapshotStorage(options.SnapshotStorage) {
+		return nil, usageError(set.Name(), fmt.Sprintf("--snapshot-storage=%q is neither an Azure storage account "+
+			"name (3 to 24 lowercase letters and digits) nor an S3 bucket name without dots (3 to 63 lowercase "+
+			"letters, digits and hyphens).", options.SnapshotStorage))
 	}
 	options.ClusterResourceID = strings.TrimSpace(options.ClusterResourceID)
 	options.ClusterResourceGiven = options.ClusterResourceID != ""
@@ -256,6 +266,10 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	threatsOn := kube.SetupHasThreats(docs)
+	containmentOn := kube.SetupHasContainment(docs)
+	if err := containmentStays(ctx, target, containmentOn); err != nil {
+		return err
+	}
 	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
@@ -276,9 +290,18 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	containment, err := askContainment(ctx, s, target, identity, occupant, options, manager, guard, containmentOn)
+	if err != nil {
+		return err
+	}
+	docs = containment.setup(docs, occupant)
+	summary = setup.Summarize(docs)
 	binding := manager.binding
 	if binding == nil {
 		binding = guard.binding
+	}
+	if binding == nil {
+		binding = containment.binding
 	}
 	if !manager.grantKept {
 		docs = kube.WithoutGrant(docs, kube.NodeManagerGrant)
@@ -338,6 +361,13 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 				"Nothing has been applied. Run this again.")
 		}
 		out.Detail("Cloud identity removed from the existing install: " + occupant.CloudIdentityClientID + ".")
+	}
+	if containment.off {
+		if err := kube.RemoveAgentConfigKey(ctx, target, kube.AgentSnapshotStorageKey); err != nil {
+			return refusal.Wrap(refusal.CodeApply, err,
+				"The existing install's snapshot storage could not be removed from its configuration.",
+				"Nothing has been applied. Run this again.")
+		}
 	}
 	if dropped != "" {
 		if err := kube.RemoveAgentConfigKey(ctx, target, kube.AgentClusterResourceIDKey); err != nil {
@@ -423,7 +453,8 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	manager.finish(ctx, out, target, install.ExpiresAt)
 	warnings.flush()
 
-	printComplete(out, options, target, summary, status, manager.unfinished || guard.unfinished || unbound)
+	printComplete(out, options, target, summary, status,
+		manager.unfinished || guard.unfinished || containment.unfinished || unbound)
 	printLeftovers(out, manager.leftovers())
 	return nil
 }

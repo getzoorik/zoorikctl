@@ -635,18 +635,20 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, policy,
 			"It let the role terminate instances in this cluster's Auto Scaling groups."))
 	}
-	guard := guardPolicyOf(cluster)
 	var checked stringList
 	for _, name := range append(append([]string{}, holders...), others...) {
 		if checked.has(name) {
 			continue
 		}
 		checked = append(checked, name)
-		if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard); err == nil && !present {
-			continue
+		for _, guard := range []struct{ policy, why string }{{guardPolicyOf(cluster), guardPolicyRemoved},
+			{snapshotPolicyOf(cluster), snapshotPolicyRemoved}} {
+			if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard.policy); err == nil && !present {
+				continue
+			}
+			plan.Found = append(plan.Found, "Role "+name+" holds the inline policy "+guard.policy)
+			plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, guard.policy, guard.why))
 		}
-		plan.Found = append(plan.Found, "Role "+name+" holds the inline policy "+guard)
-		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, guard, guardPolicyRemoved))
 	}
 	switch {
 	case own.exists && own.role.tag(createdByTag) == createdByZoorikctl:
