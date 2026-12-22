@@ -236,11 +236,11 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 
 	out.Section("Preflight Checks")
 	out.Success(nodeCount(identity))
-	if err := adaptToPlatform(ctx, out, target, docs, options); err != nil {
-		return err
-	}
 	occupant, err := readOccupant(ctx, target)
 	if err != nil {
+		return err
+	}
+	if err := adaptToPlatform(ctx, out, target, docs, install.Guard, occupant.Chart(), options); err != nil {
 		return err
 	}
 	dropped := ""
