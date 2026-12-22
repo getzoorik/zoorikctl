@@ -20,7 +20,7 @@ const (
 )
 
 func adaptToPlatform(ctx context.Context, out *ui.Printer, target *kube.Target,
-	docs []setup.Document, guard bool, options *connectOptions) error {
+	docs []setup.Document, guard, chart bool, options *connectOptions) error {
 	platform, err := kube.DetectPlatform(ctx, target, guard)
 	if err != nil {
 		out.Fail("This cluster cannot run the Zoorik agent")
@@ -51,6 +51,13 @@ func adaptToPlatform(ctx context.Context, out *ui.Printer, target *kube.Target,
 		}
 	}
 
+	return adaptSetup(out, platform, docs, chart)
+}
+
+func adaptSetup(out *ui.Printer, platform kube.Platform, docs []setup.Document, chart bool) error {
+	if chart {
+		return nil
+	}
 	adaptation, err := platform.Adapt(docs)
 	if err != nil {
 		return err
