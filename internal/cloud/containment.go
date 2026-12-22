@@ -21,6 +21,8 @@ const (
 
 	snapshotDays = 30
 
+	unfinishedUploadDays = 1
+
 	snapshotRule = "zoorik-snapshots"
 
 	snapshotWriterRole = "Zoorik Guard snapshot writer"
@@ -351,7 +353,7 @@ func snapshotPolicy(cluster EKSCluster, bucket string) string {
 func snapshotLifecycleRuleAWS() map[string]any {
 	return map[string]any{"ID": snapshotRule, "Status": "Enabled", "Filter": map[string]any{"Prefix": snapshotPrefix},
 		"Expiration":                     map[string]any{"Days": snapshotDays},
-		"AbortIncompleteMultipartUpload": map[string]any{"DaysAfterInitiation": snapshotDays}}
+		"AbortIncompleteMultipartUpload": map[string]any{"DaysAfterInitiation": unfinishedUploadDays}}
 }
 
 func s3Host(cluster EKSCluster) string {
@@ -501,8 +503,8 @@ func lifecycleStep(runner *Runner, cluster EKSCluster, bucket string) Step {
 	return Step{
 		Title: "Delete each snapshot in " + bucket + " " + fmt.Sprint(snapshotDays) + " days after it was taken",
 		Why: "The lifecycle rule " + snapshotRule + " expires the objects under " + snapshotPrefix + " after " +
-			fmt.Sprint(snapshotDays) + " days, and aborts an upload left unfinished after " + fmt.Sprint(snapshotDays) +
-			" days. The bucket's other rules stay, and you may change this one.",
+			fmt.Sprint(snapshotDays) + " days, and aborts an upload left unfinished after " +
+			fmt.Sprint(unfinishedUploadDays) + " day. The bucket's other rules stay, and you may change this one.",
 		Commands: []string{put(nil).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			_, done, err := rules(ctx)

@@ -280,7 +280,7 @@ func TestPlanContainmentEKSMakesTheBucketAndLetsTheRoleOnlyAddToIt(t *testing.T)
 		}
 	}
 	lifecycle := grant.Steps[1].Commands[0]
-	if !strings.Contains(lifecycle, `{"Rules":[{"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":30},`+
+	if !strings.Contains(lifecycle, `{"Rules":[{"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1},`+
 		`"Expiration":{"Days":30},"Filter":{"Prefix":"snapshots/"},"ID":"zoorik-snapshots","Status":"Enabled"}]}`) {
 		t.Fatalf("lifecycle = %s", lifecycle)
 	}
