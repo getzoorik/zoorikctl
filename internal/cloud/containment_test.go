@@ -79,6 +79,95 @@ func TestSnapshotPolicyAddsUnderSnapshotsOnlyWhenNoneIsThere(t *testing.T) {
 	}
 }
 
+func TestTheBucketRefusesAnyoneAWriteUnderSnapshotsWithoutIfNoneMatch(t *testing.T) {
+	want := `{"Action":"s3:PutObject","Condition":{"Bool":{"s3:ObjectCreationOperation":"true"},` +
+		`"Null":{"s3:if-none-match":"true"}},"Effect":"Deny","Principal":"*",` +
+		`"Resource":"arn:aws:s3:::b/snapshots/*","Sid":"ZoorikSnapshotsCreateOnly"}`
+	if got := compactJSON(snapshotCreateOnlyStatement(testEKS, "b")); got != want {
+		t.Fatalf("statement\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestCreateOnlyStepAddsItsStatementBesideTheBucketsOwn(t *testing.T) {
+	path, captured := capturedArgs(t)
+	fakeCLI(t, awsCLI, `case "$*" in
+"s3api get-bucket-policy"*) echo '{"Policy":"{\"Version\":\"2012-10-17\",\"Id\":\"team\",\"Statement\":{\"Sid\":\"Logs\",\"Effect\":\"Allow\"}}"}' ;;
+"s3api put-bucket-policy"*) echo "$*" > `+path+` ;;
+*) exit 1 ;;
+esac`)
+	step := createOnlyStep(&Runner{}, testEKS, "b")
+	if done, err := step.Check(context.Background()); err != nil || done {
+		t.Fatalf("check = %v, %v", done, err)
+	}
+	if err := step.Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	want := `--policy {"Id":"team","Statement":[{"Sid":"Logs","Effect":"Allow"},{"Action":"s3:PutObject",`
+	if got := captured(); !strings.Contains(got, want) || !strings.Contains(got, `"Sid":"ZoorikSnapshotsCreateOnly"}],`+
+		`"Version":"2012-10-17"}`) {
+		t.Fatalf("put = %s, want %s", got, want)
+	}
+}
+
+func TestCreateOnlyStepIsDoneOnceTheBucketHoldsItsStatementAndPutsItAloneOnABucketWithNoPolicy(t *testing.T) {
+	fakeCLI(t, awsCLI, `case "$*" in
+"s3api get-bucket-policy"*) echo '{"Policy":"{\"Statement\":[{\"Sid\":\"ZoorikSnapshotsCreateOnly\",\"Effect\":\"Deny\"}]}"}' ;;
+*) exit 1 ;;
+esac`)
+	if done, err := createOnlyStep(&Runner{}, testEKS, "b").Check(context.Background()); err != nil || !done {
+		t.Fatalf("check = %v, %v", done, err)
+	}
+	path, captured := capturedArgs(t)
+	fakeCLI(t, awsCLI, `case "$*" in
+"s3api get-bucket-policy"*) echo 'An error occurred (NoSuchBucketPolicy) when calling the GetBucketPolicy operation' >&2; exit 254 ;;
+"s3api put-bucket-policy"*) echo "$*" > `+path+` ;;
+*) exit 1 ;;
+esac`)
+	if err := createOnlyStep(&Runner{}, testEKS, "b").Apply(context.Background(), func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got := captured(); !strings.Contains(got, `--policy {"Statement":[{"Action":"s3:PutObject",`) ||
+		strings.Count(got, `"Sid"`) != 1 {
+		t.Fatalf("put = %s", got)
+	}
+}
+
+func TestRetentionStepRefusesAnOverwriteFor30DaysAndLetsAppendBlobsGrow(t *testing.T) {
+	for _, shown := range []string{`echo '{"immutabilityPeriodSinceCreationInDays":0}'`,
+		`echo '{"immutabilityPeriodSinceCreationInDays":60,"allowProtectedAppendWrites":false}'`,
+		`echo 'ERROR: (ContainerNotFound) The specified container does not exist.' >&2; exit 1`} {
+		path, captured := capturedArgs(t)
+		fakeCLI(t, azureCLI, `case "$*" in
+"storage container immutability-policy show"*) `+shown+` ;;
+"storage container immutability-policy create"*) echo "$*" > `+path+` ;;
+*) exit 1 ;;
+esac`)
+		step := retentionStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) { return true, nil })
+		if done, err := step.Check(context.Background()); err != nil || done {
+			t.Fatalf("%s: check = %v, %v", shown, done, err)
+		}
+		if err := step.Apply(context.Background(), func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+		want := "--subscription sub --resource-group rg --account-name acct --container-name snapshots --period 30 " +
+			"--allow-protected-append-writes true"
+		if got := captured(); !strings.Contains(got, want) {
+			t.Fatalf("create = %s, want %s", got, want)
+		}
+	}
+	for _, shown := range []string{`{"immutabilityPeriodSinceCreationInDays":30,"allowProtectedAppendWrites":true}`,
+		`{"immutabilityPeriodSinceCreationInDays":90,"allowProtectedAppendWritesAll":true}`} {
+		fakeCLI(t, azureCLI, `case "$*" in
+"storage container immutability-policy show"*) echo '`+shown+`' ;;
+*) exit 1 ;;
+esac`)
+		step := retentionStep(&Runner{}, "sub", "rg", "acct", func(context.Context) (bool, error) { return true, nil })
+		if done, err := step.Check(context.Background()); err != nil || !done {
+			t.Fatalf("%s: check = %v, %v", shown, done, err)
+		}
+	}
+}
+
 func containmentAKSInput(t *testing.T, script string) Input {
 	t.Helper()
 	clusterResource, parsed := kube.ParseClusterResource(containmentAKS.ID())
@@ -106,6 +195,7 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 	const account = "zoorikguard8af3caf00feed"
 	want := []string{"Create the storage account " + account + " in rg",
 		"Create the container snapshots in " + account,
+		"Refuse any change to a snapshot in " + account + "/snapshots for 30 days",
 		"Delete each snapshot in " + account + " 30 days after it was taken",
 		`Define the role "Zoorik Guard snapshot writer" in subscription ` + containmentSubscription,
 		`Assign "Zoorik Guard snapshot writer" to zoorik-agent-shop on the container ` + account + "/snapshots"}
@@ -113,7 +203,7 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
 	}
-	create := grant.Steps[len(grant.Steps)-5].Commands[0]
+	create := grant.Steps[len(grant.Steps)-6].Commands[0]
 	for _, part := range []string{"--resource-group rg", "--location westeurope", "--kind StorageV2",
 		"--sku Standard_LRS", "--https-only true", "--min-tls-version TLS1_2", "--allow-blob-public-access false",
 		"--allow-shared-key-access false"} {
@@ -266,6 +356,7 @@ func TestPlanContainmentEKSMakesTheBucketAndLetsTheRoleOnlyAddToIt(t *testing.T)
 	titles := titlesOf(grant.Steps)
 	for _, want := range []string{"Create the bucket " + bucket + " in eu-west-1",
 		"Delete each snapshot in " + bucket + " 30 days after it was taken",
+		"Refuse any write over a snapshot in " + bucket,
 		"Allow zoorik-agent-shop to add snapshots to " + bucket} {
 		if !strings.Contains(strings.Join(titles, "|"), want) {
 			t.Fatalf("steps = %v, want %q", titles, want)
