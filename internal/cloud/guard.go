@@ -428,10 +428,11 @@ func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluste
 	if strings.EqualFold(subscription, cluster.Subscription) {
 		custom = []string{clusterReaderRole, snapshotWriterRole}
 	}
-	return describedAssignments(ctx, runner, cluster, subscription, custom, acrPullRole, acrPushRole)
+	return describedAssignments(ctx, runner, cluster, subscription, "", custom, acrPullRole, acrPushRole,
+		logAnalyticsReaderRole)
 }
 
-func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription string,
+func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription, kept string,
 	custom []string, roles ...string) ([]string, error) {
 	for _, name := range custom {
 		defined, err := customRoles(ctx, runner, subscription, name)
@@ -450,7 +451,8 @@ func describedAssignments(ctx context.Context, runner *Runner, cluster AzureClus
 			return nil, err
 		}
 		for _, assignment := range listed {
-			if assignment.Description == guardDescription(cluster) {
+			if assignment.Description == guardDescription(cluster) &&
+				(kept == "" || !strings.EqualFold(assignment.Scope, kept)) {
 				ids = append(ids, assignment.ID)
 			}
 		}
@@ -479,7 +481,8 @@ func planGuardCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluste
 func guardAssignmentRemovalStep(runner *Runner, cluster AzureCluster, subscription string, idsAtPlan []string) Step {
 	return describedAssignmentRemovalStep(runner, subscription, "Guard's role assignments in subscription "+
 		subscription, "They let the agent's identity read this cluster, pull the apps' images, push Guard's patched "+
-		"images and add snapshots to Guard's snapshot storage. The patched images stay in the registry. "+
+		"images, add snapshots to Guard's snapshot storage and read the cluster's audit logs. The patched images "+
+		"stay in the registry. "+
 		SnapshotsStay, idsAtPlan, func(ctx context.Context) ([]string, error) {
 		return guardAssignmentsIn(ctx, runner, cluster, subscription)
 	})
