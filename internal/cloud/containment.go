@@ -261,10 +261,10 @@ func PlanContainmentAKS(ctx context.Context, runner *Runner, input Input, name s
 		retentionStep(runner, subscription, group, account, retention, present),
 		managementPolicyStep(runner, subscription, group, account, retention.kept(), present),
 		roleDefinitionStep(runner, subscription, snapshotWriter, extended),
-		guardAssignmentStep(runner, cluster, agent, snapshotWriterRole, rememberRole(func(ctx context.Context) (
-			string, error) {
-			return snapshotWriter.id(ctx, runner, subscription)
-		}), accountID+"/blobServices/default/containers/"+snapshotContainer, "the container "+shown,
+		guardAssignmentStep(runner, cluster, agent, snapshotWriterRole, shownRoleID(snapshotWriterRole),
+			rememberRole(func(ctx context.Context) (string, error) {
+				return snapshotWriter.id(ctx, runner, subscription)
+			}), accountID+"/blobServices/default/containers/"+snapshotContainer, "the container "+shown,
 			"It lets the identity add a snapshot to "+shown+" and nothing else: it cannot read, overwrite or "+
 				"delete one, or reach another container."))
 	return Containment{NodeDeletion: NodeDeletion{Plan: plan, Bind: agent.bind(runner)},

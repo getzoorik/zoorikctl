@@ -12,8 +12,6 @@ import (
 const (
 	auditTitle = "Guard's read of the audit logs"
 
-	logAnalyticsReaderRole = "Log Analytics Data Reader"
-
 	auditPolicyPrefix = "zoorik-guard-audit-"
 
 	eksAuditLogType = "audit"
@@ -209,7 +207,8 @@ func PlanAuditAKS(ctx context.Context, runner *Runner, input Input, workspace st
 	}
 	plan.Found = append(plan.Found, "The cluster sends its audit logs to the Log Analytics workspace "+shown.Name)
 	plan.Steps = append(append(plan.Steps, agent.steps...), guardAssignmentStep(runner, cluster, agent,
-		logAnalyticsReaderRole, func(context.Context) (string, error) { return logAnalyticsReaderRole, nil },
+		logAnalyticsDataReader.Name, logAnalyticsDataReader.ID,
+		func(context.Context) (string, error) { return logAnalyticsDataReader.ID, nil },
 		setting.WorkspaceID, "the workspace "+shown.Name, "It lets the identity read the logs in "+shown.Name+
 			", so Guard sees who changed the cluster; it changes nothing there."))
 	if !planAuditRemovalAKS(ctx, runner, &plan, cluster, setting.WorkspaceID) {
@@ -221,7 +220,7 @@ func PlanAuditAKS(ctx context.Context, runner *Runner, input Input, workspace st
 
 func auditAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluster, subscription, kept string) (
 	[]string, error) {
-	return describedAssignments(ctx, runner, cluster, subscription, kept, nil, logAnalyticsReaderRole)
+	return describedAssignments(ctx, runner, cluster, subscription, kept, nil, logAnalyticsDataReader.ID)
 }
 
 func PlanAuditOffAKS(ctx context.Context, runner *Runner, input Input) Plan {
@@ -250,7 +249,7 @@ func planAuditRemovalAKS(ctx context.Context, runner *Runner, plan *Plan, cluste
 			continue
 		}
 		plan.Found = append(plan.Found, fmt.Sprintf("%d \"%s\" assignment(s) for this cluster%s in subscription %s",
-			len(ids), logAnalyticsReaderRole, where, subscription))
+			len(ids), logAnalyticsDataReader.Name, where, subscription))
 		plan.Steps = append(plan.Steps, describedAssignmentRemovalStep(runner, subscription,
 			"Guard's read of the audit logs"+where+" in subscription "+subscription, why, ids,
 			func(ctx context.Context) ([]string, error) {

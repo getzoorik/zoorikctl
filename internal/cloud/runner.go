@@ -89,6 +89,9 @@ func (r *Runner) Available(name string) bool {
 }
 
 func (r *Runner) Output(ctx context.Context, command Command) ([]byte, error) {
+	if err := roleByName(command); err != nil {
+		return nil, &CommandError{Command: command, Err: err}
+	}
 	if r.OnRun != nil {
 		r.OnRun(command)
 	}

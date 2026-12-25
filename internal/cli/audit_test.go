@@ -105,7 +105,7 @@ case "$*" in
 "monitor log-analytics workspace show"*) echo '{"name":"team-logs","customerId":"team-logs-id"}' ;;
 "role assignment create"*) echo "ERROR: (AuthorizationFailed) The client may not perform roleAssignments/write" >&2
 exit 1 ;;
-*"role assignment list"*"--role Log Analytics Data Reader --all"*) [ -f `+ran+`.gone ] && echo '[]' ||
+*"role assignment list"*"--role 3b03c2da-16b3-4a49-8834-0f8130efdd3b --all"*) [ -f `+ran+`.gone ] && echo '[]' ||
 echo '[{"id":"as-logs","scope":"/w","description":"Zoorik Guard for `+guardOptions().ClusterResourceID+`"}]' ;;
 "role assignment delete"*) touch `+ran+`.gone ;;
 *) echo '[]' ;;

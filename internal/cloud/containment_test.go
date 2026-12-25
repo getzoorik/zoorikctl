@@ -221,7 +221,7 @@ func TestPlanContainmentAKSMakesTheStorageAndLetsTheAgentOnlyAddToItsContainer(t
 	assign := grant.Steps[len(grant.Steps)-1].Commands[0]
 	scope := "/subscriptions/" + containmentSubscription + "/resourceGroups/rg/providers/Microsoft.Storage/" +
 		"storageAccounts/" + account + "/blobServices/default/containers/snapshots"
-	for _, part := range []string{"--scope " + scope, "--role 'Zoorik Guard snapshot writer'",
+	for _, part := range []string{"--scope " + scope, "--role '<id of Zoorik Guard snapshot writer>'",
 		"--description 'Zoorik Guard for " + containmentAKS.ID() + "'"} {
 		if !strings.Contains(assign, part) {
 			t.Fatalf("%q is not in %s", part, assign)
@@ -475,8 +475,8 @@ func TestPlanContainmentOffEKSRemovesTheSnapshotPolicyOnly(t *testing.T) {
 
 func TestGuardAssignmentsInFindTheSnapshotWriter(t *testing.T) {
 	fakeCLI(t, azureCLI, `case "$*" in
-*"--name Zoorik Guard snapshot writer"*) echo '[{"id":"def-writer"}]' ;;
-*"role assignment list"*"--role def-writer"*) echo '[{"id":"as-writer","description":"Zoorik Guard for `+
+*"--name Zoorik Guard snapshot writer"*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-writer"}]' ;;
+*"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-writer"*) echo '[{"id":"as-writer","description":"Zoorik Guard for `+
 		testAKS.ID()+`"},{"id":"as-other","description":"Zoorik Guard for another"}]' ;;
 *) echo '[]' ;;
 esac`)
@@ -491,8 +491,8 @@ esac`)
 }
 
 func TestPlanContainmentOffAKSRemovesTheSnapshotWriterAssignmentOnly(t *testing.T) {
-	input := containmentAKSInput(t, `*"--name Zoorik Guard snapshot writer"*) echo '[{"id":"def-writer"}]' ;;
-*"role assignment list"*"--role def-writer"*) echo '[{"id":"as-writer","description":"Zoorik Guard for `+
+	input := containmentAKSInput(t, `*"--name Zoorik Guard snapshot writer"*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-writer"}]' ;;
+*"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-writer"*) echo '[{"id":"as-writer","description":"Zoorik Guard for `+
 		containmentAKS.ID()+`"}]' ;;`)
 	plan := PlanContainmentOffAKS(context.Background(), &Runner{}, input)
 	if len(plan.Blockers) > 0 {

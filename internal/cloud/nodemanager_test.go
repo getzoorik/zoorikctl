@@ -104,7 +104,7 @@ func TestConnectAssignsTheOfferReaderRoleOnTheSubscriptionByID(t *testing.T) {
 "securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
 "role definition list"*"--name Zoorik Machine Offer Reader v2 "*) echo "${OFFER_ROLE:-[]}" ;;
-"role assignment list"*"--role def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
 *) echo '[]' ;;
 esac`)
@@ -131,7 +131,7 @@ esac`)
 		t.Fatalf("assignment command = %s", assign.Commands[0])
 	}
 
-	t.Setenv("OFFER_ROLE", `[{"id":"def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
+	t.Setenv("OFFER_ROLE", `[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
 		`"Microsoft.Compute/locations/usages/read","Microsoft.Compute/locations/placementScores/generate/action",`+
 		`"Microsoft.PolicyInsights/checkPolicyRestrictions/read"]}]}]`)
 	ran = nil
@@ -144,7 +144,7 @@ esac`)
 			created = &ran[i]
 		}
 	}
-	if created == nil || argAfter(*created, "--role") != "def-offer" ||
+	if created == nil || argAfter(*created, "--role") != "/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer" ||
 		argAfter(*created, "--scope") != "/subscriptions/"+subscription ||
 		argAfter(*created, "--assignee-object-id") != "agent" {
 		t.Fatalf("assigned with %v", created)
@@ -172,17 +172,17 @@ func TestDisconnectRemovesTheSpotQuotaRoleOfThisCluster(t *testing.T) {
 	fakeCLI(t, azureCLI, `
 cluster=/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop
 case "$*" in
-"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"def-manager"}]' ;;
-"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo '[{"id":"def-quota"}]' ;;
-"role definition list"*"--name Zoorik Spot Capacity Reader v1 "*) echo '[{"id":"def-capacity"}]' ;;
-"role assignment list"*"--scope $cluster --role def-manager "*)
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager"}]' ;;
+"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota"}]' ;;
+"role definition list"*"--name Zoorik Spot Capacity Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-capacity"}]' ;;
+"role assignment list"*"--scope $cluster --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager "*)
 	echo "[{\"id\":\"as-manager\",\"principalId\":\"agent\",\"scope\":\"$cluster\"}]" ;;
-"role assignment list"*"--scope /subscriptions/sub --role def-quota "*)
+"role assignment list"*"--scope /subscriptions/sub --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota "*)
 	echo '[{"id":"as-quota","principalId":"agent","scope":"/subscriptions/sub"},
 {"id":"as-other","principalId":"other","scope":"/subscriptions/sub"}]' ;;
-"role assignment list"*"--scope /subscriptions/sub --role def-capacity "*)
+"role assignment list"*"--scope /subscriptions/sub --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-capacity "*)
 	echo '[{"id":"as-capacity","principalId":"agent","scope":"/subscriptions/sub"}]' ;;
-"role assignment list"*"--role def-quota --all"*) echo "$QUOTA_ALL" ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota --all"*) echo "$QUOTA_ALL" ;;
 "identity show"*) echo "ERROR: (ResourceNotFound) was not found" >&2; exit 3 ;;
 *) echo '[]' ;;
 esac`)
