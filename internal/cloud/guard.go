@@ -14,10 +14,6 @@ import (
 const (
 	guardTitle = "Guard's cloud access"
 
-	acrPullRole = "AcrPull"
-
-	acrPushRole = "AcrPush"
-
 	guardAssignmentPrefix = "Zoorik Guard for "
 
 	guardPolicyName = "ZoorikGuardRegistry"
@@ -284,12 +280,12 @@ func PlanGuardAKS(ctx context.Context, runner *Runner, input Input, registries R
 		"\" on "+cluster.Name, moduleApply)
 	for _, host := range pull {
 		if id := found[host]; id != "" && host != push {
-			agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPullRole, host, id), "read on "+host,
+			agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPull, host, id), "read on "+host,
 				moduleAppRegistries)
 		}
 	}
 	if push != "" {
-		agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPushRole, push, found[push]),
+		agent.grant(&plan, registryAssignmentStep(runner, cluster, agent, acrPush, push, found[push]),
 			"push to "+registries.Push, moduleGuardRegistry)
 	}
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
@@ -333,29 +329,30 @@ func guardDescription(cluster AzureCluster) string {
 	return guardAssignmentPrefix + cluster.ID()
 }
 
-func registryAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role, host,
+func registryAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role builtInRole, host,
 	registry string) Step {
 	why := "It lets the identity pull images from " + host + ", so Guard can scan and patch the apps' images."
-	if role == acrPushRole {
+	if role == acrPush {
 		why = "It lets the identity pull images from " + host + " and push Guard's patched images there. Guard " +
 			"never deletes an image."
 	}
-	return guardAssignmentStep(runner, cluster, agent, role, func(context.Context) (string, error) {
-		return role, nil
+	return guardAssignmentStep(runner, cluster, agent, role.Name, role.ID, func(context.Context) (string, error) {
+		return role.ID, nil
 	}, registry, host, why)
 }
 
 func clusterReaderAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity) Step {
-	return guardAssignmentStep(runner, cluster, agent, clusterReaderRole, rememberRole(func(ctx context.Context) (
-		string, error) {
+	lookup := rememberRole(func(ctx context.Context) (string, error) {
 		return clusterReader.id(ctx, runner, cluster.Subscription)
-	}), cluster.ID(), cluster.Name+" only", "It lets the identity read this cluster, so Guard sees how it is set "+
-		"up; the assignment's scope is this one cluster, and the role changes nothing.")
+	})
+	return guardAssignmentStep(runner, cluster, agent, clusterReaderRole, shownRoleID(clusterReaderRole), lookup,
+		cluster.ID(), cluster.Name+" only", "It lets the identity read this cluster, so Guard sees how it is set "+
+			"up; the assignment's scope is this one cluster, and the role changes nothing.")
 }
 
 // guardAssignmentStep assigns the role roleID finds to the agent's identity on scope, with Guard's description for
-// this cluster, so disconnect finds it.
-func guardAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role string,
+// this cluster, so disconnect finds it. shown is the role's ID, or what stands for it, in the printed command.
+func guardAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdentity, role, shown string,
 	roleID func(ctx context.Context) (string, error), scope, on, why string) Step {
 	subscription := subscriptionOf(scope)
 	assign := func(principal, roleName string) Command {
@@ -368,7 +365,7 @@ func guardAssignmentStep(runner *Runner, cluster AzureCluster, agent agentIdenti
 		Title: "Assign \"" + role + "\" to " + agent.chosen.Name + " on " + on,
 		Why:   why,
 		Commands: []string{assign(text.OrText(agent.chosen.PrincipalID, "<principal id of "+agent.chosen.Name+">"),
-			role).String()},
+			shown).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			found, err := roleID(ctx)
 			if err != nil || found == "" {
@@ -428,8 +425,8 @@ func guardAssignmentsIn(ctx context.Context, runner *Runner, cluster AzureCluste
 	if strings.EqualFold(subscription, cluster.Subscription) {
 		custom = []string{clusterReaderRole, snapshotWriterRole}
 	}
-	return describedAssignments(ctx, runner, cluster, subscription, "", custom, acrPullRole, acrPushRole,
-		logAnalyticsReaderRole)
+	return describedAssignments(ctx, runner, cluster, subscription, "", custom, acrPull.ID, acrPush.ID,
+		logAnalyticsDataReader.ID)
 }
 
 func describedAssignments(ctx context.Context, runner *Runner, cluster AzureCluster, subscription, kept string,

@@ -149,7 +149,7 @@ esac`)
 	cluster := AzureCluster{Subscription: subscription, ResourceGroup: "rg", Name: "shop"}
 	assign := grant.Steps[len(grant.Steps)-1].Commands[0]
 	for _, part := range []string{"--scope " + cluster.ID(), "--assignee-principal-type ServicePrincipal",
-		"--role 'Zoorik Cluster Reader v1'", "--description 'Zoorik Guard for " + cluster.ID() + "'"} {
+		"--role '<id of Zoorik Cluster Reader v1>'", "--description 'Zoorik Guard for " + cluster.ID() + "'"} {
 		if !strings.Contains(assign, part) {
 			t.Fatalf("%q is not in %s", part, assign)
 		}
@@ -237,8 +237,11 @@ esac`)
 	if len(titles) < len(want) || !reflect.DeepEqual(titles[len(titles)-len(want):], want) {
 		t.Fatalf("steps = %v, want them to end with %v", titles, want)
 	}
-	push := grant.Steps[len(grant.Steps)-1].Commands[0]
+	pull, push := grant.Steps[len(grant.Steps)-2].Commands[0], grant.Steps[len(grant.Steps)-1].Commands[0]
 	cluster := AzureCluster{Subscription: subscription, ResourceGroup: "rg", Name: "shop"}
+	if !strings.Contains(pull, "--role "+acrPull.ID+" ") || !strings.Contains(push, "--role "+acrPush.ID+" ") {
+		t.Fatalf("the printed commands name a role: %s / %s", pull, push)
+	}
 	if !strings.Contains(push, "--scope "+registry+"patched") ||
 		!strings.Contains(push, "--description 'Zoorik Guard for "+cluster.ID()+"'") {
 		t.Fatalf("push command = %s", push)
@@ -254,11 +257,11 @@ esac`)
 func TestDisconnectRemovesTheGuardAssignmentsOfThisCluster(t *testing.T) {
 	mine := guardDescription(testAKS)
 	fakeCLI(t, azureCLI, `case "$*" in
-"role assignment list"*"--role AcrPull "*) echo '[{"id":"pull-mine","description":"`+mine+`"},
+"role assignment list"*"--role 7f951dda-4ed3-4680-a7ca-43fe172d538d "*) echo '[{"id":"pull-mine","description":"`+mine+`"},
 {"id":"pull-other","description":"Zoorik Guard for /subscriptions/sub/resourceGroups/rg/providers/x/other"}]' ;;
-"role assignment list"*"--role AcrPush "*) echo '[{"id":"push-mine","description":"`+mine+`"}]' ;;
-"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"def-reader"}]' ;;
-"role assignment list"*"--role def-reader "*) echo '[{"id":"read-mine","description":"`+mine+`"},
+"role assignment list"*"--role 8311e382-0749-4cb8-b61a-304f252e45ec "*) echo '[{"id":"push-mine","description":"`+mine+`"}]' ;;
+"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader"}]' ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader "*) echo '[{"id":"read-mine","description":"`+mine+`"},
 {"id":"read-other","description":"Zoorik Guard for /subscriptions/sub/resourceGroups/rg/providers/x/other"}]' ;;
 *) echo '[]' ;;
 esac`)
@@ -349,13 +352,13 @@ func terraformAKS(t *testing.T) Input {
 "identity show"*) echo '{"principalId":"agent","clientId":"client"}' ;;
 "acr list"*) echo '[{"id":"`+registry+`apps","loginServer":"apps.azurecr.io"},
 {"id":"`+registry+`patched","loginServer":"patched.azurecr.io"}]' ;;
-"role assignment list"*"--role AcrPull "*) echo '[{"scope":"`+registry+`apps","principalId":"agent"}]' ;;
-"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"def-manager","permissions":[
+"role assignment list"*"--role 7f951dda-4ed3-4680-a7ca-43fe172d538d "*) echo '[{"scope":"`+registry+`apps","principalId":"agent"}]' ;;
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager","permissions":[
 {"actions":`+nodeManagerJSON+`}]}]' ;;
-"role assignment list"*"--role def-manager "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
-"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"def-reader","permissions":[
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
+"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader","permissions":[
 {"actions":["Microsoft.ContainerService/managedClusters/read"]}]}]' ;;
-"role assignment list"*"--role def-reader "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader "*) echo '[{"scope":"`+cluster.ID()+`","principalId":"agent"}]' ;;
 *" create "*|*" update "*|*" delete "*) exit 1 ;;
 *) echo '[]' ;;
 esac`)
@@ -447,10 +450,10 @@ func TestDisconnectRemovesGuardsAssignmentsInEverySubscriptionItCanRead(t *testi
 "account list"*) echo '[{"id":"sub","tenantId":"t","state":"Enabled"},
 {"id":"other","tenantId":"t","state":"Enabled"}]' ;;
 "role definition list"*"--subscription other "*) exit 1 ;;
-"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"def-reader"}]' ;;
-"role assignment list"*"--subscription sub "*"--role def-reader "*) echo '[{"id":"read-mine",
+"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader"}]' ;;
+"role assignment list"*"--subscription sub "*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-reader "*) echo '[{"id":"read-mine",
 "description":"`+mine+`"}]' ;;
-"role assignment list"*"--subscription other "*"--role AcrPull "*) echo '[{"id":"pull-other",
+"role assignment list"*"--subscription other "*"--role 7f951dda-4ed3-4680-a7ca-43fe172d538d "*) echo '[{"id":"pull-other",
 "description":"`+mine+`"}]' ;;
 *) echo '[]' ;;
 esac`)

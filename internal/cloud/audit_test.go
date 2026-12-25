@@ -87,7 +87,7 @@ func TestPlanAuditAKSAssignsTheLogReaderOnTheWorkspaceTheClusterSendsAuditTo(t *
 	if last.Title != `Assign "Log Analytics Data Reader" to zoorik-agent-shop on the workspace team-logs` {
 		t.Fatalf("steps = %v", titlesOf(grant.Steps))
 	}
-	for _, part := range []string{"--scope " + auditWorkspace, "--role 'Log Analytics Data Reader'",
+	for _, part := range []string{"--scope " + auditWorkspace, "--role 3b03c2da-16b3-4a49-8834-0f8130efdd3b",
 		"--description 'Zoorik Guard for " + containmentAKS.ID() + "'"} {
 		if !strings.Contains(last.Commands[0], part) {
 			t.Fatalf("%q is not in %s", part, last.Commands[0])
@@ -165,7 +165,7 @@ func TestPlanAuditOffEKSRemovesTheAuditPolicyOnly(t *testing.T) {
 }
 
 func TestPlanAuditOffAKSRemovesTheLogReaderAssignmentOnly(t *testing.T) {
-	input := containmentAKSInput(t, `*"role assignment list"*"--role Log Analytics Data Reader"*) echo '[{"id":"as-logs",
+	input := containmentAKSInput(t, `*"role assignment list"*"--role 3b03c2da-16b3-4a49-8834-0f8130efdd3b"*) echo '[{"id":"as-logs",
 "description":"Zoorik Guard for `+containmentAKS.ID()+`"},{"id":"as-other","description":"theirs"}]' ;;`)
 	plan := PlanAuditOffAKS(context.Background(), &Runner{}, input)
 	if len(plan.Blockers) > 0 {
@@ -179,7 +179,7 @@ func TestPlanAuditOffAKSRemovesTheLogReaderAssignmentOnly(t *testing.T) {
 
 func TestDisconnectRemovesGuardsLogReaderAssignment(t *testing.T) {
 	fakeCLI(t, azureCLI, `case "$*" in
-*"role assignment list"*"--role Log Analytics Data Reader"*) echo '[{"id":"as-logs","description":"Zoorik Guard for `+
+*"role assignment list"*"--role 3b03c2da-16b3-4a49-8834-0f8130efdd3b"*) echo '[{"id":"as-logs","description":"Zoorik Guard for `+
 		testAKS.ID()+`"}]' ;;
 *) echo '[]' ;;
 esac`)
@@ -217,7 +217,7 @@ func TestPlanAuditAKSRemovesTheReadOnAWorkspaceTheClusterNoLongerSendsTo(t *test
 	input := containmentAKSInput(t, `"monitor diagnostic-settings list"*) echo '[{"workspaceId":"`+auditWorkspace+`",
 "logs":[{"category":"kube-audit","enabled":true}]}]' ;;
 "monitor log-analytics workspace show"*) echo '{"name":"team-logs","customerId":"11111111-2222-3333-4444-555555555555"}' ;;
-*"role assignment list"*"--role Log Analytics Data Reader --all"*) echo '[{"id":"as-team","scope":"`+
+*"role assignment list"*"--role 3b03c2da-16b3-4a49-8834-0f8130efdd3b --all"*) echo '[{"id":"as-team","scope":"`+
 		strings.ToLower(auditWorkspace)+`","description":"`+guard+`"},{"id":"as-old","scope":"`+other+
 		`","description":"`+guard+`"},{"id":"as-theirs","scope":"`+other+`","description":"theirs"}]' ;;`)
 	grant := PlanAuditAKS(context.Background(), &Runner{}, input, "")

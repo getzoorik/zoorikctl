@@ -1023,7 +1023,7 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 		Why: "The assignment's scope is this one managed cluster, so the identity can delete machines of this " +
 			"cluster's agent pools, and nothing in any other cluster.",
 		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-			nodeManagerRole).String()},
+			shownRoleID(nodeManagerRole)).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			role, err := lookupRole(ctx)
 			if err != nil || role == "" {
@@ -1165,7 +1165,7 @@ func offerReaderAssignmentStep(runner *Runner, cluster AzureCluster, chosen azur
 		Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
 		Why:   offerReaderAssignWhy,
 		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-			offerReaderRole).String()},
+			shownRoleID(offerReaderRole)).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			role, err := lookupRole(ctx)
 			if err != nil || role == "" {
