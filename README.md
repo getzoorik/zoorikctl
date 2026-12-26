@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="Zoorik. Reduce cloud cost, autonomously." src=".github/brand/zoorik-reveal-tagline-banner-on-navy-960x240.gif" width="100%">
+  <img alt="Zoorik. Unified Kubernetes Infrastructure Optimization." src=".github/brand/zoorik-banner-2560x640.jpg" width="100%">
 </p>
 
 # zoorikctl
@@ -17,6 +17,8 @@ exactly what it does before you run it.
 | macOS | `brew tap getzoorik/tap && brew trust getzoorik/tap && brew install zoorikctl` or `curl -fsSL https://get.zoorik.com/macos \| sh` |
 | Linux | `curl -fsSL https://get.zoorik.com/linux \| sh` |
 | Windows | `scoop bucket add getzoorik https://github.com/getzoorik/scoop-bucket && scoop install zoorikctl` or `irm https://get.zoorik.com/windows.ps1 \| iex` |
+
+`zoorikctl upgrade` upgrades it to the latest release the way it was installed.
 
 Binaries for macOS, Linux and Windows on amd64 and arm64 are on the
 [Releases](https://github.com/getzoorik/zoorikctl/releases) page.
@@ -59,13 +61,14 @@ zoorikctl vm connect --connect-token="<token>" --api-region="us"
 | `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, and remove machines, for a cluster that is already connected. |
 | `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
 | `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
+| `zoorikctl upgrade` | Upgrades zoorikctl to the latest release the way it was installed: with Homebrew or Krew, by printing the command for Scoop, or by downloading the release, checking it and replacing the binary in place. |
 | `zoorikctl version` | Prints the version. |
 
 Every cluster command acts on your kubeconfig's current context, or on `--kube-context` (or `--context`, as
 in kubectl), and prints that context first. `--dry-run` prints the full plan, with every command it would run, and changes nothing.
 Every change is printed before it is made, and nothing in your cloud account changes until you say yes
 (or pass `--yes`), except that `connect` sets up the machines when the connect token has Node
-optimization on and Guard's registry access when it has Guard on, and `disconnect` puts your node
+optimization on and Guard's cloud access when it has Guard on, and `disconnect` puts your node
 pools back as connect found them, without asking. Run `zoorikctl --help` for every flag and exit code.
 
 ## What it changes
@@ -89,7 +92,26 @@ pools back as connect found them, without asking. Run `zoorikctl --help` for eve
   Zoorik's runc wrapper at `/usr/local/bin/zoorik-runc`, records the node's runc at
   `/etc/zoorik/runc-real`, rewrites `/etc/containerd/config.toml` with a second runtime,
   `zoorik-runc` (the file's comments are not kept), restarts containerd to load it, and removes
-  `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages.
+  `/etc/criu/runc.conf` where it holds only `tcp-established` or `tcp-close`. It installs no packages;
+- only when the connect token has Threats on: the DaemonSet `zoorik-threat-sensor` in the namespace
+  `zoorik-threat-sensor`, one pod on each Linux machine, which shows an attack while it happens
+  inside a pod. It runs the open-source Tetragon engine with the machine's network, its process list
+  read-only and five Linux capabilities, `SYS_ADMIN` among them, and sends the agent only what
+  matches a rule, with secret values in commands blanked. A later connect with Threats off removes it.
+- only when the connect token has Containment on: the rights to change a pod's labels to cut it off,
+  to create and delete the network policies `zoorik-contained-*` and to read a pod's logs for its
+  snapshot, and the ConfigMap `zoorik-agent-guard-containments`, where the agent keeps each
+  containment it runs.
+
+On an agent installed from the `coral-agent` chart (with Helm, Terraform, the AKS app or the EKS
+add-on), `connect` applies only the node-manager grant, which the chart does not ship, changes and
+deletes none of the objects the chart owns, and Guard and Threats are as the chart installs them. When
+the agent's service account names another identity, or the agent another cluster resource, than the ones
+`connect` finds, it prints what to set, the way the route takes it: `serviceAccount.azureClientId`
+and `clusterResourceId` as chart values, the managed identity in the AKS app's form, or the EKS
+add-on's service account role. On EKS, when EKS Pod Identity hands the agent its role and the
+service account still names an IRSA role, it says to take the `eks.amazonaws.com/role-arn`
+annotation out (on the EKS add-on, to clear the add-on's role).
 
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from
@@ -133,6 +155,44 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   role, or the cluster role on EKS Auto Mode), and terminate an instance only in this cluster's
   groups, bound with EKS Pod Identity. On EKS, `connect` and `grant-node-manager` write Karpenter's
   role to `zoorik-connect-record` as `provisionerRole`; the agent checks the customer's rules against it.
+- **Guard's access** (`connect`, when the connect token has Guard on), with the same identity or role:
+  read this cluster only, and pull from the registries your pods' images come from. On AKS: the custom
+  role "Zoorik Cluster Reader v1" on the cluster, `AcrPull` on each such registry and, with `--guard`,
+  `AcrPush` on `--guard-registry`, each described `Zoorik Guard for <cluster id>`. On EKS: the inline
+  policy `ZoorikGuardRegistry-<cluster>-<hash>`, which may describe the cluster, read those ECR
+  repositories and, with `--guard`, push under `guard/` in `--guard-registry`. Before it changes
+  anything, `connect` checks that the cluster's nodes pull from `--guard-registry`, and stops when
+  they don't: on AKS the kubelet identity, or a group it is in, holds a role on it that may pull
+  (`az aks update --attach-acr` gives one), or the registry allows anonymous pull; on EKS it is an
+  ECR registry of the cluster's account that the pods already pull from. When that can't be read,
+  `connect` goes ahead without the push access and says why. A later `connect` removes Guard's push
+  to every other registry (to all of them without `--guard`; on EKS only with Guard on) from an
+  identity or role it made, on an agent it installed, once it has restarted the agent and the agent
+  runs. What the cloud refuses to remove stays, and `connect` prints the command for your cloud admin.
+- **Guard's snapshot storage** (`connect`, when the connect token has Containment on), in your own
+  account, kept 30 days, which the same identity or role may only add to: Guard can't read, replace or
+  delete a snapshot, and nothing of it reaches Zoorik. On AKS: the storage account
+  `zoorikguard<hash>` (or `--snapshot-storage`) in the cluster's resource group, its container
+  `snapshots` with an unlocked 30-day time-based retention policy that lets append blobs grow and
+  keeps each 30 days after its last append (a policy already there keeps its period), the
+  lifecycle rule `zoorik-snapshots`, and the custom role "Zoorik Guard snapshot writer", which may only
+  add a blob, on that container, described `Zoorik Guard for <cluster id>`. On EKS: the bucket
+  `zoorik-guard-snapshots-<hash>` (or `--snapshot-storage`) with all four public access blocks on, its
+  lifecycle rule `zoorik-snapshots`, the bucket policy statement `ZoorikSnapshotsCreateOnly`, which
+  refuses anyone a write under `snapshots/` without `If-None-Match`, and the inline policy
+  `zoorik-guard-snapshots-<cluster>`, which may only add a file under `snapshots/` where none of that
+  name is, in a bucket of the cluster's account. So the storage itself refuses to replace a snapshot,
+  whoever holds the credential; on AKS the add right can still grow a snapshot's file, which then stays
+  30 days after that append. A storage account or bucket you name must already keep its blobs
+  private. A later connect with Containment off, and disconnect, remove that access; the
+  storage and its snapshots stay and delete themselves after 30 days, or once a longer retention
+  policy on the storage ends. Containment stays on while Guard is containing a pod, and without a
+  storage the setup carries no containment rights. A snapshot folder without `snapshot.json` is
+  incomplete.
+- An identity or role tagged `zoorik-created-by=terraform` is the Terraform module's: `connect` changes
+  none of its rights and names each one it lacks, with the module input that adds it where there is
+  one: `app_registries` or `guard_registry` for Guard's registries, `karpenter_role_arns` for a
+  Karpenter role the module does not check.
 - **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
   directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
   the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the

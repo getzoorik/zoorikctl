@@ -204,16 +204,21 @@ func TestWithoutGrant(t *testing.T) {
 		return item
 	}
 	docs := []setup.Document{doc("agent", ""), doc("manager", NodeManagerGrant), doc("daemon", LiveMigrationGrant),
-		doc("patch", GuardGrant)}
-	for grant, want := range map[string][]string{NodeManagerGrant: {"agent", "daemon", "patch"},
-		GuardGrant: {"agent", "manager", "daemon"}} {
-		var names []string
-		for _, item := range WithoutGrant(docs, grant) {
-			names = append(names, item.GetName())
+		doc("patch", GuardGrant), doc("scan", GuardScanningGrant)}
+	for _, test := range []struct {
+		grants []string
+		want   []string
+	}{
+		{[]string{NodeManagerGrant}, []string{"agent", "daemon", "patch", "scan"}},
+		{[]string{GuardGrant}, []string{"agent", "manager", "daemon", "scan"}},
+		{[]string{GuardGrant, GuardScanningGrant}, []string{"agent", "manager", "daemon"}},
+	} {
+		if names := namesOf(WithoutGrant(docs, test.grants...)); !reflect.DeepEqual(names, test.want) {
+			t.Fatalf("without %v kept %v", test.grants, names)
 		}
-		if !reflect.DeepEqual(names, want) {
-			t.Fatalf("without %s kept %v", grant, names)
-		}
+	}
+	if names := namesOf(OnlyGrant(docs, NodeManagerGrant)); !reflect.DeepEqual(names, []string{"manager"}) {
+		t.Fatalf("only %s kept %v", NodeManagerGrant, names)
 	}
 }
 

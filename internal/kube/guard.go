@@ -5,39 +5,21 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/getzoorik/zoorikctl/internal/setup"
-
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
 	GuardNamespace = "zoorik-guard"
 
-	AgentGuardRegistryKey = "guardRegistry"
-
 	GuardGrant = "guard"
+
+	GuardScanningGrant = "guard-scanning"
+
+	GuardPodsPolicy = "zoorik-agent-guard-pods"
 
 	dockerHubRegistry = "docker.io"
 )
-
-func RenderGuardFixing(docs []setup.Document) {
-	for _, object := range docs {
-		if object.GetKind() == kindNamespace && object.GetName() == GuardNamespace {
-			_ = unstructured.SetNestedField(object.Object, PodSecurityPrivileged, "metadata", "labels",
-				PodSecurityEnforceLabel)
-		}
-	}
-}
-
-func GuardInstalled(ctx context.Context, target *Target) (bool, error) {
-	return zoorikNamespace(ctx, target, GuardNamespace)
-}
-
-func RemoveGuard(ctx context.Context, target *Target) (string, error) {
-	return deleteNamespaceNamed(ctx, target, GuardNamespace)
-}
 
 func ImageRegistries(ctx context.Context, target *Target) ([]string, error) {
 	pods, err := target.Clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
@@ -78,8 +60,4 @@ func imageRegistry(image string) string {
 		return dockerHubRegistry
 	}
 	return strings.ToLower(first)
-}
-
-func guardRemoved(detail string) string {
-	return "Guard's scan and patch pods: " + detail + "; the patched images stay in your registry"
 }

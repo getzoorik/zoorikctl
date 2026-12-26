@@ -10,6 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -100,7 +104,7 @@ func TestConnectAssignsTheOfferReaderRoleOnTheSubscriptionByID(t *testing.T) {
 "securityProfile":{"workloadIdentity":{"enabled":true}}}' ;;
 "identity show"*) echo '{"principalId":"agent"}' ;;
 "role definition list"*"--name Zoorik Machine Offer Reader v2 "*) echo "${OFFER_ROLE:-[]}" ;;
-"role assignment list"*"--role def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer "*) echo "${OFFER_ASSIGNED:-[]}" ;;
 "role assignment create"*) [ -z "$DENIED" ] || { echo "ERROR: (AuthorizationFailed) no access" >&2; exit 1; } ;;
 *) echo '[]' ;;
 esac`)
@@ -127,7 +131,7 @@ esac`)
 		t.Fatalf("assignment command = %s", assign.Commands[0])
 	}
 
-	t.Setenv("OFFER_ROLE", `[{"id":"def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
+	t.Setenv("OFFER_ROLE", `[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer","permissions":[{"actions":["Microsoft.Compute/skus/read",`+
 		`"Microsoft.Compute/locations/usages/read","Microsoft.Compute/locations/placementScores/generate/action",`+
 		`"Microsoft.PolicyInsights/checkPolicyRestrictions/read"]}]}]`)
 	ran = nil
@@ -140,7 +144,7 @@ esac`)
 			created = &ran[i]
 		}
 	}
-	if created == nil || argAfter(*created, "--role") != "def-offer" ||
+	if created == nil || argAfter(*created, "--role") != "/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-offer" ||
 		argAfter(*created, "--scope") != "/subscriptions/"+subscription ||
 		argAfter(*created, "--assignee-object-id") != "agent" {
 		t.Fatalf("assigned with %v", created)
@@ -168,17 +172,17 @@ func TestDisconnectRemovesTheSpotQuotaRoleOfThisCluster(t *testing.T) {
 	fakeCLI(t, azureCLI, `
 cluster=/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ContainerService/managedClusters/shop
 case "$*" in
-"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"def-manager"}]' ;;
-"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo '[{"id":"def-quota"}]' ;;
-"role definition list"*"--name Zoorik Spot Capacity Reader v1 "*) echo '[{"id":"def-capacity"}]' ;;
-"role assignment list"*"--scope $cluster --role def-manager "*)
+"role definition list"*"--name Zoorik Node Manager v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager"}]' ;;
+"role definition list"*"--name Zoorik Spot Quota Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota"}]' ;;
+"role definition list"*"--name Zoorik Spot Capacity Reader v1 "*) echo '[{"id":"/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-capacity"}]' ;;
+"role assignment list"*"--scope $cluster --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-manager "*)
 	echo "[{\"id\":\"as-manager\",\"principalId\":\"agent\",\"scope\":\"$cluster\"}]" ;;
-"role assignment list"*"--scope /subscriptions/sub --role def-quota "*)
+"role assignment list"*"--scope /subscriptions/sub --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota "*)
 	echo '[{"id":"as-quota","principalId":"agent","scope":"/subscriptions/sub"},
 {"id":"as-other","principalId":"other","scope":"/subscriptions/sub"}]' ;;
-"role assignment list"*"--scope /subscriptions/sub --role def-capacity "*)
+"role assignment list"*"--scope /subscriptions/sub --role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-capacity "*)
 	echo '[{"id":"as-capacity","principalId":"agent","scope":"/subscriptions/sub"}]' ;;
-"role assignment list"*"--role def-quota --all"*) echo "$QUOTA_ALL" ;;
+"role assignment list"*"--role /subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/def-quota --all"*) echo "$QUOTA_ALL" ;;
 "identity show"*) echo "ERROR: (ResourceNotFound) was not found" >&2; exit 3 ;;
 *) echo '[]' ;;
 esac`)
@@ -634,5 +638,52 @@ func TestPrivateSubnets(t *testing.T) {
 	}
 	if !reflect.DeepEqual(private, []string{"subnet-nat", "subnet-main"}) {
 		t.Fatalf("private = %v", private)
+	}
+}
+
+func TestPlanNodeDeletionEKSLeavesATerraformRoleAndNamesWhatItMisses(t *testing.T) {
+	const agent, custom = "zoorik-agent-shop", "arn:aws:iam::111122223333:role/custom-karpenter"
+	module := karpenterControllerRole(testEKS)
+	karpenter := []runtime.Object{
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "karpenter", Namespace: "kube-system",
+			Labels: map[string]string{"app.kubernetes.io/name": "karpenter"}},
+			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				ServiceAccountName: "karpenter"}}}},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "karpenter", Namespace: "kube-system",
+			Annotations: map[string]string{kube.EKSRoleARNAnnotation: custom}}},
+	}
+	for name, test := range map[string]struct {
+		karpenter []runtime.Object
+		policy    string
+		want      []string
+	}{
+		"Karpenter runs with a role the module does not check": {karpenter, nodeRemovalPolicy(testEKS, agent,
+			[]string{module}), []string{"Karpenter's role check: iam:SimulatePrincipalPolicy on " + custom +
+			`: set the Terraform module's karpenter_role_arns to ["` + custom + `"], then apply it again`}},
+		"the module lists Karpenter's role": {karpenter, nodeRemovalPolicy(testEKS, agent, []string{module, custom}),
+			nil},
+		"the module's default role is not checked": {nil, nodeRemovalPolicy(testEKS, agent, nil), []string{
+			"Karpenter's role check: iam:SimulatePrincipalPolicy on " + module + ": apply the Terraform module again"}},
+		"the policy allows nothing": {nil, "{}", []string{
+			"node removal and machine offers: the inline policy " + nodeRemovalPolicyOf(testEKS) + " as zoorikctl " +
+				"writes it: apply the Terraform module again",
+			"Karpenter's role check: iam:SimulatePrincipalPolicy on " + module + ": apply the Terraform module again"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := eksAgentRole(t, createdByTerraform, test.policy)
+			input.Target.Clientset = fake.NewSimpleClientset(test.karpenter...)
+			var ran []string
+			runner := &Runner{OnRun: func(command Command) { ran = append(ran, command.String()) }}
+			grant := PlanNodeDeletionEKS(context.Background(), runner, input)
+			if len(grant.Blockers) > 0 {
+				t.Fatalf("blocked: %+v", grant.Blockers)
+			}
+			if got := lackingOf(t, grant.Held); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("lacking %v, want %v", got, test.want)
+			}
+			if writes := moduleWrites(append(planned(grant.Steps), ran...)); len(writes) > 0 {
+				t.Fatalf("connect changes the module's role: %v", writes)
+			}
+		})
 	}
 }

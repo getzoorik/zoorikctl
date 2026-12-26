@@ -19,11 +19,18 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
 	"github.com/getzoorik/zoorikctl/internal/refusal"
+	"github.com/getzoorik/zoorikctl/internal/setup"
 	"github.com/getzoorik/zoorikctl/internal/ui"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestConnectGuardNeedsARegistry(t *testing.T) {
@@ -72,7 +79,7 @@ func TestGuardOffAddsNoGuardStep(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	var printed bytes.Buffer
 	g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false)
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false, false)
 	if err != nil || g.unfinished || len(g.grant.Steps) > 0 {
 		t.Fatalf("unfinished %v, %d step(s), %v", g.unfinished, len(g.grant.Steps), err)
 	}
@@ -102,53 +109,126 @@ esac`), 0o755); err != nil {
 	t.Setenv("PATH", dir)
 	var printed bytes.Buffer
 	_, _ = askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, true)
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, true, false)
 	commands, err := os.ReadFile(ran)
 	if err != nil || !strings.Contains(string(commands), " create ") {
 		t.Fatalf("no change was made with no terminal and no question:\n%s\n%s", commands, printed.String())
 	}
 }
 
-func TestConnectWithGuardOnKeepsTheExistingInstallsGuardRegistry(t *testing.T) {
-	target := &kube.Target{Clientset: fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: kube.AgentConfigMap, Namespace: kube.AgentNamespace},
-		Data:       map[string]string{kube.AgentGuardRegistryKey: "apps.azurecr.io/team"}})}
-	occupant, err := kube.InspectOccupant(context.Background(), target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		guard   bool
-		options connectOptions
-		want    string
+func TestConnectNamesThreatsOnlyWhenTheSetupHoldsTheSensor(t *testing.T) {
+	line := "Threats is on, so a sensor runs on each Linux machine, in namespace zoorik-threat-sensor"
+	for name, test := range map[string]struct {
+		docs  []setup.Document
+		named bool
 	}{
-		{true, connectOptions{}, "apps.azurecr.io/team"},
-		{false, connectOptions{}, ""},
-		{true, connectOptions{Guard: true, GuardRegistry: "other.azurecr.io"}, ""},
+		"Guard alone": {guardSetup(), false},
+		"Guard and Threats": {append(guardSetup(), setupDoc("apps/v1", "DaemonSet", kube.ThreatSensorNamespace,
+			"zoorik-threat-sensor", kube.ThreatsGrant, nil)), true},
 	} {
-		if got := keptGuardRegistry(&test.options, occupant, test.guard); got != test.want {
-			t.Errorf("guard %v, --guard %v: kept %q, want %q", test.guard, test.options.Guard, got, test.want)
+		var printed bytes.Buffer
+		if _, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
+			kube.Identity{Cloud: kube.CloudLocal}, kube.Occupant{}, guardOptions(), &nodeManager{}, true,
+			kube.SetupHasThreats(test.docs)); err != nil {
+			t.Fatal(err)
+		}
+		if named := strings.Contains(strings.Join(strings.Fields(printed.String()), " "), line); named != test.named {
+			t.Errorf("%s: Threats named %v, want %v\n%s", name, named, test.named, printed.String())
 		}
 	}
 }
 
-func TestConnectRefusesGuardFlagWhenTheTokenHasGuardOff(t *testing.T) {
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"setup":"kind: Namespace"}`))
-	}))
-	defer control.Close()
-	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-	if err := os.WriteFile(kubeconfig, []byte(`{"apiVersion":"v1","kind":"Config","current-context":"shop",`+
-		`"contexts":[{"name":"shop","context":{"cluster":"shop","user":"me"}}],"users":[{"name":"me","user":{}}],`+
-		`"clusters":[{"name":"shop","cluster":{"server":"https://127.0.0.1:1"}}]}`), 0o600); err != nil {
-		t.Fatal(err)
+func TestConnectWithThreatsOffRemovesTheSensorsNamespace(t *testing.T) {
+	ctx := context.Background()
+	for name, test := range map[string]struct {
+		annotations map[string]string
+		gone        bool
+		printed     string
+	}{
+		"an earlier connect's": {nil, true, "Removed Threats from an earlier install (namespace zoorik-threat-sensor " +
+			"deleted), as this connect does not turn it on"},
+		"the chart's": {chartOwned, false, ""},
+	} {
+		target := &kube.Target{Clientset: fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: kube.ThreatSensorNamespace, Annotations: test.annotations,
+			Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})}
+		var printed bytes.Buffer
+		removeLeftBehind(ctx, ui.New(&printed), target, false, "Threats", kube.ThreatSensorNamespace, "")
+		_, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.ThreatSensorNamespace, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) != test.gone {
+			t.Errorf("%s: namespace gone %v, want %v", name, apierrors.IsNotFound(err), test.gone)
+		}
+		if got := strings.Join(strings.Fields(printed.String()), " "); !strings.Contains(got, test.printed) ||
+			(test.printed == "" && got != "") {
+			t.Errorf("%s: printed %q", name, got)
+		}
 	}
-	var printed bytes.Buffer
-	err := runConnect(context.Background(), []string{"--connect-token=zoorik_v1_x", "--api-url=" + control.URL,
-		"--kubeconfig=" + kubeconfig, "--guard", "--guard-registry=apps.azurecr.io"},
-		&session{out: ui.New(&printed), errs: ui.New(&printed)})
-	if refusal.ExitCode(err) != int(refusal.CodeUsage) || !strings.Contains(err.Error(), "Guard off") {
-		t.Fatalf("err = %v\n%s", err, printed.String())
+}
+
+func TestConnectRemovesTheSensorBeforeItInstallsASetupWithoutOne(t *testing.T) {
+	ctx := context.Background()
+	docs := []setup.Document{setupDoc("v1", "ConfigMap", kube.AgentNamespace, kube.AgentConfigMap, "", nil)}
+	for _, threatsOn := range []bool{false, true} {
+		target := chartTarget()
+		target.Clientset = fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: kube.ThreatSensorNamespace, Labels: map[string]string{kube.PartOfLabelKey: kube.PartOfLabelValue}}})
+		var here []bool
+		target.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("patch", "*",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				_, err := target.Clientset.CoreV1().Namespaces().Get(ctx, kube.ThreatSensorNamespace, metav1.GetOptions{})
+				here = append(here, err == nil)
+				return true, &unstructured.Unstructured{Object: map[string]any{}}, nil
+			})
+		if err := installSetup(ctx, ui.New(io.Discard), target, docs, false, threatsOn, ""); err != nil {
+			t.Fatal(err)
+		}
+		if len(here) == 0 || here[0] != threatsOn {
+			t.Errorf("Threats on %v: the sensor's namespace at the first apply: %v", threatsOn, here)
+		}
+	}
+}
+
+func TestGuardFlagFollowsTheTokenOrTheChart(t *testing.T) {
+	for name, test := range map[string]struct {
+		route   string
+		guard   bool
+		refused bool
+		kept    bool
+		printed string
+	}{
+		"zoorikctl's install, the token's Guard off": {"", false, true, true, ""},
+		"zoorikctl's install, the token's Guard on":  {"", true, false, true, ""},
+		"the chart's Guard off": {"helm", false, false, false,
+			"--guard is set aside: the agent's chart has Guard off, so Guard gets no push access"},
+		"the chart's Guard on": {"eks-addon", true, false, true, ""},
+	} {
+		options := &connectOptions{Guard: true, GuardRegistry: "apps.azurecr.io"}
+		var printed bytes.Buffer
+		err := guardFlag(ui.New(&printed), options, kube.Occupant{Present: true, Route: test.route}, test.guard)
+		if refused := refusal.ExitCode(err) == int(refusal.CodeUsage) && strings.Contains(err.Error(),
+			"Guard off"); refused != test.refused || options.Guard != test.kept {
+			t.Errorf("%s: err %v, --guard kept %v", name, err, options.Guard)
+		}
+		if got := strings.Join(strings.Fields(printed.String()), " "); !strings.Contains(got, test.printed) ||
+			(test.printed == "" && got != "") {
+			t.Errorf("%s: printed %q", name, got)
+		}
+	}
+}
+
+func TestConnectRefusesAnAgentConfigurationItCannotRead(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, kube.AgentConfigMap,
+			errors.New("no access"))
+	})
+	_, err := readOccupant(context.Background(), &kube.Target{Clientset: clientset})
+	if refusal.ExitCode(err) != int(refusal.CodePermission) {
+		t.Fatalf("err = %v", err)
+	}
+	var refused *refusal.Refusal
+	if !errors.As(err, &refused) || !strings.Contains(refused.Next, "Nothing has been applied") {
+		t.Fatalf("refusal = %+v", refused)
 	}
 }
 
@@ -239,10 +319,6 @@ func changes(commands []string) []string {
 	return changed
 }
 
-func oneLine(printed bytes.Buffer) string {
-	return strings.Join(strings.Fields(printed.String()), " ")
-}
-
 func TestGuardRegistryOfAnotherCloudIsRefused(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, test := range []struct {
@@ -297,7 +373,7 @@ func TestGuardPatchingStaysOffWhenTheRegistryCannotBeChecked(t *testing.T) {
 		if err != nil || options.Guard || options.GuardRegistry != "" {
 			t.Errorf("%s: %v, guard %v, registry %q", test.cloud, err, options.Guard, options.GuardRegistry)
 		}
-		if !strings.Contains(oneLine(printed), test.want) {
+		if !strings.Contains(oneLine(printed.String()), test.want) {
 			t.Errorf("%q is not in\n%s", test.want, printed.String())
 		}
 	}
@@ -337,7 +413,7 @@ func TestGuardPatchingIsOffOnAClusterNotOnAKSOrEKS(t *testing.T) {
 		t.Fatalf("%v, guard %v, registry %q", err, options.Guard, options.GuardRegistry)
 	}
 	want := "Guard does not patch images this run: zoorikctl checks the Guard registry only on AKS and EKS"
-	if !strings.Contains(oneLine(printed), want) {
+	if !strings.Contains(oneLine(printed.String()), want) {
 		t.Fatalf("%q is not in\n%s", want, printed.String())
 	}
 }
@@ -367,7 +443,7 @@ func TestGuardRegistryTheNodesDoNotPullFromIsRefused(t *testing.T) {
 		kube.Identity{Cloud: kube.CloudAzure}, options); err != nil || !options.Guard {
 		t.Fatalf("%v, guard %v\n%s", err, options.Guard, printed.String())
 	}
-	if want := "The nodes pull from patched.azurecr.io, so Guard can patch into it"; !strings.Contains(oneLine(printed),
+	if want := "The nodes pull from patched.azurecr.io, so Guard can patch into it"; !strings.Contains(oneLine(printed.String()),
 		want) {
 		t.Fatalf("%q is not in\n%s", want, printed.String())
 	}
@@ -377,11 +453,11 @@ func TestGuardOffOnAKSPlansTheRemovalOfEveryGuardPush(t *testing.T) {
 	ran := fakeAzure(t, "shop.example", agentPushes)
 	var printed bytes.Buffer
 	g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false)
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, guardOptions(), &nodeManager{}, false, false)
 	if err != nil || len(g.removal.Steps) != 2 {
 		t.Fatalf("%v, removal %+v\n%s", err, g.removal, printed.String())
 	}
-	if want := "2 change(s) to make once the agent runs"; !strings.Contains(oneLine(printed), want) {
+	if want := "2 change(s) to make once the agent runs"; !strings.Contains(oneLine(printed.String()), want) {
 		t.Fatalf("%q is not in\n%s", want, printed.String())
 	}
 	if changed := changes(ranCommands(t, ran)); len(changed) > 0 {
@@ -392,7 +468,7 @@ func TestGuardOffOnAKSPlansTheRemovalOfEveryGuardPush(t *testing.T) {
 	options := guardOptions()
 	options.CloudIdentity = "11111111-1111-1111-1111-111111111111"
 	if g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
-		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, options, &nodeManager{}, false); err != nil ||
+		kube.Identity{Cloud: kube.CloudAzure}, kube.Occupant{}, options, &nodeManager{}, false, false); err != nil ||
 		len(g.removal.Steps) != 0 {
 		t.Fatalf("with --cloud-identity-client-id: %v, removal %+v", err, g.removal)
 	}
@@ -401,22 +477,37 @@ func TestGuardOffOnAKSPlansTheRemovalOfEveryGuardPush(t *testing.T) {
 	}
 }
 
+func TestGuardOnAChartInstallPlansNoRemoval(t *testing.T) {
+	chart := kube.Occupant{Present: true, Route: "helm"}
+	for _, guard := range []bool{true, false} {
+		fakeAzure(t, "shop.example", agentPushes)
+		var printed bytes.Buffer
+		options := guardOptions()
+		options.Guard, options.GuardRegistry, options.DryRun = guard, "patched.azurecr.io", true
+		g, err := askGuard(context.Background(), &session{out: ui.New(&printed)}, guardTarget(),
+			kube.Identity{Cloud: kube.CloudAzure}, chart, options, &nodeManager{}, guard, false)
+		if err != nil || len(g.removal.Steps) > 0 || strings.Contains(oneLine(printed.String()), "once the agent runs") {
+			t.Fatalf("Guard %v: %v, removal %v\n%s", guard, err, g.removal.Steps, printed.String())
+		}
+	}
+}
+
 func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
-	ran := fakeAzure(t, "shop.example", `"role assignment list"*"--role AcrPull "*) exit 1 ;;
+	ran := fakeAzure(t, "shop.example", `"role assignment list"*"--role 7f951dda-4ed3-4680-a7ca-43fe172d538d "*) exit 1 ;;
 `+agentPushes)
 	var printed bytes.Buffer
 	out := ui.New(&printed)
 	options := guardOptions()
 	options.Guard, options.GuardRegistry = true, "patched.azurecr.io"
 	g, err := askGuard(context.Background(), &session{out: out}, guardTarget(), kube.Identity{Cloud: kube.CloudAzure},
-		kube.Occupant{}, options, &nodeManager{}, true)
+		kube.Occupant{}, options, &nodeManager{}, true, false)
 	if err != nil || !g.unfinished || len(g.removal.Steps) > 0 {
 		t.Fatalf("%v, unfinished %v, removal %+v\n%s", err, g.unfinished, g.removal, printed.String())
 	}
-	if err := g.removeStalePush(context.Background(), out, guardTarget(), "", true); err != nil {
+	if err := g.removeStalePush(context.Background(), out, guardTarget(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(oneLine(printed), "once the agent runs") {
+	if strings.Contains(oneLine(printed.String()), "once the agent runs") {
 		t.Fatalf("a removal was printed:\n%s", printed.String())
 	}
 	if changed := changes(ranCommands(t, ran)); len(changed) > 0 {
@@ -427,15 +518,15 @@ func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
 // fakeCluster serves the Kubernetes API of the AKS cluster shop: one amd64 node of its subscription, the app pod web
 // on apps.azurecr.io, and a Ready agent pod, which a restart of the agent replaces. It keeps what connect applies,
 // refuses it when refuseApply is set, and takes the config maps connect writes. refuseRestart refuses the restart,
-// and hidePods the agent's pods.
+// and hidePods the agent's pods. restarts counts the agent's restarts.
 type fakeCluster struct {
-	refuseApply       bool
-	refuseRestart     bool
-	hidePods          bool
-	installedRegistry string
-	mu                sync.Mutex
-	applied           []string
-	restartedAt       string
+	refuseApply   bool
+	refuseRestart bool
+	hidePods      bool
+	mu            sync.Mutex
+	applied       []string
+	restartedAt   string
+	restarts      int
 }
 
 func (c *fakeCluster) kubeconfig(t *testing.T) string {
@@ -485,6 +576,7 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 		_ = json.Unmarshal(body, &patch)
 		c.mu.Lock()
 		c.restartedAt = patch.Spec.Template.Metadata.Annotations[kube.RestartedAtAnnotation]
+		c.restarts++
 		c.mu.Unlock()
 		_, _ = w.Write(body)
 	case request.Method == http.MethodPatch:
@@ -514,9 +606,6 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 	case path == "/api/v1/pods":
 		fmt.Fprint(w, list("PodList", `{"metadata":{"name":"web","namespace":"shop"},"spec":{"containers":[`+
 			`{"name":"web","image":"apps.azurecr.io/web:1"}]}}`))
-	case path == "/api/v1/namespaces/zoorik-agent/configmaps/zoorik-agent-config" && c.installedRegistry != "":
-		fmt.Fprint(w, `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"zoorik-agent-config",`+
-			`"namespace":"zoorik-agent"},"data":{"`+kube.AgentGuardRegistryKey+`":"`+c.installedRegistry+`"}}`)
 	case path == "/api/v1/namespaces/zoorik-agent/pods" && c.hidePods:
 		forbidden()
 	case path == "/api/v1/namespaces/zoorik-agent/pods":
@@ -552,7 +641,7 @@ func connectShop(t *testing.T, cluster *fakeCluster, guard bool, args ...string)
 	err := runConnect(context.Background(), append([]string{"--connect-token=zoorik_v1_x", "--api-url=" + control.URL,
 		"--kubeconfig=" + kubeconfig, "--cluster-resource-id=" + shopCluster}, args...),
 		&session{out: ui.New(&printed), errs: ui.New(&printed)})
-	return oneLine(printed), err
+	return oneLine(printed.String()), err
 }
 
 func TestConnectRefusesAGuardRegistryBeforeTheMachinesChangeAnything(t *testing.T) {
@@ -604,8 +693,8 @@ func TestConnectRemovesGuardsOldPushOnlyOnceTheRestartedAgentRuns(t *testing.T) 
 	}
 
 	for name, cluster := range map[string]*fakeCluster{
-		"the restart is refused":          {refuseRestart: true, installedRegistry: "old.azurecr.io"},
-		"the agent's pods cannot be read": {hidePods: true, installedRegistry: "old.azurecr.io"}} {
+		"the restart is refused":          {refuseRestart: true},
+		"the agent's pods cannot be read": {hidePods: true}} {
 		ran = fakeAzure(t, "127.0.0.1", agentPushes)
 		printed, _ = connectShop(t, cluster, false)
 		if removed := deletes(ranCommands(t, ran)); removed != 0 ||
@@ -617,7 +706,7 @@ func TestConnectRemovesGuardsOldPushOnlyOnceTheRestartedAgentRuns(t *testing.T) 
 	ran = fakeAzure(t, "127.0.0.1", `"role assignment delete"*"--ids push-old "*)
 echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 `+agentPushes)
-	cluster := &fakeCluster{installedRegistry: "old.azurecr.io"}
+	cluster := &fakeCluster{}
 	printed, err = connectShop(t, cluster, false)
 	var refused *refusal.Refusal
 	if !errors.As(err, &refused) || refused.Code != refusal.CodeCredential {
@@ -642,7 +731,7 @@ echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 	}
 }
 
-func TestConnectRemovesGuardsOldPushAtOnceWhenTheAgentsRegistryDoesNotChange(t *testing.T) {
+func TestConnectRestartsTheAgentOnceBeforeItRemovesGuardsOldPush(t *testing.T) {
 	ran := fakeAzure(t, "127.0.0.1", agentPushes)
 	cluster := &fakeCluster{}
 	printed, _ := connectShop(t, cluster, false)
@@ -652,8 +741,8 @@ func TestConnectRemovesGuardsOldPushAtOnceWhenTheAgentsRegistryDoesNotChange(t *
 			removed++
 		}
 	}
-	if removed != 2 || cluster.restartedAt != "" || strings.Contains(printed,
+	if removed != 2 || cluster.restarts != 1 || !strings.Contains(printed,
 		"The agent runs without Guard's old registry") {
-		t.Fatalf("%d removal(s), restart %q:\n%s", removed, cluster.restartedAt, printed)
+		t.Fatalf("%d removal(s), %d restart(s):\n%s", removed, cluster.restarts, printed)
 	}
 }

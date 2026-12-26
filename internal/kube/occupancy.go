@@ -35,12 +35,21 @@ const (
 	RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 )
 
+// Occupant is the agent install already on the cluster. Route names how the coral-agent chart installed it: helm,
+// terraform, aks-app or eks-addon, or empty when zoorikctl did.
 type Occupant struct {
 	Present               bool
+	Route                 string
 	ClusterName           string
 	ClusterResourceID     string
 	CloudIdentityClientID string
-	GuardRegistry         string
+	SnapshotStorage       string
+	AuditLogs             string
+}
+
+// Chart says whether the coral-agent chart installed the agent.
+func (o Occupant) Chart() bool {
+	return o.Route != ""
 }
 
 func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
@@ -56,17 +65,29 @@ func InspectOccupant(ctx context.Context, target *Target) (Occupant, error) {
 		Present:           true,
 		ClusterName:       configMap.Data[AgentClusterNameKey],
 		ClusterResourceID: strings.TrimSpace(configMap.Data[AgentClusterResourceIDKey]),
-		GuardRegistry:     strings.TrimSpace(configMap.Data[AgentGuardRegistryKey]),
+		SnapshotStorage:   strings.TrimSpace(configMap.Data[AgentSnapshotStorageKey]),
+		AuditLogs:         strings.TrimSpace(configMap.Data[AgentAuditLogsKey]),
 	}
+	owners := []metav1.Object{configMap}
 	account, err := target.Clientset.CoreV1().ServiceAccounts(AgentNamespace).
 		Get(ctx, AgentServiceAccount, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return occupant, err
 	}
 	if err == nil {
+		owners = append(owners, account)
 		occupant.CloudIdentityClientID = firstNonEmpty(account.Annotations[AzureWorkloadIdentityClientIDAnnotation],
 			account.Annotations[EKSRoleARNAnnotation])
 	}
+	deployment, err := target.Clientset.AppsV1().Deployments(AgentNamespace).Get(ctx, AgentWorkload,
+		metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		deployment = nil
+	case err != nil:
+		return occupant, err
+	}
+	occupant.Route = chartRoute(deployment, owners...)
 	return occupant, nil
 }
 

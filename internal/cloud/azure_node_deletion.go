@@ -36,6 +36,8 @@ const (
 		"subscription. It changes nothing."
 
 	offersLeft = "the rest is set up without it, and Coral plans new machines from its own catalogue of sizes"
+
+	clusterReaderRoleDescription = "Lets the zoorik-agent of one AKS cluster read that cluster. It changes nothing."
 )
 
 var assignmentRetryMarkers = []string{"PrincipalNotFound", "RoleDefinitionDoesNotExist", "doesn't exist"}
@@ -47,6 +49,8 @@ var nodeManagerActions = []string{
 	"Microsoft.ContainerService/managedClusters/agentPools/deleteMachines/action",
 	"Microsoft.Authorization/permissions/read",
 }
+
+var clusterReaderActions = []string{"Microsoft.ContainerService/managedClusters/read"}
 
 var offerReaderActions = []string{
 	"Microsoft.Compute/skus/read",
@@ -102,15 +106,15 @@ type roleDefinition struct {
 	Permissions      []rolePermission `json:"permissions"`
 }
 
-func (d roleDefinition) only(allowed []string) bool {
-	var actions, others []string
+func (d roleDefinition) only(allowed []string, allowedData ...string) bool {
+	var actions, data, others []string
 	for _, permission := range d.Permissions {
 		actions = append(actions, permission.Actions...)
+		data = append(data, permission.DataActions...)
 		others = append(others, permission.NotActions...)
-		others = append(others, permission.DataActions...)
 		others = append(others, permission.NotDataActions...)
 	}
-	return len(others) == 0 && sameSet(actions, allowed)
+	return len(others) == 0 && sameSet(actions, allowed) && sameSet(data, allowedData)
 }
 
 func (d roleDefinition) allows() string {
@@ -133,18 +137,25 @@ func (d roleDefinition) allows() string {
 	return strings.Join(parts, ", ")
 }
 
+// customRole is a role zoorikctl defines once per subscription. allows says what it lets an identity do.
 type customRole struct {
 	name        string
 	description string
 	actions     []string
+	dataActions []string
+	allows      string
 }
 
 var (
 	nodeManager = customRole{name: nodeManagerRole, description: nodeManagerRoleDescription,
-		actions: nodeManagerActions}
+		actions: nodeManagerActions, allows: "read the cluster, its agent pools and their machines, and delete " +
+			"named machines"}
 
 	offerReader = customRole{name: offerReaderRole, description: offerReaderRoleDescription,
 		actions: offerReaderActions}
+
+	clusterReader = customRole{name: clusterReaderRole, description: clusterReaderRoleDescription,
+		actions: clusterReaderActions, allows: "read the cluster"}
 )
 
 func (r customRole) document(scopes []string) map[string]any {
@@ -152,9 +163,9 @@ func (r customRole) document(scopes []string) map[string]any {
 		"Name":             r.name,
 		"IsCustom":         true,
 		"Description":      r.description,
-		"Actions":          r.actions,
+		"Actions":          append([]string{}, r.actions...),
 		"NotActions":       []string{},
-		"DataActions":      []string{},
+		"DataActions":      append([]string{}, r.dataActions...),
 		"NotDataActions":   []string{},
 		"AssignableScopes": scopes,
 	}
@@ -172,14 +183,19 @@ func (r customRole) extension(existing roleDefinition, subscription string) stri
 }
 
 func (r customRole) id(ctx context.Context, runner *Runner, subscription string) (string, error) {
-	return customRoleID(ctx, runner, subscription, r.name, r.actions)
+	return customRoleID(ctx, runner, subscription, r.name, r.actions, r.dataActions...)
 }
 
+// agentIdentity is the managed identity the agent signs in with. module is set when a Terraform module made it: then
+// steps change none of its rights, and held lists the ones connect only checks.
 type agentIdentity struct {
-	cluster AzureCluster
-	chosen  azureIdentity
-	show    Command
-	steps   []Step
+	cluster  AzureCluster
+	location string
+	chosen   azureIdentity
+	show     Command
+	steps    []Step
+	module   bool
+	held     []Held
 }
 
 func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (agentIdentity, bool) {
@@ -230,15 +246,36 @@ func agentIdentityAKS(ctx context.Context, runner *Runner, plan *Plan, input Inp
 
 	identityShow := Cmd(azureCLI, "identity", "show", "--subscription", subscription, "--resource-group",
 		chosen.ResourceGroup, "--name", chosen.Name, "-o", "json")
-	var steps []Step
+	agent := agentIdentity{cluster: cluster, location: shown.Location, chosen: chosen, show: identityShow,
+		module: tagValue(chosen.Tags, createdByTag) == createdByTerraform}
+	if agent.module {
+		plan.Module = chosen.Name
+		plan.Found = append(plan.Found, "Managed identity "+chosen.Name+" is tagged "+createdByTag+"="+
+			createdByTerraform+", so its rights are the Terraform module's and zoorikctl changes none of them")
+	}
 	if !trusting {
-		steps = append(steps, workloadIdentityStep(runner, cluster, shown, showCommand))
+		agent.steps = append(agent.steps, workloadIdentityStep(runner, cluster, shown, showCommand))
 	}
-	if !reused {
-		steps = append(steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
-			federatedCredentialStep(runner, cluster, chosen, issuer, showCommand))
+	switch credential := federatedCredentialStep(runner, cluster, chosen, issuer, showCommand); {
+	case reused:
+	case agent.module:
+		agent.held = append(agent.held, heldBy(credential, "the federated credential "+agentCredentialName+" for "+
+			kube.AgentNamespace+"/"+kube.AgentServiceAccount, moduleApply))
+	default:
+		agent.steps = append(agent.steps, identityStep(runner, cluster, chosen, shown.Location, identityShow),
+			credential)
 	}
-	return agentIdentity{cluster: cluster, chosen: chosen, show: identityShow, steps: steps}, true
+	return agent, true
+}
+
+// grant adds a right of the identity to the plan: a step to make, or, on a Terraform module's identity, a right to
+// check, which fix adds.
+func (a agentIdentity) grant(plan *Plan, step Step, what, fix string) {
+	if a.module {
+		plan.Held = append(plan.Held, heldBy(step, what, fix))
+		return
+	}
+	plan.Steps = append(plan.Steps, step)
 }
 
 func (a agentIdentity) bind(runner *Runner) func(ctx context.Context) (Binding, error) {
@@ -262,6 +299,15 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 	}
 	cluster, chosen, identityShow := agent.cluster, agent.chosen, agent.show
 	subscription := cluster.Subscription
+	if agent.module {
+		plan.Steps, plan.Held = agent.steps, agent.held
+		agent.grant(&plan, roleAssignmentStep(runner, cluster, chosen, identityShow), "node removal: \""+
+			nodeManagerRole+"\" on "+cluster.Name, moduleApply)
+		agent.grant(&plan, offerReaderAssignmentStep(runner, cluster, chosen, identityShow, func() string {
+			return ""
+		}), "machine offers: \""+offerReaderRole+"\" on subscription "+subscription, moduleApply)
+		return NodeDeletion{Plan: plan, Bind: agent.bind(runner)}
+	}
 
 	extended, ok := roleToDefine(ctx, runner, &plan, subscription, nodeManager)
 	if !ok {
@@ -294,7 +340,7 @@ func PlanNodeDeletionAKS(ctx context.Context, runner *Runner, input Input) NodeD
 		"only " + offerReaderReads + ".")
 
 	plan.Steps = append(plan.Steps, agent.steps...)
-	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, extended),
+	plan.Steps = append(plan.Steps, roleDefinitionStep(runner, subscription, nodeManager, extended),
 		roleAssignmentStep(runner, cluster, chosen, identityShow))
 	for _, role := range legacyNodeRemovalRoles {
 		if ids := legacy[role]; len(ids) > 0 {
@@ -378,7 +424,7 @@ func planCleanupAKS(ctx context.Context, runner *Runner, plan *Plan, cluster Azu
 		plan.Steps = append(plan.Steps, ownIdentityRemoval(runner, cluster, name, identityShow)...)
 	}
 	for _, role := range append(append([]string{nodeManagerRole}, legacyNodeRemovalRoles...), offerReaderRole,
-		spotQuotaRole, spotCapacityRole) {
+		spotQuotaRole, spotCapacityRole, clusterReaderRole) {
 		definitions, err := customRoles(ctx, runner, subscription, role)
 		if err != nil {
 			plan.block("Azure would not list the role \""+role+"\": "+err.Error(),
@@ -894,12 +940,14 @@ func federatedCredentialStep(runner *Runner, cluster AzureCluster, chosen azureI
 	}
 }
 
-func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefinition) Step {
+// roleDefinitionStep defines role in the subscription, or makes the role a subscription of this tenant already defines
+// assignable here.
+func roleDefinitionStep(runner *Runner, subscription string, role customRole, extended *roleDefinition) Step {
 	ready := func(ctx context.Context) (bool, error) {
-		return nodeManagerRoleReady(ctx, runner, subscription)
+		return customRoleReady(ctx, runner, subscription, role.name, role.actions, role.dataActions...)
 	}
 	unlisted := fmt.Errorf("Azure did not list the role %q in subscription %s within %s; run this again",
-		nodeManagerRole, subscription, crdWait)
+		role.name, subscription, crdWait)
 	awaitListed := func(ctx context.Context, note func(string), unlisted error) error {
 		listed, err := roleListed(ctx, note, subscription, ready)
 		if err != nil {
@@ -912,13 +960,12 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 	}
 	if extended != nil {
 		update := Cmd(azureCLI, "role", "definition", "update", "--role-definition",
-			nodeManager.extension(*extended, subscription), "-o", "none")
+			role.extension(*extended, subscription), "-o", "none")
 		return Step{
-			Title: "Make the role \"" + nodeManagerRole + "\" assignable in subscription " + subscription,
+			Title: "Make the role \"" + role.name + "\" assignable in subscription " + subscription,
 			Why: "Custom role names are unique in an Azure tenant, and this role is already defined there for " +
 				strings.Join(extended.AssignableScopes, ", ") + ". Adding this subscription to its assignable scopes " +
-				"lets it be assigned on this cluster; what it allows stays the same: read the cluster, its agent " +
-				"pools and their machines, and delete named machines.",
+				"lets it be assigned on this cluster; what it allows stays the same: " + role.allows + ".",
 			Commands: []string{update.String()},
 			Check:    ready,
 			Apply: func(ctx context.Context, note func(string)) error {
@@ -934,11 +981,11 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 		}
 	}
 	create := Cmd(azureCLI, "role", "definition", "create", "--subscription", subscription, "--role-definition",
-		nodeManager.definition(subscription), "-o", "none")
+		role.definition(subscription), "-o", "none")
 	return Step{
-		Title: "Define the role \"" + nodeManagerRole + "\" in subscription " + subscription,
-		Why: "It reads the cluster, its agent pools and their machines, and deletes named machines. It is defined " +
-			"once per subscription and assigned only on the clusters that use it.",
+		Title: "Define the role \"" + role.name + "\" in subscription " + subscription,
+		Why: "It may only " + role.allows + ". It is defined once per subscription and assigned only on the " +
+			"clusters that use it.",
 		Commands: []string{create.String()},
 		Check:    ready,
 		Apply: func(ctx context.Context, note func(string)) error {
@@ -951,7 +998,8 @@ func roleDefinitionStep(runner *Runner, subscription string, extended *roleDefin
 				return awaitListed(ctx, note, fmt.Errorf("a custom role named %q already exists in this Azure "+
 					"tenant, in a subscription your sign-in cannot list; check that it allows exactly %s and nothing "+
 					"else, add \"/subscriptions/%s\" to its AssignableScopes with az role definition update, and run "+
-					"this again: %w", nodeManagerRole, strings.Join(nodeManagerActions, ", "), subscription, err))
+					"this again: %w", role.name, strings.Join(append(append([]string{}, role.actions...),
+					role.dataActions...), ", "), subscription, err))
 			}
 			if err != nil {
 				return err
@@ -976,7 +1024,7 @@ func roleAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdenti
 		Why: "The assignment's scope is this one managed cluster, so the identity can delete machines of this " +
 			"cluster's agent pools, and nothing in any other cluster.",
 		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-			nodeManagerRole).String()},
+			shownRoleID(nodeManagerRole)).String()},
 		Check: func(ctx context.Context) (bool, error) {
 			role, err := lookupRole(ctx)
 			if err != nil || role == "" {
@@ -1041,10 +1089,10 @@ func legacyAssignmentRemovalStep(runner *Runner, cluster AzureCluster, chosen az
 	}
 }
 
+// offerReaderSteps defines "Zoorik Machine Offer Reader v2" in the subscription and assigns it there to the identity.
 func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
 	extended *roleDefinition) []Step {
 	subscription := cluster.Subscription
-	scope := "/subscriptions/" + subscription
 	ready := func(ctx context.Context) (bool, error) {
 		return customRoleReady(ctx, runner, subscription, offerReaderRole, offerReaderActions)
 	}
@@ -1056,16 +1104,7 @@ func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity
 		define = Cmd(azureCLI, "role", "definition", "update", "--role-definition",
 			offerReader.extension(*extended, subscription), "-o", "none")
 	}
-	assign := func(principal, role string) Command {
-		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
-			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
-			role, "--scope", scope, "-o", "none")
-	}
-	principal := principalOf(runner, identityShow)
-	lookupRole := rememberRole(func(ctx context.Context) (string, error) {
-		return offerReader.id(ctx, runner, subscription)
-	})
-	undefined, unassigned := "", ""
+	undefined := ""
 	return []Step{
 		{
 			Title:    title,
@@ -1103,55 +1142,76 @@ func offerReaderSteps(runner *Runner, cluster AzureCluster, chosen azureIdentity
 			},
 			Kept: func() string { return undefined },
 		},
-		{
-			Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
-			Why:   offerReaderAssignWhy,
-			Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
-				offerReaderRole).String()},
-			Check: func(ctx context.Context) (bool, error) {
-				role, err := lookupRole(ctx)
-				if err != nil || role == "" {
-					return false, err
-				}
-				id, err := principal(ctx)
-				if err != nil || id == "" {
-					return false, err
-				}
-				held, err := holdsRole(ctx, runner, subscription, scope, role, id)
-				if stderrHas(err, "AuthorizationFailed") {
-					return false, nil
-				}
-				return held, err
-			},
-			Apply: func(ctx context.Context, note func(string)) error {
-				if undefined != "" {
-					unassigned = "not granted, as the role above is not defined"
-					return nil
-				}
-				id, err := principal(ctx)
-				if err != nil {
-					return err
-				}
-				if id == "" {
-					return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
-				}
-				note("assigning; Azure can take a few minutes to see a new identity or role")
-				done, err := assignWhenListed(ctx, runner, lookupRole, func(role string) Command { return assign(id, role) })
-				if stderrHas(err, "AuthorizationFailed") {
-					unassigned = "not granted, as your sign-in may not assign \"" + offerReaderRole +
-						"\" on subscription " + subscription + "; " + offersLeft
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if !done {
-					return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
-				}
-				return nil
-			},
-			Kept: func() string { return unassigned },
+		offerReaderAssignmentStep(runner, cluster, chosen, identityShow, func() string { return undefined }),
+	}
+}
+
+// offerReaderAssignmentStep assigns "Zoorik Machine Offer Reader v2" on the subscription to the identity. undefined
+// says why the role could not be defined, when it could not.
+func offerReaderAssignmentStep(runner *Runner, cluster AzureCluster, chosen azureIdentity, identityShow Command,
+	undefined func() string) Step {
+	subscription := cluster.Subscription
+	scope := "/subscriptions/" + subscription
+	assign := func(principal, role string) Command {
+		return Cmd(azureCLI, "role", "assignment", "create", "--subscription", subscription,
+			"--assignee-object-id", principal, "--assignee-principal-type", managedIdentityPrincipal, "--role",
+			role, "--scope", scope, "-o", "none")
+	}
+	principal := principalOf(runner, identityShow)
+	lookupRole := rememberRole(func(ctx context.Context) (string, error) {
+		return offerReader.id(ctx, runner, subscription)
+	})
+	unassigned := ""
+	return Step{
+		Title: "Assign \"" + offerReaderRole + "\" to " + chosen.Name + " on subscription " + subscription,
+		Why:   offerReaderAssignWhy,
+		Commands: []string{assign(text.OrText(chosen.PrincipalID, "<principal id of "+chosen.Name+">"),
+			shownRoleID(offerReaderRole)).String()},
+		Check: func(ctx context.Context) (bool, error) {
+			role, err := lookupRole(ctx)
+			if err != nil || role == "" {
+				return false, err
+			}
+			id, err := principal(ctx)
+			if err != nil || id == "" {
+				return false, err
+			}
+			held, err := holdsRole(ctx, runner, subscription, scope, role, id)
+			if stderrHas(err, "AuthorizationFailed") {
+				return false, nil
+			}
+			return held, err
 		},
+		Apply: func(ctx context.Context, note func(string)) error {
+			if undefined() != "" {
+				unassigned = "not granted, as the role above is not defined"
+				return nil
+			}
+			id, err := principal(ctx)
+			if err != nil {
+				return err
+			}
+			if id == "" {
+				return fmt.Errorf("the managed identity %s was not found in %s", chosen.Name, chosen.ResourceGroup)
+			}
+			note("assigning; Azure can take a few minutes to see a new identity or role")
+			done, err := assignWhenListed(ctx, runner, lookupRole, func(role string) Command {
+				return assign(id, role)
+			})
+			if stderrHas(err, "AuthorizationFailed") {
+				unassigned = "not granted, as your sign-in may not assign \"" + offerReaderRole +
+					"\" on subscription " + subscription + "; " + offersLeft
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !done {
+				return fmt.Errorf("Azure did not see the identity or the role within %s; run this again", crdWait)
+			}
+			return nil
+		},
+		Kept: func() string { return unassigned },
 	}
 }
 
@@ -1296,24 +1356,20 @@ func roleListed(ctx context.Context, note func(string), subscription string,
 	return waitFor(ctx, func() (bool, error) { return ready(ctx) })
 }
 
-func nodeManagerRoleReady(ctx context.Context, runner *Runner, subscription string) (bool, error) {
-	return customRoleReady(ctx, runner, subscription, nodeManagerRole, nodeManagerActions)
-}
-
-func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string) (bool,
-	error) {
-	id, err := customRoleID(ctx, runner, subscription, role, actions)
+func customRoleReady(ctx context.Context, runner *Runner, subscription, role string, actions []string,
+	dataActions ...string) (bool, error) {
+	id, err := customRoleID(ctx, runner, subscription, role, actions, dataActions...)
 	return id != "", err
 }
 
-func customRoleID(ctx context.Context, runner *Runner, subscription, role string, actions []string) (string,
-	error) {
+func customRoleID(ctx context.Context, runner *Runner, subscription, role string, actions []string,
+	dataActions ...string) (string, error) {
 	definitions, err := customRoles(ctx, runner, subscription, role)
 	if err != nil || len(definitions) == 0 {
 		return "", err
 	}
 	for _, definition := range definitions {
-		if !definition.only(actions) {
+		if !definition.only(actions, dataActions...) {
 			return "", nil
 		}
 	}
@@ -1329,13 +1385,13 @@ func roleToDefine(ctx context.Context, runner *Runner, plan *Plan, subscription 
 		return nil, false
 	}
 	if len(definitions) > 0 {
-		return nil, !blockCustomRole(plan, role.name, role.actions, definitions[0])
+		return nil, !blockCustomRole(plan, role.name, role.actions, definitions[0], role.dataActions...)
 	}
 	existing, found := definedElsewhere(ctx, runner, subscription, role.name)
 	if !found {
 		return nil, true
 	}
-	if blockCustomRole(plan, role.name, role.actions, existing) {
+	if blockCustomRole(plan, role.name, role.actions, existing, role.dataActions...) {
 		return nil, false
 	}
 	plan.Found = append(plan.Found, "The role \""+role.name+"\" is already defined in this Azure tenant, "+
@@ -1386,8 +1442,9 @@ func tenantSubscriptions(ctx context.Context, runner *Runner, subscription strin
 	return subscriptions
 }
 
-func blockCustomRole(plan *Plan, role string, actions []string, definition roleDefinition) bool {
-	if definition.only(actions) {
+func blockCustomRole(plan *Plan, role string, actions []string, definition roleDefinition,
+	dataActions ...string) bool {
+	if definition.only(actions, dataActions...) {
 		return false
 	}
 	scope := "/subscriptions/<subscription>"
@@ -1398,7 +1455,8 @@ func blockCustomRole(plan *Plan, role string, actions []string, definition roleD
 		") and allows "+definition.allows()+", not exactly what zoorikctl defines, so zoorikctl will not assign it.",
 		"Check what it allows and where it is assigned (`az role definition list --custom-role-only true --name "+
 			kube.ShellWord(role)+" --scope "+scope+" -o json`). If it is an older or hand-made copy of "+
-			"Zoorik's role, set its actions to exactly "+strings.Join(actions, ", ")+" with `az role "+
+			"Zoorik's role, set its actions to exactly "+strings.Join(append(append([]string{}, actions...),
+			dataActions...), ", ")+" with `az role "+
 			"definition update`, or delete it; then run this again. Nothing has been changed.")
 	return true
 }

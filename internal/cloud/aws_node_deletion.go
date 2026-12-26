@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/getzoorik/zoorikctl/internal/kube"
@@ -29,6 +30,8 @@ const (
 	sourceARNKey = "aws:SourceArn"
 
 	sourceAccountKey = "aws:SourceAccount"
+
+	karpenterCheckStatement = "CheckKarpenterRole"
 )
 
 var clusterNameTags = []string{"eks:cluster-name", "aws:eks:cluster-name", "eks:eks-cluster-name"}
@@ -170,7 +173,7 @@ func nodeRemovalPolicy(cluster EKSCluster, roleName string, provisionerRoles []s
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": role},
 	}
 	if len(provisionerRoles) > 0 {
-		statements = append(statements, map[string]any{"Sid": "CheckKarpenterRole", "Effect": "Allow",
+		statements = append(statements, map[string]any{"Sid": karpenterCheckStatement, "Effect": "Allow",
 			"Action": "iam:SimulatePrincipalPolicy", "Resource": provisionerRoles})
 	}
 	statements = append(statements,
@@ -213,6 +216,8 @@ func agentRoleNames(cluster EKSCluster) []string {
 	}
 }
 
+// agentRole is the IAM role the agent signs in with. module is set when a Terraform module made it: then its steps
+// change none of its rights, and held lists the ones connect only checks.
 type agentRole struct {
 	cluster     EKSCluster
 	via         string
@@ -221,6 +226,8 @@ type agentRole struct {
 	reused      bool
 	exists      bool
 	autoMode    bool
+	module      bool
+	auditLogged bool
 	association *podAssociation
 }
 
@@ -241,12 +248,13 @@ func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, 
 	agent := kube.AgentNamespace + "/" + kube.AgentServiceAccount
 
 	via, roleARN, reused := "", "", false
+	var chosen iamRole
 	if name, ok := roleOfAccount(input.Occupant, cluster.Account); ok && hostPath != "" {
 		if role, exists, err := getRole(ctx, runner, cluster, name); err == nil && exists {
 			irsa, pods := agentTrust(role, cluster, provider, hostPath)
 			switch {
 			case irsa:
-				via, roleARN, reused = ViaIRSA, role.Role.Arn, true
+				via, roleARN, reused, chosen = ViaIRSA, role.Role.Arn, true, role
 				plan.Found = append(plan.Found, "Role "+roleARN+" already trusts "+agent+" through this cluster's IAM "+
 					"OIDC provider, and nothing else")
 			case !pods:
@@ -268,15 +276,15 @@ func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, 
 		association = found
 	}
 	if association != nil {
-		usable, why, err := associationUsable(ctx, runner, cluster, *association, provider, hostPath)
+		role, why, err := associationUsable(ctx, runner, cluster, *association, provider, hostPath)
 		if err != nil {
 			plan.block("AWS would not read the role "+association.RoleArn+": "+err.Error(),
 				"Check that your credentials may read IAM roles in account "+cluster.Account+", and run this again. "+
 					"Nothing has been changed.")
 			return agentRole{}, false
 		}
-		if usable {
-			via, roleARN, reused = ViaPodIdentity, association.RoleArn, true
+		if why == "" {
+			via, roleARN, reused, chosen = ViaPodIdentity, association.RoleArn, true, role
 			plan.Found = append(plan.Found, "EKS Pod Identity already gives "+agent+" the role "+roleARN+", which "+
 				"only "+agent+" on this cluster may assume")
 		} else {
@@ -302,7 +310,7 @@ func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, 
 					"changed.")
 			return agentRole{}, false
 		}
-		ownExists = own.exists
+		ownExists, chosen = own.exists, own.role
 		roleARN = "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + own.name
 		if own.exists && own.role.Role.Arn != "" {
 			roleARN = own.role.Role.Arn
@@ -327,8 +335,16 @@ func agentRoleEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, 
 			via = ViaPodIdentity
 		}
 	}
+	module := chosen.tag(createdByTag) == createdByTerraform
+	if module {
+		plan.Module = roleNameOf(roleARN)
+		plan.Found = append(plan.Found, "Role "+roleARN+" is tagged "+createdByTag+"="+createdByTerraform+", so its "+
+			"rights and its EKS Pod Identity association are the Terraform module's and zoorikctl changes none of "+
+			"them")
+	}
 	return agentRole{cluster: cluster, via: via, arn: roleARN, name: roleNameOf(roleARN), reused: reused,
-		exists: ownExists, autoMode: autoMode, association: association}, true
+		exists: ownExists, autoMode: autoMode, module: module, auditLogged: info.auditLogged(),
+		association: association}, true
 }
 
 func (a agentRole) steps(runner *Runner, grant Step) []Step {
@@ -336,6 +352,9 @@ func (a agentRole) steps(runner *Runner, grant Step) []Step {
 	if a.via == ViaPodIdentity && !a.autoMode {
 		steps = append(steps, podIdentityAddonStep(runner, a.cluster,
 			"It hands the agent its role. It is an AWS-managed DaemonSet in kube-system."))
+	}
+	if a.module {
+		return steps
 	}
 	if !a.reused {
 		steps = append(steps, agentRoleStep(runner, a.cluster, a.name, a.exists))
@@ -345,6 +364,25 @@ func (a agentRole) steps(runner *Runner, grant Step) []Step {
 		steps = append(steps, agentAssociationStep(runner, a.cluster, a.arn, a.name, a.association))
 	}
 	return steps
+}
+
+// held lists, on a Terraform module's role, the rights connect checks: its trust, its EKS Pod Identity association and
+// rights.
+func (a agentRole) held(runner *Runner, rights ...Held) []Held {
+	if !a.module {
+		return nil
+	}
+	var held []Held
+	if !a.reused {
+		held = append(held, heldBy(agentRoleStep(runner, a.cluster, a.name, a.exists), "the trust that lets "+
+			kube.AgentNamespace+"/"+kube.AgentServiceAccount+" assume "+a.name, moduleApply))
+	}
+	if a.via == ViaPodIdentity {
+		held = append(held, heldBy(agentAssociationStep(runner, a.cluster, a.arn, a.name, a.association),
+			"the EKS Pod Identity association of "+kube.AgentNamespace+"/"+kube.AgentServiceAccount+" with "+a.name,
+			moduleApply))
+	}
+	return append(held, rights...)
 }
 
 func (a agentRole) bind(runner *Runner) func(ctx context.Context) (Binding, error) {
@@ -370,13 +408,106 @@ func PlanNodeDeletionEKS(ctx context.Context, runner *Runner, input Input) NodeD
 	if !ok {
 		return NodeDeletion{Plan: plan}
 	}
-	plan.note("The role below may describe Auto Scaling groups, instances and their volumes, the instance types on " +
-		"offer and the zones, read spot placement scores and the region's vCPU quotas, check its own grant and " +
-		"Karpenter's, and terminate an instance in a group tagged for this cluster. It cannot launch a machine or " +
-		"change a group's sizes.")
-	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name,
-		nodeRemovalPolicyOf(agent.cluster), roles))
+	if !agent.module {
+		plan.note("The role below may describe Auto Scaling groups, instances and their volumes, the instance " +
+			"types on offer and the zones, read spot placement scores and the region's vCPU quotas, check its own " +
+			"grant and Karpenter's, and terminate an instance in a group tagged for this cluster. It cannot launch a " +
+			"machine or change a group's sizes.")
+	}
+	policyName := nodeRemovalPolicyOf(agent.cluster)
+	plan.Steps = agent.steps(runner, nodeRemovalPolicyStep(runner, agent.cluster, agent.name, policyName, roles))
+	plan.Held = agent.held(runner, nodeRemovalHeld(runner, agent.cluster, agent.name, policyName, roles)...)
 	return NodeDeletion{Plan: plan, Bind: agent.bind(runner), roles: roles}
+}
+
+// nodeRemovalHeld lists what a Terraform module's node-removal policy must allow: everything zoorikctl writes, and the
+// check of each Karpenter role connect found. The module checks only its default Karpenter role unless told the
+// others in karpenter_role_arns.
+func nodeRemovalHeld(runner *Runner, cluster EKSCluster, roleName, policyName string, roles []string) []Held {
+	held := []Held{{What: "node removal and machine offers: the inline policy " + policyName + " as zoorikctl " +
+		"writes it", Fix: moduleApply, Check: func(ctx context.Context) (bool, error) {
+		document, found, err := rolePolicy(ctx, runner, cluster, roleName, policyName)
+		if err != nil || !found {
+			return false, err
+		}
+		return sameDocument(withoutStatement(document, karpenterCheckStatement),
+			nodeRemovalPolicy(cluster, roleName, nil)), nil
+	}}}
+	if len(roles) == 0 {
+		return held
+	}
+	fix := moduleApply
+	if slices.ContainsFunc(roles, func(role string) bool { return role != karpenterControllerRole(cluster) }) {
+		fix = "set the Terraform module's karpenter_role_arns to " + hclList(roles) + ", then apply it again"
+	}
+	return append(held, Held{What: "Karpenter's role check: iam:SimulatePrincipalPolicy on " +
+		strings.Join(roles, ", "), Fix: fix, Check: func(ctx context.Context) (bool, error) {
+		allowed, err := allowedResources(ctx, runner, cluster, roleName, policyName)
+		if err != nil {
+			return false, err
+		}
+		for _, role := range roles {
+			if !allowed[karpenterCheckStatement].has(role) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}})
+}
+
+// karpenterControllerRole is the role connect gives the Karpenter controller it installs, which the Terraform module
+// checks by default.
+func karpenterControllerRole(cluster EKSCluster) string {
+	return "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + namesFor(cluster).controllerRole
+}
+
+// hclList writes values as a Terraform list of strings.
+func hclList(values []string) string {
+	quoted := make([]string, 0, len(values))
+	for _, value := range values {
+		quoted = append(quoted, `"`+value+`"`)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// rolePolicy reads the role's inline policy document. found is false when the role has none.
+func rolePolicy(ctx context.Context, runner *Runner, cluster EKSCluster, roleName, policyName string) (
+	json.RawMessage, bool, error) {
+	var got struct {
+		PolicyDocument json.RawMessage `json:"PolicyDocument"`
+	}
+	err := runner.JSON(ctx, Cmd(awsCLI, awsArgs(cluster, "iam", "get-role-policy", "--role-name", roleName,
+		"--policy-name", policyName)...), &got)
+	switch {
+	case NotFound(err):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	return got.PolicyDocument, true, nil
+}
+
+// withoutStatement is the policy document without the statement sid.
+func withoutStatement(document json.RawMessage, sid string) json.RawMessage {
+	var policy map[string]any
+	if json.Unmarshal(decodedDocument(document), &policy) != nil {
+		return document
+	}
+	statements, _ := policy["Statement"].([]any)
+	kept := make([]any, 0, len(statements))
+	for _, statement := range statements {
+		if named, _ := statement.(map[string]any); named == nil || named["Sid"] != sid {
+			kept = append(kept, statement)
+		}
+	}
+	if statements != nil {
+		policy["Statement"] = kept
+	}
+	trimmed, err := json.Marshal(policy)
+	if err != nil {
+		return document
+	}
+	return trimmed
 }
 
 func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target *kube.Target, cluster EKSCluster,
@@ -411,7 +542,7 @@ func provisionerRolesEKS(ctx context.Context, runner *Runner, plan *Plan, target
 		return nil, false
 	}
 	if len(accounts) == 0 {
-		role := "arn:" + cluster.Partition + ":iam::" + cluster.Account + ":role/" + namesFor(cluster).controllerRole
+		role := karpenterControllerRole(cluster)
 		plan.Found = append(plan.Found, "No Karpenter controller runs yet, so Karpenter's role is "+role+
 			", the one connect creates")
 		return []string{role}, true
@@ -506,18 +637,20 @@ func planCleanupEKS(ctx context.Context, runner *Runner, plan *Plan, cluster EKS
 		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, policy,
 			"It let the role terminate instances in this cluster's Auto Scaling groups."))
 	}
-	guard := guardPolicyOf(cluster)
 	var checked stringList
 	for _, name := range append(append([]string{}, holders...), others...) {
 		if checked.has(name) {
 			continue
 		}
 		checked = append(checked, name)
-		if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard); err == nil && !present {
-			continue
+		for _, guard := range []struct{ policy, why string }{{guardPolicyOf(cluster), guardPolicyRemoved},
+			{snapshotPolicyOf(cluster), snapshotPolicyRemoved}, {auditPolicyOf(cluster), auditPolicyRemoved}} {
+			if present, err := hasInlinePolicy(ctx, runner, cluster, name, guard.policy); err == nil && !present {
+				continue
+			}
+			plan.Found = append(plan.Found, "Role "+name+" holds the inline policy "+guard.policy)
+			plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, guard.policy, guard.why))
 		}
-		plan.Found = append(plan.Found, "Role "+name+" holds the inline policy "+guard)
-		plan.Steps = append(plan.Steps, policyRemovalStep(runner, cluster, name, guard, guardPolicyRemoved))
 	}
 	switch {
 	case own.exists && own.role.tag(createdByTag) == createdByZoorikctl:
@@ -736,27 +869,29 @@ func agentOwnRole(ctx context.Context, runner *Runner, cluster EKSCluster) (owne
 	return ownedRole{name: free}, passed, nil
 }
 
+// associationUsable reads the role the association hands the agent, and says why the agent may not keep it: "" when it
+// may.
 func associationUsable(ctx context.Context, runner *Runner, cluster EKSCluster, association podAssociation,
-	provider, hostPath string) (bool, string, error) {
+	provider, hostPath string) (iamRole, string, error) {
 	if association.TargetRoleArn != "" {
-		return false, "it hands the agent the role " + association.TargetRoleArn + " in another account", nil
+		return iamRole{}, "it hands the agent the role " + association.TargetRoleArn + " in another account", nil
 	}
 	name, ok := roleOfAccount(association.RoleArn, cluster.Account)
 	if !ok {
-		return false, "that role is not in account " + cluster.Account, nil
+		return iamRole{}, "that role is not in account " + cluster.Account, nil
 	}
 	role, exists, err := getRole(ctx, runner, cluster, name)
 	if err != nil {
-		return false, "", err
+		return iamRole{}, "", err
 	}
 	if !exists {
-		return false, "that role no longer exists", nil
+		return iamRole{}, "that role no longer exists", nil
 	}
 	if _, pods := agentTrust(role, cluster, provider, hostPath); !pods {
-		return false, "its trust lets more than " + kube.AgentNamespace + "/" + kube.AgentServiceAccount +
+		return iamRole{}, "its trust lets more than " + kube.AgentNamespace + "/" + kube.AgentServiceAccount +
 			" on this cluster assume it", nil
 	}
-	return true, "", nil
+	return role, "", nil
 }
 
 func agentRoleStep(runner *Runner, cluster EKSCluster, roleName string, exists bool) Step {

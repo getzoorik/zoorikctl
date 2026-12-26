@@ -77,6 +77,8 @@ func run(ctx context.Context, args []string, s *session) error {
 		return runCluster(ctx, args[1:], s)
 	case "vm":
 		return runVM(ctx, args[1:], s)
+	case "upgrade":
+		return runUpgrade(ctx, args[1:], s)
 	case "version", "--version", "-v":
 		return runVersion(s.streams)
 	case "help", "--help", "-h":
@@ -164,11 +166,14 @@ USAGE
                             [--cloud-identity-client-id=<client-id|role-arn>]
                             [--webhook-host-network]
                             [--guard --guard-registry=<registry>]
+                            [--snapshot-storage=<account|bucket>]
+                            [--audit-workspace=<workspace-id>]
   zoorikctl cluster disconnect [--kube-context=<context>] [--yes] [--dry-run]
   zoorikctl cluster grant-node-manager [--kube-context=<context>] [--cluster-resource-id=<arm-id|eks-arn>]
                                        [--dry-run] [--yes]
   zoorikctl vm connect [--connect-token=<connect-token>] [--api-region=<region> | --api-url=<url>]
                        [--yes] [--dry-run]
+  zoorikctl upgrade
   zoorikctl version
 
   Every cluster command acts on your kubeconfig's current context, as kubectl and helm do, or on the one
@@ -205,7 +210,8 @@ CONNECT
   ClusterRoleBinding, Role and RoleBinding labelled app.kubernetes.io/part-of=zoorik-agent that the
   install no longer contains, such as a grant an earlier release installed, then each such
   ValidatingAdmissionPolicy and binding, then each such Service, ConfigMap, DaemonSet and
-  CustomResourceDefinition the install no longer contains, and prints each one.
+  CustomResourceDefinition the install no longer contains, and prints each one. It never deletes
+  an object the agent's chart owns.
   Afterwards the agent follows each Zoorik release on its own: it moves its own images and
   applies its CRDs and roles, bounded by the admission policies zoorik-agent-release and
   zoorik-agent-release-images. It never widens a permission; a release that needs one waits for
@@ -219,6 +225,20 @@ CONNECT
   The connect token decides the organisation and whether live migration is installed; the install
   grants the agent what both engines need to act, and the console's policies, modes and engine
   switches decide what it actually does. Every object is applied as rendered.
+  On an agent the coral-agent chart installed (with Helm, Terraform, the AKS app or the EKS add-on:
+  the agent container's CORAL_AGENT_INSTALLED_BY names the route, or Helm's metadata is on its
+  objects), connect applies only the node-manager grant, which the chart does not ship, and changes
+  and deletes no object the chart owns: one with Helm's metadata, or one zoorikctl never applied.
+  Guard and Threats are as the chart installs them, whatever the connect token says, and --guard is
+  set aside when the chart has Guard off. --cluster-resource-id, --cloud-identity-client-id and
+  --webhook-host-network are the chart's own values there. When the agent's service account names
+  another identity, or the agent another cluster resource, than the ones connect finds, connect
+  prints what to set, the way the route takes it: serviceAccount.azureClientId=<client id> and
+  clusterResourceId=<id> as chart values (on Terraform, in the module's chart install), the managed
+  identity in the AKS app's form, or the EKS add-on's service account role; on EKS, when EKS Pod
+  Identity hands the agent its role and the service account still names an IRSA role, the
+  eks.amazonaws.com/role-arn annotation to take out (on the EKS add-on, the role to clear). The
+  agent restarts once when it takes the change.
   Before applying, it reads the cluster and adapts the install: it refuses Kubernetes older than
   1.30 and a cluster whose nodes are all neither amd64 nor arm64; on OpenShift it leaves the pods'
   user and group to OpenShift; and it sizes the agent's and the webhook's memory by the cluster's pod
@@ -304,6 +324,9 @@ CONNECT
   and its fix, changes nothing, and the cluster autoscaler stays. Each step is checked first, so
   running connect again changes nothing that is in place and carries on where a run stopped.
   --cloud-identity-client-id leaves out the cloud permission. A local cluster has no machine setup.
+  An identity or role tagged zoorik-created-by=terraform is the Terraform module's: connect adds,
+  changes and removes none of its rights or its pod identity association, and names each it lacks;
+  on EKS a Karpenter role the module does not check with the module input karpenter_role_arns.
 
   Live migration. A connect token opened with live migration adds the live-migration daemon:
   DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on
@@ -324,43 +347,89 @@ CONNECT
   pods onto it first. Only if that pod passes Guard's check do the rest follow; if it fails, Guard
   goes back by itself. Image contents stay with you; Zoorik gets only the image names and what
   Guard finds. The connect token carries the Connect dialog's Guard switch. With Guard on, the
-  agent gets the right to run Guard's scan pods in the namespace zoorik-guard, at the restricted
-  Pod Security level. In the cloud, the agent's identity may pull images from the registries your
-  running pods' images come from: on AKS the role AcrPull on each such Azure container registry,
-  on EKS an inline policy that may read those ECR repositories.
-  --guard            Also let Guard fix what it finds. It needs Guard on and
-                     --guard-registry. The agent gets the right to create a pod as a dry run, to
-                     evict and delete pods, to get, list and watch PodMonitors and ServiceMonitors
-                     (in monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed
-                     Prometheus) and to get and list Flagger canaries; zoorik-guard is set to the
-                     privileged Pod Security level, as the patch pods build images there. In the
-                     cloud, the agent's identity may also push to the Guard registry: on AKS the
-                     role AcrPush on it, on EKS the right to create repositories and push images
-                     under guard/ in it.
-  --guard-registry   The registry Guard pushes patched images to, one the cluster already pulls
-                     from: an Azure container registry, <name>.azurecr.io[/path], or an ECR
-                     registry, <account>.dkr.ecr.<region>.amazonaws.com[/path]. Patched images go
-                     under <registry>/guard/. On AKS and EKS, before it changes anything,
-                     connect checks with your az or aws sign-in that the nodes pull from it, and
-                     stops when they do not: on AKS their kubelet identity, or a group it is in,
-                     holds a role on it that may pull (az aks update --attach-acr <registry>
-                     gives one), or the registry allows anonymous pull; on EKS it is a registry
-                     of the cluster's account that its pods already pull from. When that cannot
-                     be read, the connect goes ahead with Guard scanning only, and says why. On
-                     any other cluster connect cannot check it, so Guard scans only.
+  agent gets the right to run Guard's scan and patch pods in the namespace zoorik-guard, at the
+  privileged Pod Security level as the patch pods build images there, to create a pod as a dry
+  run, to evict and delete pods, and to list PodMonitors and ServiceMonitors (in
+  monitoring.coreos.com, and azmonitoring.coreos.com for Azure managed Prometheus) and Flagger
+  canaries. Patch turns on once you pick the registry for patched images in the console. In the
+  cloud, the agent's identity may read this cluster and pull images from the registries your
+  running pods' images come from: on AKS the custom role "Zoorik Cluster Reader v1" (read the
+  cluster, nothing else) on this cluster only and the role AcrPull on each such Azure container
+  registry, on EKS an inline policy that may describe this cluster and read those ECR
+  repositories.
+  --guard            Also let the agent's identity push to --guard-registry: on AKS the role
+                     AcrPush on it, on EKS the right to create repositories and push images under
+                     guard/ in it. It needs Guard on.
+  --guard-registry   The registry picked for patched images in the console, one the cluster
+                     already pulls from: an Azure container registry, <name>.azurecr.io[/path],
+                     or an ECR registry, <account>.dkr.ecr.<region>.amazonaws.com[/path].
+                     Patched images go under <registry>/guard/. On AKS and EKS, before it
+                     changes anything, connect checks with your az or aws sign-in that the nodes
+                     pull from it, and stops when they do not: on AKS their kubelet identity, or
+                     a group it is in, holds a role on it that may pull (az aks update
+                     --attach-acr <registry> gives one), or the registry allows anonymous pull;
+                     on EKS it is a registry of the cluster's account that its pods already pull
+                     from. When that cannot be read, connect goes ahead without the push access,
+                     so Guard does not patch this run, and says why. On any other cluster
+                     connect cannot check it, so Guard does not patch.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
-  policy is ZoorikGuardRegistry-<cluster>-<hash>.
+  policy is ZoorikGuardRegistry-<cluster>-<hash>. On an identity or role the Terraform module
+  made, connect changes none of its rights and names each registry they lack with the module
+  input that adds it, app_registries or guard_registry.
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
-  yourself. A later connect with Guard on and without --guard keeps Guard's fixing and its
-  registry, checked as for --guard-registry; one with Guard off removes Guard's grants and
-  deletes the namespace zoorik-guard. Guard's cloud access stays until disconnect, except its push
-  access without --cloud-identity-client-id: once the agent runs, a connect removes, with your az
-  sign-in, Guard's AcrPush on registries other than the one it installs, and on EKS with Guard
-  on, with your aws sign-in, their push from Guard's policy; what it cannot read stays. What Azure
-  refuses to remove stays too, and connect prints the command that removes it. Patched images are
+  yourself. A later connect with Guard off removes Guard's grants and deletes the namespace
+  zoorik-guard. Guard's cloud access stays until disconnect, except its push access on an
+  identity or role zoorikctl made, for an agent zoorikctl installed: once connect has restarted
+  the agent and the agent runs, it removes Guard's push to every registry but --guard-registry
+  (to all of them without --guard). On AKS it removes Guard's AcrPush with your az sign-in, also
+  with Guard off; on EKS, with Guard on, it takes that push out of Guard's policy with your aws
+  sign-in, and the policy keeps it until then. What connect cannot read stays, and so does what
+  the cloud refuses to remove: connect prints the command that removes it. Patched images are
   never deleted.
+
+  Threats. Threats shows an attack while it happens inside a pod. With Threats on in the Connect
+  dialog, under Guard, connect adds the sensor: DaemonSet zoorik-threat-sensor in the namespace
+  zoorik-threat-sensor, one pod on each Linux machine. It runs the open-source Tetragon engine with
+  the machine's network, its process list read-only and five Linux capabilities, SYS_ADMIN among
+  them, and sends the agent only what matches a rule, with secret values in commands blanked. A
+  later connect with Threats off removes the sensor, its rights and its namespace.
+  Where the cluster keeps audit logs, connect lets the agent read them, read only, so Guard names
+  who changed the cluster. On EKS, when the cluster sends its audit logs to CloudWatch, the agent's
+  role gets the inline policy zoorik-guard-audit-<cluster>, which may only filter the events of
+  /aws/eks/<name>/cluster. On AKS, connect reads the cluster's diagnostic settings for one that
+  sends kube-audit or kube-audit-admin to a Log Analytics workspace, and assigns the built-in role
+  "Log Analytics Data Reader" on that workspace to the agent's identity, with the description
+  "Zoorik Guard for <cluster id>", and removes Guard's assignment on any other workspace. With no
+  audit logs Guard sees only the changes it can watch, and the read is removed. A later connect
+  with Threats off, and disconnect, remove that inline policy or role assignment.
+  --audit-workspace  The resource id of the Log Analytics workspace to read, when the AKS cluster
+                     sends its audit logs to several.
+
+  Containment. With Containment on in the Connect dialog, under Threats, Guard can cut a pod off,
+  save its snapshot and stop it. The agent may change a pod's labels to cut it off, write network
+  policies named zoorik-contained-*, read a pod's logs for its snapshot, and add files to your own
+  snapshot storage, which connect makes with your az or aws sign-in, kept 30 days. On AKS: the
+  storage account zoorikguard<hash> in the cluster's resource group (HTTPS only, no public access,
+  no shared keys), its container snapshots with an unlocked 30-day retention policy that refuses
+  to replace or delete a snapshot but lets its append blobs grow, each kept 30 days after its last
+  append (a policy already there keeps its period), the lifecycle rule zoorik-snapshots that
+  deletes each snapshot 30 days after it was taken, and the custom role "Zoorik Guard snapshot
+  writer", which may only add a blob, assigned to the agent's identity on that container with the
+  description "Zoorik Guard for <cluster id>". On EKS: the bucket zoorik-guard-snapshots-<hash>
+  with all four public access blocks on, its lifecycle rule zoorik-snapshots (expire after 30
+  days, and abort an unfinished upload after 1 day), the bucket policy statement
+  ZoorikSnapshotsCreateOnly that refuses anyone a write under snapshots/ without If-None-Match,
+  and the inline policy zoorik-guard-snapshots-<cluster> on the agent's role, which may only add
+  a file under snapshots/ where none of that name is. Guard can't read, replace or delete a
+  snapshot, and nothing of it reaches Zoorik. Containment needs AKS or EKS, and
+  an identity or role zoorikctl makes: --cloud-identity-client-id and the Terraform module's
+  leave it out. A later connect with Containment off, and disconnect, remove that role assignment
+  or inline policy; the storage and its snapshots stay and delete themselves after 30 days, or
+  once a longer retention policy on the storage ends.
+  --snapshot-storage The storage account (AKS) or S3 bucket (EKS) to keep the snapshots in,
+                     made when it is missing; without it connect names one from the cluster.
 
   --webhook-host-network
                      Run the pod webhook on the nodes' host network, listening on port 10263,
@@ -410,8 +479,9 @@ DISCONNECT
        zoorik-agent-webhook MutatingWebhookConfiguration, so new pods start at their own sizes,
        and scales its Deployment to 0. It deletes the roles, bindings and admission policies
        labelled app.kubernetes.io/part-of=zoorik-agent, the lock on Zoorik's NodePools and Guard's
-       grants among them, and the namespaces zoorik-lm and zoorik-guard. It hands back
-       what Zoorik changed on your objects, each field only if it is still as Zoorik left it: the
+       grants among them, and the namespaces zoorik-lm, zoorik-threat-sensor and zoorik-guard.
+       It hands back what Zoorik changed on your objects, each field only if it is still as Zoorik
+       left it: the
        bounds and metrics of HorizontalPodAutoscalers, the bounds of KEDA ScaledObjects, the
        update mode of VerticalPodAutoscalers, a replica Zoorik added for a rollout or a move, its
        notes on your workloads, and its taints, cordons, pins and notes on your nodes. A
@@ -422,11 +492,12 @@ DISCONNECT
        cluster; the "Zoorik Machine Offer Reader v2", "Zoorik Spot Quota Reader v1" and
        "Zoorik Spot Capacity Reader v1" assignments of the agent's identity on the subscription;
        the federated credential and the managed identity zoorik-agent-<cluster>, only when
-       zoorikctl created that identity; the six roles, unless something else is still assigned
-       them or your sign-in may not delete them; and Guard's "AcrPull" and "AcrPush" assignments
-       described "Zoorik Guard for <cluster id>". On
-       EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash> and
-       ZoorikGuardRegistry-<cluster>-<hash>, and the pod identity association and the IAM role
+       zoorikctl created that identity; the seven roles, unless something else is still assigned
+       them or your sign-in may not delete them; and Guard's "AcrPull", "AcrPush", "Zoorik
+       Cluster Reader v1" and "Zoorik Guard snapshot writer" assignments described "Zoorik Guard
+       for <cluster id>". On EKS: the inline policies ZoorikNodeRemoval-<cluster>-<hash>,
+       ZoorikGuardRegistry-<cluster>-<hash> and zoorik-guard-snapshots-<cluster>, and the pod
+       identity association and the IAM role
        zoorik-agent-<cluster>, only when zoorikctl created that role.
        An identity or role zoorikctl did not create keeps everything else it holds. Last, it
        uninstalls the agent's Helm release, if it has one, and deletes the zoorik-agent namespace.
@@ -466,8 +537,10 @@ GRANT-NODE-MANAGER
   <cluster>, with <sign-in>? [Y/n]"; Enter answers yes. It then binds the identity to the installed
   agent (the azure.workload.identity/client-id or eks.amazonaws.com/role-arn annotation of its
   service account; EKS Pod Identity needs neither) and restarts the agent so its credentials are
-  injected. On EKS it writes Karpenter's role to the connect record as provisionerRole. Running it
-  again changes nothing. A local cluster has no machine to remove, so nothing is set up there.
+  injected. On an agent the coral-agent chart installed it changes nothing in the cluster but the
+  connect record, and prints the identity and cluster resource to set, as connect does. On EKS it
+  writes Karpenter's role to the connect record as provisionerRole. Running it again changes
+  nothing. A local cluster has no machine to remove, so nothing is set up there.
 
   --kube-context     The kubeconfig context. Without it, the current context.
   --kubeconfig       Use this kubeconfig file instead of the default resolution.
@@ -556,6 +629,33 @@ VM CONNECT
   name allows something else; 9 the install script failed, or the agent's first report was not seen
   within 3 minutes; 10 connected without the cloud changes (the block is printed); 11 the checks of
   step 1.
+
+UPGRADE
+  Upgrades zoorikctl to its latest release, the way it was installed, and prints each step. It asks
+  GitHub which release is the latest; when this one is, it says so in one line and changes nothing.
+  Otherwise, for a zoorikctl installed with:
+    Homebrew   it refreshes the getzoorik/tap tap only, then runs brew upgrade
+               getzoorik/tap/zoorikctl with the Homebrew zoorikctl is in;
+    Krew       it runs kubectl krew upgrade zoorik;
+    Scoop      it prints scoop update zoorikctl for you to run, as Scoop does not replace a program
+               while it runs;
+    anything else, such as the get.zoorik.com installers or a binary downloaded by hand,
+               it downloads the release's archive for this machine, checks it against the
+               release's checksums.txt and, when cosign is installed, that Zoorik's release
+               workflow signed that file, then replaces zoorikctl in its folder once the new one
+               runs. When you may not write to that folder, it changes nothing: run it again with
+               sudo, or on Windows from an administrator terminal.
+  It says zoorikctl is upgraded only once the new one reports the new release; when Homebrew or
+  Krew does not offer that release yet, it says so and nothing is changed. What Homebrew, Krew and
+  cosign print goes only to the log zoorikctl names when a step fails. A development build has no
+  release to upgrade from. cluster connect and cluster disconnect print one line when a newer
+  release is out.
+
+  Exit codes: 0 upgraded, or already the latest release; 4 the latest release could not be found
+  or downloaded, or Homebrew or Krew does not offer it yet; 6 zoorikctl may not write to its
+  folder; 8 the upgrade stopped, or the download did not match its checksum or signature, or does
+  not run on this machine; 10 installed with Scoop: run the command it prints; 11 a development
+  build.
 
 EXIT CODES
   0 connected   2 usage        3 credential     4 control plane   5 kubeconfig

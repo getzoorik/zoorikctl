@@ -33,14 +33,6 @@ const (
 		"gets its machine count back with its autoscaler off, and node auto provisioning adds machines in its place."
 )
 
-type unfinished struct {
-	code refusal.Code
-}
-
-func (u *unfinished) Error() string {
-	return "the disconnect did not finish"
-}
-
 // cloudChanges holds the cloud side of a disconnect: putBack are step 1's changes, made without a question, and
 // pending are step 3's, made once the person agrees. blocked says why the node pools cannot be put back, and
 // unread why Zoorik's access cannot be looked for.
@@ -88,9 +80,11 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	if err != nil || options == nil {
 		return err
 	}
+	notice := newerNotice(ctx)
 
 	out := s.out
 	out.Banner("Zoorik Disconnect")
+	notice(out)
 	target, err := kube.Load(options.Kubeconfig, options.KubeContext)
 	if err != nil {
 		return err
@@ -381,13 +375,13 @@ func planCloud(ctx context.Context, out *ui.Printer, target *kube.Target, identi
 		changes.Disconnect = cloud.PlanDisconnectAKS(ctx, runner, input, recorded, lost)
 		created = "the \"Zoorik Node Manager v1\", \"Zoorik Node Removal v2\" or \"Zoorik Node Removal v1\" role " +
 			"assignments on the cluster, the \"Zoorik Machine Offer Reader v2\", \"Zoorik Spot Quota Reader v1\" or " +
-			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the \"AcrPull\" and \"AcrPush\" " +
-			"assignments described \"Zoorik Guard for <cluster id>\" on container registries and the managed " +
-			"identity zoorik-agent-<cluster> in its resource group"
+			"\"Zoorik Spot Capacity Reader v1\" assignments on its subscription, the \"AcrPull\", \"AcrPush\", " +
+			"\"Zoorik Cluster Reader v1\" and \"Zoorik Guard snapshot writer\" assignments described \"Zoorik Guard " +
+			"for <cluster id>\" and the managed identity zoorik-agent-<cluster> in its resource group"
 	case kube.CloudAWS:
 		changes.Disconnect = cloud.PlanDisconnectEKS(ctx, runner, input, recorded, lost)
-		created = "the inline policies ZoorikNodeRemoval-<cluster>-<hash> and ZoorikGuardRegistry-<cluster>-<hash> " +
-			"on the agent's role and the IAM role zoorik-agent-<cluster>"
+		created = "the inline policies ZoorikNodeRemoval-<cluster>-<hash>, ZoorikGuardRegistry-<cluster>-<hash> " +
+			"and zoorik-guard-snapshots-<cluster> on the agent's role and the IAM role zoorik-agent-<cluster>"
 	}
 	spinner.Stop()
 	if changes.Undo.Cluster != "" {
