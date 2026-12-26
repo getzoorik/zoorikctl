@@ -15,6 +15,7 @@ import (
 
 type containmentGrant struct {
 	grant      cloud.Containment
+	removal    cloud.Plan
 	binding    *cloud.Binding
 	storage    string
 	off        bool
@@ -157,9 +158,18 @@ func (c *containmentGrant) turnOff(ctx context.Context, out *ui.Printer, target 
 	if options.DryRun || len(plan.Pending()) == 0 {
 		return nil
 	}
+	c.removal = plan
 	if err := applySteps(ctx, out, plan, plan.Pending()); err != nil {
 		out.Warn("Guard's add-only access to the snapshot storage was not removed: " + text.OneLine(err.Error()))
 		out.Detail("Disconnect removes it. " + connectAgain)
 	}
 	return nil
+}
+
+// leftovers lists the old Guard access a delete lock kept connect from removing.
+func (c *containmentGrant) leftovers() []cloud.Leftover {
+	if c == nil {
+		return nil
+	}
+	return append(c.grant.Leftovers(), c.removal.Leftovers()...)
 }

@@ -86,19 +86,20 @@ type Step struct {
 	Check      func(ctx context.Context) (bool, error)
 	Apply      func(ctx context.Context, note func(string)) error
 	Kept       func() string
-	// Leftover is the old Zoorik access a lock kept this step from removing; nil when there is none.
+	// Leftover is the old Zoorik access this step could not remove; nil when there is none.
 	Leftover func() *Leftover
 }
 
-// Leftover is old Zoorik access that a delete lock kept zoorikctl from removing. Zoorik works without removing
-// it; an admin removes it by hand with Command once the lock is lifted.
+// Leftover is old Zoorik access that zoorikctl could not remove: a delete lock kept it, or Azure refused the delete.
+// Zoorik works without removing it; an admin removes it by hand with Command.
 type Leftover struct {
 	What    string
 	Lock    string
+	Refused string
 	Command string
 }
 
-// Leftovers lists what the plan's steps left in place behind a lock.
+// Leftovers lists the old access the plan's steps left in place.
 func (p Plan) Leftovers() []Leftover {
 	var left []Leftover
 	for _, step := range p.Steps {
@@ -233,6 +234,11 @@ var (
 
 	eksGuard = purpose{aim: "Guard cannot get its cloud access", allowed: "create IAM roles, their inline " +
 		"policies and EKS pod identity associations in the cluster's account", gives: "Guard's cloud access"}
+
+	aksGuardCheck = purpose{aim: "Guard's registry cannot be checked", allowed: "read the cluster, its container " +
+		"registries and their role assignments"}
+
+	eksGuardCheck = purpose{aim: "Guard's registry cannot be checked", allowed: "describe the cluster"}
 
 	eksRemoval = purpose{aim: "the cloud changes zoorikctl made cannot be looked for",
 		allowed: "update the cluster, its node groups and Auto Scaling groups and delete IAM roles and EKS pod " +

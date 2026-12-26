@@ -128,7 +128,7 @@ func runGrant(ctx context.Context, args []string, s *session) error {
 		if err != nil {
 			return err
 		}
-		if err := ensureCredentialsInjected(ctx, out, target, *binding, restart, agentWait, later); err != nil {
+		if _, err := ensureCredentialsInjected(ctx, out, target, *binding, restart, agentWait, later); err != nil {
 			return err
 		}
 	}
@@ -313,6 +313,14 @@ func bindInstalledAgent(ctx context.Context, out *ui.Printer, target *kube.Targe
 	return restart, nil
 }
 
+// clusterResources is the --cluster-resource-id given, or else the one kept from the existing install.
+func clusterResources(options *connectOptions) (given, kept *kube.ClusterResource) {
+	if options.ClusterResourceGiven {
+		return clusterResourceOf(options.ClusterResourceID), nil
+	}
+	return nil, clusterResourceOf(options.ClusterResourceID)
+}
+
 func clusterResourceOf(pin string) *kube.ClusterResource {
 	if parsed, ok := kube.ParseClusterResource(pin); ok {
 		return &parsed
@@ -340,29 +348,32 @@ func heldCloudOf(occupant kube.Occupant) string {
 	return kube.CloudLocal
 }
 
+// ensureCredentialsInjected restarts the agent when it does not carry the binding's credentials yet, and returns the
+// restart's stamp when it restarted it.
 func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kube.Target, binding cloud.Binding,
-	restart bool, wait time.Duration, later string) error {
+	restart bool, wait time.Duration, later string) (string, error) {
 	name, value := binding.InjectedEnv()
 	if !restart {
 		injected, err := kube.AgentCredentialsInjected(ctx, target, name, value, "")
 		if err != nil {
 			out.Warn("The agent's " + binding.Via + " credentials could not be checked: " + text.OneLine(err.Error()))
 			out.Detail("If the agent does not report its cloud permission within a few minutes, run " + later + ".")
-			return nil
+			return "", nil
 		}
 		restart = !injected
 	}
-	injected := true
+	injected, restartedAt := true, ""
 	if restart {
 		spinner := out.Spin("Restarting the agent so its cloud credentials are injected...")
-		restartedAt, err := kube.RestartAgent(ctx, target, time.Now())
+		var err error
+		restartedAt, err = kube.RestartAgent(ctx, target, time.Now())
 		if err != nil {
 			spinner.Fail("The agent could not be restarted")
 			code := refusal.CodeApply
 			if apierrors.IsForbidden(err) {
 				code = refusal.CodePermission
 			}
-			return refusal.Wrap(code, err, "The agent could not be restarted to pick up "+binding.Identity+".",
+			return "", refusal.Wrap(code, err, "The agent could not be restarted to pick up "+binding.Identity+".",
 				"It is bound. Restart it with `"+target.Kubectl("-n "+kube.AgentNamespace+" rollout restart "+
 					"deployment/"+kube.AgentWorkload)+"`, or run "+later+" again.")
 		}
@@ -371,14 +382,14 @@ func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kub
 			spinner.Warn("The agent's " + binding.Via + " credentials could not be checked: " +
 				text.OneLine(err.Error()))
 			out.Detail("If the agent does not report its cloud permission within a few minutes, run " + later + ".")
-			return nil
+			return restartedAt, nil
 		}
 		if injected {
 			waitCtx, cancel := context.WithTimeout(ctx, wait+30*time.Second)
 			defer cancel()
 			if err := kube.WaitForAgent(waitCtx, target, wait, spinner.Note); err != nil {
 				spinner.Fail("The agent did not start after its restart")
-				return err
+				return restartedAt, err
 			}
 			spinner.Success("Agent restarted with its " + binding.Via + " credentials")
 		} else {
@@ -386,7 +397,7 @@ func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kub
 		}
 	}
 	if injected {
-		return nil
+		return restartedAt, nil
 	}
 	out.Warn("The agent still has no " + binding.Via + " credentials")
 	switch binding.Via {
@@ -401,7 +412,7 @@ func ensureCredentialsInjected(ctx context.Context, out *ui.Printer, target *kub
 		out.Detail("The EKS pod identity webhook did not inject them. Check the service account's " +
 			kube.EKSRoleARNAnnotation + " annotation, then run " + later + " again.")
 	}
-	return nil
+	return restartedAt, nil
 }
 
 func clusterCommand(verb string, target *kube.Target, kubeconfig, clusterResourceID string) string {

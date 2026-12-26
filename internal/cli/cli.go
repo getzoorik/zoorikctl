@@ -363,7 +363,15 @@ CONNECT
   --guard-registry   The registry picked for patched images in the console, one the cluster
                      already pulls from: an Azure container registry, <name>.azurecr.io[/path],
                      or an ECR registry, <account>.dkr.ecr.<region>.amazonaws.com[/path].
-                     Patched images go under <registry>/guard/.
+                     Patched images go under <registry>/guard/. On AKS and EKS, before it
+                     changes anything, connect checks with your az or aws sign-in that the nodes
+                     pull from it, and stops when they do not: on AKS their kubelet identity, or
+                     a group it is in, holds a role on it that may pull (az aks update
+                     --attach-acr <registry> gives one), or the registry allows anonymous pull;
+                     on EKS it is a registry of the cluster's account that its pods already pull
+                     from. When that cannot be read, connect goes ahead, gives Guard no push
+                     access and removes none, and says why. On any other cluster connect
+                     cannot check it, so Guard does not patch.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
@@ -372,7 +380,17 @@ CONNECT
   input that adds it, app_registries or guard_registry.
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
   yourself. A later connect with Guard off removes Guard's grants and deletes the namespace
-  zoorik-guard. Guard's cloud access stays until disconnect. Patched images are never deleted.
+  zoorik-guard. Guard's cloud access stays until disconnect, except what a later connect removes:
+  its push access, as below, its read of the audit logs (see Threats) and its add-only access to
+  the snapshot storage (see Containment). On an identity or role zoorikctl made, for an agent
+  zoorikctl installed, once connect has restarted the agent and the agent runs, a connect with a
+  checked --guard-registry removes Guard's push to every other registry, and on AKS one with
+  Guard off removes it from all of them; any other connect leaves it, as it does not know the
+  registry the console names. On AKS connect removes Guard's AcrPush with your az sign-in; on EKS
+  it takes that push out of Guard's policy with your aws sign-in, and the policy keeps it until
+  then. What connect cannot read stays, and so does what the cloud refuses to remove: on AKS
+  connect prints the command that removes it, and on EKS the next connect tries again. Patched
+  images are never deleted.
 
   Threats. Threats shows an attack while it happens inside a pod. With Threats on in the Connect
   dialog, under Guard, connect adds the sensor: DaemonSet zoorik-threat-sensor in the namespace

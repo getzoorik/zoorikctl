@@ -105,6 +105,11 @@ type aksCluster struct {
 	ServicePrincipalProfile *struct {
 		ClientID string `json:"clientId"`
 	} `json:"servicePrincipalProfile"`
+	IdentityProfile struct {
+		Kubelet *struct {
+			ObjectID string `json:"objectId"`
+		} `json:"kubeletidentity"`
+	} `json:"identityProfile"`
 	AgentPoolProfiles []aksPoolProfile `json:"agentPoolProfiles"`
 }
 
@@ -189,6 +194,20 @@ func (c aksCluster) napReport() string {
 func (c aksCluster) servicePrincipal() bool {
 	return c.ServicePrincipalProfile != nil && c.ServicePrincipalProfile.ClientID != "" &&
 		!strings.EqualFold(c.ServicePrincipalProfile.ClientID, "msi")
+}
+
+// kubelet is the object id of the identity the nodes pull with: the kubelet identity, or the cluster's service
+// principal, which Microsoft Entra ID names from its client id.
+func (c aksCluster) kubelet(ctx context.Context, runner *Runner) (string, error) {
+	switch {
+	case c.servicePrincipal():
+		id, err := runner.Output(ctx, Cmd(azureCLI, "ad", "sp", "show", "--id", c.ServicePrincipalProfile.ClientID,
+			"--query", "id", "-o", "tsv"))
+		return strings.TrimSpace(string(id)), err
+	case c.IdentityProfile.Kubelet != nil:
+		return c.IdentityProfile.Kubelet.ObjectID, nil
+	}
+	return "", nil
 }
 
 func (c aksCluster) issuer() string {

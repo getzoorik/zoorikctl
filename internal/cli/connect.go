@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -72,8 +73,8 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		"also let the agent's cloud identity push Guard's patched images to --guard-registry; needs Guard on in "+
 			"the connect token")
 	set.StringVar(&options.GuardRegistry, "guard-registry", "",
-		"the registry picked for patched images in the console: <name>.azurecr.io[/path] or "+
-			"<account>.dkr.ecr.<region>.amazonaws.com[/path]")
+		"the registry picked for patched images in the console, one the cluster's nodes pull from: "+
+			"<name>.azurecr.io[/path] or <account>.dkr.ecr.<region>.amazonaws.com[/path]")
 	set.StringVar(&options.SnapshotStorage, "snapshot-storage", "",
 		"the storage account (AKS) or S3 bucket (EKS) Guard keeps its containment snapshots in; made when it is "+
 			"missing, and named from the cluster when this is left out")
@@ -287,6 +288,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := guardFlag(out, options, occupant, guardOn); err != nil {
 		return err
 	}
+	if err := checkGuardRegistry(ctx, out, target, identity, options); err != nil {
+		return err
+	}
 	summary := setup.Summarize(docs)
 	out.Extra(func() {
 		printPlan(out, target, summary, options.DryRun)
@@ -296,21 +300,26 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if out.Quiet() {
 		printShortPlan(out, target, summary, liveMigration)
 	}
+	var guard *guardGrant
+	var containment *containmentGrant
+	var audit *auditGrant
 	manager, err := askNodeManager(ctx, s, target, identity, occupant, options, install.NodeOptimization)
+	defer func() {
+		printLeftovers(out, slices.Concat(manager.leftovers(), guard.leftovers(), containment.leftovers(),
+			audit.leftovers()))
+	}()
 	if err != nil {
 		return err
 	}
-	guard, err := askGuard(ctx, s, target, identity, occupant, options, manager, guardOn, threatsOn)
-	if err != nil {
+	if guard, err = askGuard(ctx, s, target, identity, occupant, options, manager, guardOn, threatsOn); err != nil {
 		return err
 	}
-	containment, err := askContainment(ctx, s, target, identity, occupant, options, manager, guard, containmentOn)
+	containment, err = askContainment(ctx, s, target, identity, occupant, options, manager, guard, containmentOn)
 	if err != nil {
 		return err
 	}
 	docs = containment.setup(docs, occupant)
-	audit, err := askAudit(ctx, s, target, identity, occupant, options, manager, guard, threatsOn)
-	if err != nil {
+	if audit, err = askAudit(ctx, s, target, identity, occupant, options, manager, guard, threatsOn); err != nil {
 		return err
 	}
 	docs = audit.setup(docs)
@@ -446,11 +455,15 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		return err
 	}
 	spinner.Success("Agent is running")
+	restartedAt := ""
 	if binding != nil && !occupant.Chart() {
-		if err := ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
+		if restartedAt, err = ensureCredentialsInjected(ctx, out, target, *binding, false, agentWait,
 			clusterCommand(grantVerb, target, options.Kubeconfig, options.ClusterResourceID)); err != nil {
 			return err
 		}
+	}
+	if err := guard.removeStalePush(ctx, out, target, restartedAt); err != nil {
+		return err
 	}
 
 	if kube.SetupHasWebhook(docs) {
@@ -480,7 +493,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 
 	printComplete(out, options, target, summary, status,
 		manager.unfinished || guard.unfinished || containment.unfinished || audit.unfinished || unbound)
-	printLeftovers(out, manager.leftovers())
 	return nil
 }
 
@@ -857,33 +869,50 @@ func nonEmpty(values ...string) []string {
 	return kept
 }
 
-// printLeftovers tells the cloud admin, once the connect is done, which old Zoorik access a delete lock kept in
-// place and the exact command that removes it.
+// printLeftovers tells the cloud admin, as the connect ends, which old Zoorik access a delete lock kept in place or
+// Azure refused to remove, and the exact command that removes it.
 func printLeftovers(out *ui.Printer, leftovers []cloud.Leftover) {
 	if len(leftovers) == 0 {
 		return
 	}
 	locks := []string{}
+	refused := false
 	for _, item := range leftovers {
-		if !containsString(locks, item.Lock) {
+		switch {
+		case item.Lock == "":
+			refused = true
+		case !containsString(locks, item.Lock):
 			locks = append(locks, item.Lock)
 		}
 	}
+	why, ask := "Azure refused to remove Zoorik's old access", "Ask an admin who may delete role assignments to run:"
+	if len(locks) > 0 {
+		why = "A delete lock on " + strings.Join(locks, " and ") + " kept zoorikctl from removing Zoorik's old access"
+		if refused {
+			why += ", and Azure refused to remove the rest"
+		}
+		ask = "Ask an admin who may lift the lock to run:"
+	}
 	lines := []ui.BoxLine{
-		{Text: "A delete lock on " + strings.Join(locks, " and ") + " kept zoorikctl from removing Zoorik's old " +
-			"access. Zoorik works as it is: the new role replaces it. Remove it once, to keep the access tidy:",
+		{Text: why + ". Zoorik works as it is and does not need it. Remove it once, to keep the access tidy:",
 			Indent: 2},
 		{},
 	}
 	for _, item := range leftovers {
-		lines = append(lines, ui.BoxLine{Text: item.What, Indent: 2, Bullet: true})
+		what := item.What
+		if item.Lock == "" {
+			what += ": " + item.Refused
+		}
+		lines = append(lines, ui.BoxLine{Text: what, Indent: 2, Bullet: true})
 	}
-	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Ask an admin who may lift the lock to run:", Indent: 2})
+	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: ask, Indent: 2})
 	for _, item := range leftovers {
 		lines = append(lines, ui.BoxLine{Text: item.Command, Indent: 4, Command: true})
 	}
-	lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Lift the lock just for this, and put it back after.",
-		Indent: 2})
+	if len(locks) > 0 {
+		lines = append(lines, ui.BoxLine{}, ui.BoxLine{Text: "Lift the lock just for this, and put it back after.",
+			Indent: 2})
+	}
 	out.WarnBox("For your cloud admin: remove Zoorik's old access", lines)
 }
 
