@@ -77,6 +77,8 @@ func run(ctx context.Context, args []string, s *session) error {
 		return runCluster(ctx, args[1:], s)
 	case "vm":
 		return runVM(ctx, args[1:], s)
+	case "upgrade":
+		return runUpgrade(ctx, args[1:], s)
 	case "version", "--version", "-v":
 		return runVersion(s.streams)
 	case "help", "--help", "-h":
@@ -171,6 +173,7 @@ USAGE
                                        [--dry-run] [--yes]
   zoorikctl vm connect [--connect-token=<connect-token>] [--api-region=<region> | --api-url=<url>]
                        [--yes] [--dry-run]
+  zoorikctl upgrade
   zoorikctl version
 
   Every cluster command acts on your kubeconfig's current context, as kubectl and helm do, or on the one
@@ -611,6 +614,33 @@ VM CONNECT
   name allows something else; 9 the install script failed, or the agent's first report was not seen
   within 3 minutes; 10 connected without the cloud changes (the block is printed); 11 the checks of
   step 1.
+
+UPGRADE
+  Upgrades zoorikctl to its latest release, the way it was installed, and prints each step. It asks
+  GitHub which release is the latest; when this one is, it says so in one line and changes nothing.
+  Otherwise, for a zoorikctl installed with:
+    Homebrew   it refreshes the getzoorik/tap tap only, then runs brew upgrade
+               getzoorik/tap/zoorikctl with the Homebrew zoorikctl is in;
+    Krew       it runs kubectl krew upgrade zoorik;
+    Scoop      it prints scoop update zoorikctl for you to run, as Scoop does not replace a program
+               while it runs;
+    anything else, such as the get.zoorik.com installers or a binary downloaded by hand,
+               it downloads the release's archive for this machine, checks it against the
+               release's checksums.txt and, when cosign is installed, that Zoorik's release
+               workflow signed that file, then replaces zoorikctl in its folder once the new one
+               runs. When you may not write to that folder, it changes nothing: run it again with
+               sudo, or on Windows from an administrator terminal.
+  It says zoorikctl is upgraded only once the new one reports the new release; when Homebrew or
+  Krew does not offer that release yet, it says so and nothing is changed. What Homebrew, Krew and
+  cosign print goes only to the log zoorikctl names when a step fails. A development build has no
+  release to upgrade from. cluster connect and cluster disconnect print one line when a newer
+  release is out.
+
+  Exit codes: 0 upgraded, or already the latest release; 4 the latest release could not be found
+  or downloaded, or Homebrew or Krew does not offer it yet; 6 zoorikctl may not write to its
+  folder; 8 the upgrade stopped, or the download did not match its checksum or signature, or does
+  not run on this machine; 10 installed with Scoop: run the command it prints; 11 a development
+  build.
 
 EXIT CODES
   0 connected   2 usage        3 credential     4 control plane   5 kubeconfig

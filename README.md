@@ -18,6 +18,8 @@ exactly what it does before you run it.
 | Linux | `curl -fsSL https://get.zoorik.com/linux \| sh` |
 | Windows | `scoop bucket add getzoorik https://github.com/getzoorik/scoop-bucket && scoop install zoorikctl` or `irm https://get.zoorik.com/windows.ps1 \| iex` |
 
+`zoorikctl upgrade` upgrades it to the latest release the way it was installed.
+
 Binaries for macOS, Linux and Windows on amd64 and arm64 are on the
 [Releases](https://github.com/getzoorik/zoorikctl/releases) page.
 
@@ -59,6 +61,7 @@ zoorikctl vm connect --connect-token="<token>" --api-region="us"
 | `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, and remove machines, for a cluster that is already connected. |
 | `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
 | `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
+| `zoorikctl upgrade` | Upgrades zoorikctl to the latest release the way it was installed: with Homebrew or Krew, by printing the command for Scoop, or by downloading the release, checking it and replacing the binary in place. |
 | `zoorikctl version` | Prints the version. |
 
 Every cluster command acts on your kubeconfig's current context, or on `--kube-context` (or `--context`, as

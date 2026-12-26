@@ -33,14 +33,6 @@ const (
 		"gets its machine count back with its autoscaler off, and node auto provisioning adds machines in its place."
 )
 
-type unfinished struct {
-	code refusal.Code
-}
-
-func (u *unfinished) Error() string {
-	return "the disconnect did not finish"
-}
-
 // cloudChanges holds the cloud side of a disconnect: putBack are step 1's changes, made without a question, and
 // pending are step 3's, made once the person agrees. blocked says why the node pools cannot be put back, and
 // unread why Zoorik's access cannot be looked for.
@@ -88,9 +80,11 @@ func runDisconnect(ctx context.Context, args []string, s *session) error {
 	if err != nil || options == nil {
 		return err
 	}
+	notice := newerNotice(ctx)
 
 	out := s.out
 	out.Banner("Zoorik Disconnect")
+	notice(out)
 	target, err := kube.Load(options.Kubeconfig, options.KubeContext)
 	if err != nil {
 		return err
