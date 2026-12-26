@@ -133,12 +133,14 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil || options == nil {
 		return err
 	}
+	notice := newerNotice(ctx)
 
 	out := s.out
 	quiet := !options.Verbose && !options.DryRun
 	out.SetQuiet(quiet)
 	s.errs.SetQuiet(quiet)
 	out.Banner("Zoorik Onboarding")
+	notice(out)
 
 	baseURL, err := api.ResolveBaseURL(options.APIRegion, options.APIURL)
 	if err != nil {

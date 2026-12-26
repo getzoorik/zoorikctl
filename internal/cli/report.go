@@ -38,7 +38,8 @@ type runLog struct {
 }
 
 func openRunLog(args []string) *runLog {
-	if len(args) < 2 || (args[0] != "cluster" && args[0] != "vm") || args[1] != "connect" {
+	connect := len(args) > 1 && (args[0] == "cluster" || args[0] == "vm") && args[1] == "connect"
+	if !connect && (len(args) == 0 || args[0] != "upgrade") {
 		return nil
 	}
 	file, err := os.CreateTemp("", "zoorikctl-*.log")
@@ -107,6 +108,15 @@ func flagParts(arg string) (string, string, bool) {
 	}
 	name, value, hasValue := strings.Cut(trimmed, "=")
 	return strings.ToLower(name), value, hasValue
+}
+
+// unfinished ends a command that printed what is left to do itself, with its exit code.
+type unfinished struct {
+	code refusal.Code
+}
+
+func (u *unfinished) Error() string {
+	return "the command did not finish"
 }
 
 type declined struct {
