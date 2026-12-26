@@ -14,6 +14,7 @@ import (
 
 type auditGrant struct {
 	grant      cloud.Audit
+	removal    cloud.Plan
 	binding    *cloud.Binding
 	line       string
 	unfinished bool
@@ -145,9 +146,18 @@ func (a *auditGrant) turnOff(ctx context.Context, out *ui.Printer, target *kube.
 	if options.DryRun || len(plan.Pending()) == 0 {
 		return nil
 	}
+	a.removal = plan
 	if err := applySteps(ctx, out, plan, plan.Pending()); err != nil {
 		out.Warn("Guard's read of the audit logs was not removed: " + text.OneLine(err.Error()))
 		out.Detail("Disconnect removes it. " + connectAgain)
 	}
 	return nil
+}
+
+// leftovers lists the old Guard access a delete lock kept connect from removing.
+func (a *auditGrant) leftovers() []cloud.Leftover {
+	if a == nil {
+		return nil
+	}
+	return append(a.grant.Leftovers(), a.removal.Leftovers()...)
 }

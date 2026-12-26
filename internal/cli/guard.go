@@ -37,20 +37,9 @@ func guardFlag(out *ui.Printer, options *connectOptions, occupant kube.Occupant,
 			"Nothing has been applied.")
 }
 
-// guardRegistryOfThisCloud refuses a Guard registry of another cloud than the cluster's.
-func guardRegistryOfThisCloud(identity kube.Identity, options *connectOptions) error {
-	if !options.Guard {
-		return nil
-	}
-	if blocker := cloud.OtherCloudGuardRegistry(identity.Cloud, options.GuardRegistry); blocker != nil {
-		return refusal.New(refusal.CodeUsage, blocker.What, blocker.Remedy)
-	}
-	return nil
-}
-
 // checkGuardRegistry reads, before anything changes, whether the nodes pull from the Guard registry. It refuses a
-// registry they cannot pull from, and turns patching off for this run when that cannot be read, or the cluster is
-// not on AKS or EKS, so Guard never gets push access to a registry that was not checked.
+// registry of another cloud or one they cannot pull from, and turns patching off for this run when that cannot be
+// read, or the cluster is not on AKS or EKS, so Guard never gets push access to a registry that was not checked.
 func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Target, identity kube.Identity,
 	options *connectOptions) error {
 	if !options.Guard {
@@ -61,10 +50,10 @@ func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Targe
 		options.Guard, options.GuardRegistry = false, ""
 		return nil
 	}
-	if err := guardRegistryOfThisCloud(identity, options); err != nil {
-		return err
-	}
 	registry := options.GuardRegistry
+	if blocker := cloud.OtherCloudGuardRegistry(identity.Cloud, registry); blocker != nil {
+		return refusal.New(refusal.CodeUsage, blocker.What, blocker.Remedy)
+	}
 	spinner := out.Spin("Checking that the nodes pull from " + registry + "...")
 	var checked cloud.Plan
 	if hosts, err := kube.ImageRegistries(ctx, target); err != nil {
@@ -172,9 +161,10 @@ func askGuard(ctx context.Context, s *session, target *kube.Target, identity kub
 		g.grant, g.removal = cloud.PlanGuardEKS(ctx, runner, input, registries)
 	}
 	spinner.Stop()
-	if occupant.Chart() {
+	if occupant.Chart() || !options.Guard {
 		// Connect never restarts an agent the chart installed, so it cannot see the agent run without the old
-		// registry: Guard's old push access stays until disconnect.
+		// registry; and without a checked --guard-registry it does not know the registry the console names. Either
+		// way Guard's push access stays.
 		g.removal = cloud.Plan{}
 	}
 	out.Extra(func() {

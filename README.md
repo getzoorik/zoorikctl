@@ -165,10 +165,12 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   they don't: on AKS the kubelet identity, or a group it is in, holds a role on it that may pull
   (`az aks update --attach-acr` gives one), or the registry allows anonymous pull; on EKS it is an
   ECR registry of the cluster's account that the pods already pull from. When that can't be read,
-  `connect` goes ahead without the push access and says why. A later `connect` removes Guard's push
-  to every other registry (to all of them without `--guard`; on EKS only with Guard on) from an
-  identity or role it made, on an agent it installed, once it has restarted the agent and the agent
-  runs. What the cloud refuses to remove stays, and `connect` prints the command for your cloud admin.
+  `connect` goes ahead, gives Guard no push access and removes none, and says why. From an identity
+  or role it made, on an agent it installed, once it has restarted the agent and the agent runs, a
+  later `connect` with a checked `--guard-registry` removes Guard's push to every other registry,
+  and on AKS one with Guard off removes it from all of them; any other `connect` leaves it. What the
+  cloud refuses to remove stays: on AKS `connect` prints the command for your cloud admin, and on
+  EKS the next `connect` tries again.
 - **Guard's snapshot storage** (`connect`, when the connect token has Containment on), in your own
   account, kept 30 days, which the same identity or role may only add to: Guard can't read, replace or
   delete a snapshot, and nothing of it reaches Zoorik. On AKS: the storage account

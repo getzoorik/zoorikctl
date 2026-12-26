@@ -369,9 +369,9 @@ CONNECT
                      a group it is in, holds a role on it that may pull (az aks update
                      --attach-acr <registry> gives one), or the registry allows anonymous pull;
                      on EKS it is a registry of the cluster's account that its pods already pull
-                     from. When that cannot be read, connect goes ahead without the push access,
-                     so Guard does not patch this run, and says why. On any other cluster
-                     connect cannot check it, so Guard does not patch.
+                     from. When that cannot be read, connect goes ahead, gives Guard no push
+                     access and removes none, and says why. On any other cluster connect
+                     cannot check it, so Guard does not patch.
   With Guard on, connect sets up the cloud access with your own az or aws sign-in, creating the
   agent's identity as for the machines when it is not there yet, prints every command, and makes
   the changes. The AKS assignments carry the description "Zoorik Guard for <cluster id>"; the EKS
@@ -380,14 +380,17 @@ CONNECT
   input that adds it, app_registries or guard_registry.
   --cloud-identity-client-id leaves out Guard's cloud access: give that identity the access
   yourself. A later connect with Guard off removes Guard's grants and deletes the namespace
-  zoorik-guard. Guard's cloud access stays until disconnect, except its push access on an
-  identity or role zoorikctl made, for an agent zoorikctl installed: once connect has restarted
-  the agent and the agent runs, it removes Guard's push to every registry but --guard-registry
-  (to all of them without --guard). On AKS it removes Guard's AcrPush with your az sign-in, also
-  with Guard off; on EKS, with Guard on, it takes that push out of Guard's policy with your aws
-  sign-in, and the policy keeps it until then. What connect cannot read stays, and so does what
-  the cloud refuses to remove: connect prints the command that removes it. Patched images are
-  never deleted.
+  zoorik-guard. Guard's cloud access stays until disconnect, except what a later connect removes:
+  its push access, as below, its read of the audit logs (see Threats) and its add-only access to
+  the snapshot storage (see Containment). On an identity or role zoorikctl made, for an agent
+  zoorikctl installed, once connect has restarted the agent and the agent runs, a connect with a
+  checked --guard-registry removes Guard's push to every other registry, and on AKS one with
+  Guard off removes it from all of them; any other connect leaves it, as it does not know the
+  registry the console names. On AKS connect removes Guard's AcrPush with your az sign-in; on EKS
+  it takes that push out of Guard's policy with your aws sign-in, and the policy keeps it until
+  then. What connect cannot read stays, and so does what the cloud refuses to remove: on AKS
+  connect prints the command that removes it, and on EKS the next connect tries again. Patched
+  images are never deleted.
 
   Threats. Threats shows an attack while it happens inside a pod. With Threats on in the Connect
   dialog, under Guard, connect adds the sensor: DaemonSet zoorik-threat-sensor in the namespace

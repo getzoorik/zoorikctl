@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -245,9 +246,6 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err := requirePinMatches(options.ClusterResourceID, identity); err != nil {
 		return err
 	}
-	if err := guardRegistryOfThisCloud(identity, options); err != nil {
-		return err
-	}
 	out.Extra(func() { out.Detail(upperFirst(identity.Evidence) + ".") })
 	warnings.flush()
 
@@ -303,21 +301,25 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 		printShortPlan(out, target, summary, liveMigration)
 	}
 	var guard *guardGrant
+	var containment *containmentGrant
+	var audit *auditGrant
 	manager, err := askNodeManager(ctx, s, target, identity, occupant, options, install.NodeOptimization)
-	defer func() { printLeftovers(out, append(manager.leftovers(), guard.leftovers()...)) }()
+	defer func() {
+		printLeftovers(out, slices.Concat(manager.leftovers(), guard.leftovers(), containment.leftovers(),
+			audit.leftovers()))
+	}()
 	if err != nil {
 		return err
 	}
 	if guard, err = askGuard(ctx, s, target, identity, occupant, options, manager, guardOn, threatsOn); err != nil {
 		return err
 	}
-	containment, err := askContainment(ctx, s, target, identity, occupant, options, manager, guard, containmentOn)
+	containment, err = askContainment(ctx, s, target, identity, occupant, options, manager, guard, containmentOn)
 	if err != nil {
 		return err
 	}
 	docs = containment.setup(docs, occupant)
-	audit, err := askAudit(ctx, s, target, identity, occupant, options, manager, guard, threatsOn)
-	if err != nil {
+	if audit, err = askAudit(ctx, s, target, identity, occupant, options, manager, guard, threatsOn); err != nil {
 		return err
 	}
 	docs = audit.setup(docs)

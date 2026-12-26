@@ -283,13 +283,17 @@ func ranCommands(t *testing.T, ran string) string {
 func TestCheckGuardRegistryAKSAcceptsARegistryTheNodesPullFrom(t *testing.T) {
 	const kubeletOnPatched = `"role assignment list"*"--assignee-object-id kubelet "*"registries/patched "*`
 	for name, cases := range map[string]string{
-		"a direct AcrPull": kubeletOnPatched + `"--include-groups"*) echo '[{"roleDefinitionId":"` +
-			definitionID("7f951dda-4ed3-4680-a7ca-43fe172d538d") + `"}]' ;;`,
+		"a direct AcrPull, on the registry or inherited": kubeletOnPatched + `"--include-inherited "*) ` +
+			`echo '[{"roleDefinitionId":"` + definitionID("7f951dda-4ed3-4680-a7ca-43fe172d538d") + `"}]' ;;`,
 		"a role held through a group": kubeletOnPatched + `"--include-groups"*) echo '[{"principalId":"team",` +
 			`"roleDefinitionId":"` + definitionID("b93aa761-3e63-49ed-ac28-beffa264f7ac") + `"}]' ;;`,
 		"a custom role that pulls": kubeletOnPatched + `) echo '[{"roleDefinitionId":"` + definitionID("custom") + `"}]' ;;
 "role definition list"*"--name custom "*) echo '[{"permissions":[{"actions":["Microsoft.ContainerRegistry/*/read"],
 "notActions":[]}]}]' ;;`,
+		"a custom role whose data actions pull": kubeletOnPatched + `) echo '[{"roleDefinitionId":"` +
+			definitionID("custom") + `"}]' ;;
+"role definition list"*"--name custom "*) echo '[{"permissions":[{"actions":[],
+"dataActions":["Microsoft.ContainerRegistry/registries/repositories/content/read"],"notDataActions":[]}]}]' ;;`,
 		"anonymous pull": `"acr list"*) echo '[{"id":"` + guardRegistries + `patched","loginServer":"patched.azurecr.io",` +
 			`"anonymousPullEnabled":true}]' ;;`,
 	} {
@@ -476,7 +480,8 @@ func TestStalePushNotCheckedInTheClustersSubscriptionSaysSo(t *testing.T) {
 	input, _ := guardAz(t, `"role assignment list"*"--assignee-object-id agent --all"*) exit 1 ;;`)
 	_, removal := PlanGuardAKS(context.Background(), &Runner{}, input, Registries{})
 	if len(removal.Steps) != 0 || len(removal.Notes) != 1 || !strings.Contains(removal.Notes[0],
-		"Guard's push access to the registries of subscription "+guardSubscription+" was not checked") {
+		"Guard's push access in subscription "+guardSubscription+" could not be read, so connect leaves it as "+
+			"it is") {
 		t.Fatalf("removal = %+v", removal)
 	}
 }

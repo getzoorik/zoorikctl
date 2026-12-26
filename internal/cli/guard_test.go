@@ -253,6 +253,25 @@ const (
 	kubeletPulls = `"role assignment list"*"--assignee-object-id kubelet "*"registries/patched "*) ` +
 		`echo '[{"roleDefinitionId":"` + acrPull + `"}]' ;;`
 
+	// guardGrantHeld answers that Guard's grant is in place but for its push: the federated credential, the
+	// cluster reader role and its assignment, and AcrPull on apps.
+	guardGrantHeld = `"identity federated-credential list"*) echo '[{"name":"zoorik-agent","issuer":"https://issuer/",
+"subject":"system:serviceaccount:zoorik-agent:zoorik-agent","audiences":["api://AzureADTokenExchange"]}]' ;;
+"role definition list"*"--name Zoorik Cluster Reader v1 "*) echo '[{"id":"/subscriptions/` + shopSubscription +
+		`/providers/Microsoft.Authorization/roleDefinitions/def-reader","assignableScopes":["/subscriptions/` +
+		shopSubscription + `"],"permissions":[{"actions":["Microsoft.ContainerService/managedClusters/read"]}]}]' ;;
+"role assignment list"*"--role /subscriptions/` + shopSubscription +
+		`/providers/Microsoft.Authorization/roleDefinitions/def-reader "*) echo '[{"scope":"` + shopCluster +
+		`","principalId":"agent"}]' ;;
+"role assignment list"*"--role 7f951dda-4ed3-4680-a7ca-43fe172d538d "*) echo '[{"scope":"` + shopRegistries +
+		`apps","principalId":"agent"}]' ;;
+`
+
+	// pushHeld answers that the agent's identity holds AcrPush on patched.
+	pushHeld = `"role assignment list"*"--role 8311e382-0749-4cb8-b61a-304f252e45ec "*) echo '[{"scope":"` +
+		shopRegistries + `patched","principalId":"agent"}]' ;;
+`
+
 	// agentPushes answers that the agent's identity holds Guard's AcrPush on patched and old.
 	agentPushes = `"role assignment list"*"--assignee-object-id agent --all"*) echo '[
 {"id":"push-patched","scope":"` + shopRegistries + `patched","roleDefinitionId":"` + acrPush + `","description":"` +
@@ -338,9 +357,6 @@ func TestGuardRegistryOfAnotherCloudIsRefused(t *testing.T) {
 		if !errors.As(err, &refused) || refused.Code != refusal.CodeUsage || !strings.Contains(refused.What, test.want) ||
 			!strings.HasSuffix(refused.Next, "Nothing has been applied.") {
 			t.Errorf("%s, %s, %q: %v", test.cloud, test.registry, test.identity, err)
-		}
-		if err := guardRegistryOfThisCloud(kube.Identity{Cloud: test.cloud}, options); err == nil {
-			t.Errorf("%s, %s: accepted right after the cluster is identified", test.cloud, test.registry)
 		}
 	}
 }
@@ -516,7 +532,8 @@ func TestGuardGivingUpPlansNoRemoval(t *testing.T) {
 }
 
 // fakeCluster serves the Kubernetes API of the AKS cluster shop: one amd64 node of its subscription, the app pod web
-// on apps.azurecr.io, and a Ready agent pod, which a restart of the agent replaces. It keeps what connect applies,
+// on apps.azurecr.io, and a Ready agent pod, which a restart of the agent replaces with one that carries the client
+// ID of zoorik-agent-shop. It keeps what connect applies,
 // refuses it when refuseApply is set, and takes the config maps connect writes. refuseRestart refuses the restart,
 // and hidePods the agent's pods. restarts counts the agent's restarts.
 type fakeCluster struct {
@@ -612,9 +629,13 @@ func (c *fakeCluster) serve(w http.ResponseWriter, request *http.Request) {
 		c.mu.Lock()
 		restartedAt := c.restartedAt
 		c.mu.Unlock()
+		env := ""
+		if restartedAt != "" {
+			env = `,"env":[{"name":"AZURE_CLIENT_ID","value":"11111111-1111-1111-1111-111111111111"}]`
+		}
 		fmt.Fprint(w, list("PodList", `{"metadata":{"name":"zoorik-agent-1","namespace":"zoorik-agent","labels":`+
 			`{"app.kubernetes.io/name":"zoorik-agent"},"annotations":{"`+kube.RestartedAtAnnotation+`":"`+
-			restartedAt+`"}},"spec":{"containers":[{"name":"agent","image":"agent"}]},`+
+			restartedAt+`"}},"spec":{"containers":[{"name":"agent","image":"agent"`+env+`}]},`+
 			`"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}`))
 	default:
 		http.NotFound(w, request)
@@ -659,17 +680,42 @@ func TestConnectRefusesAGuardRegistryBeforeTheMachinesChangeAnything(t *testing.
 	}
 }
 
-func TestConnectInstallsNoUncheckedGuardRegistry(t *testing.T) {
+// connect judges --guard by the token or the chart before its registry, so a chart with Guard off sets --guard aside
+// whatever the registry.
+func TestConnectJudgesGuardBeforeItsRegistry(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	cluster := &fakeCluster{}
-	printed, _ := connectShop(t, cluster, true, "--guard", "--guard-registry=patched.azurecr.io")
-	if want := "Guard does not patch images this run: The Azure CLI (az) is not installed"; !strings.Contains(printed,
-		want) {
-		t.Fatalf("%q is not in\n%s", want, printed)
+	_, err := connectShop(t, &fakeCluster{}, false, "--guard",
+		"--guard-registry=111122223333.dkr.ecr.eu-west-1.amazonaws.com")
+	if err == nil || !strings.Contains(err.Error(), "--guard needs Guard on") {
+		t.Fatalf("err = %v", err)
 	}
-	applied := strings.Join(cluster.applied, "\n")
-	if !strings.Contains(applied, "zoorik-agent-config") || strings.Contains(applied, "guardRegistry") {
-		t.Fatalf("applied:\n%s", applied)
+}
+
+// Without a checked --guard-registry connect does not know the registry the console names, so it gives Guard no push
+// access and removes none.
+func TestConnectChangesNoGuardPushWithoutACheckedRegistry(t *testing.T) {
+	const unread = `"role assignment list"*"--assignee-object-id kubelet "*) echo 'ERROR: (AuthorizationFailed) no' >&2
+exit 1 ;;`
+	for name, test := range map[string]struct {
+		kubelet string
+		args    []string
+		printed string
+	}{
+		"the check cannot be read": {unread, []string{"--guard", "--guard-registry=patched.azurecr.io"},
+			"Guard does not patch images this run: Azure would not list the role assignments on patched.azurecr.io"},
+		"no --guard": {kubeletPulls, nil, "Guard is on"},
+	} {
+		ran := fakeAzure(t, "127.0.0.1", test.kubelet+"\n"+guardGrantHeld+agentPushes)
+		printed, _ := connectShop(t, &fakeCluster{}, true, test.args...)
+		if !strings.Contains(printed, test.printed) || !strings.Contains(printed, "Agent is running") {
+			t.Fatalf("%s:\n%s", name, printed)
+		}
+		for _, command := range changes(ranCommands(t, ran)) {
+			if strings.HasPrefix(command, "role assignment delete") || (strings.HasPrefix(command,
+				"role assignment create") && strings.Contains(command, "8311e382-0749-4cb8-b61a-304f252e45ec")) {
+				t.Fatalf("%s: %s ran", name, command)
+			}
+		}
 	}
 }
 
@@ -732,17 +778,29 @@ echo 'ERROR: (AuthorizationFailed) no' >&2; exit 1 ;;
 }
 
 func TestConnectRestartsTheAgentOnceBeforeItRemovesGuardsOldPush(t *testing.T) {
-	ran := fakeAzure(t, "127.0.0.1", agentPushes)
-	cluster := &fakeCluster{}
-	printed, _ := connectShop(t, cluster, false)
-	removed := 0
-	for _, command := range changes(ranCommands(t, ran)) {
-		if strings.HasPrefix(command, "role assignment delete") {
-			removed++
+	for name, test := range map[string]struct {
+		guard   bool
+		cases   string
+		args    []string
+		removed []string
+	}{
+		"Guard off": {false, agentPushes, nil, []string{"push-patched", "push-old"}},
+		"Guard on, its credentials injected by the restart": {true, kubeletPulls + "\n" + guardGrantHeld + pushHeld +
+			agentPushes, []string{"--guard", "--guard-registry=patched.azurecr.io"}, []string{"push-old"}},
+	} {
+		ran := fakeAzure(t, "127.0.0.1", test.cases)
+		cluster := &fakeCluster{}
+		printed, _ := connectShop(t, cluster, test.guard, test.args...)
+		var removed []string
+		for _, command := range changes(ranCommands(t, ran)) {
+			if ids, ok := strings.CutPrefix(command, "role assignment delete --subscription "+shopSubscription+
+				" --ids "); ok {
+				removed = append(removed, strings.TrimSuffix(ids, " -o none"))
+			}
 		}
-	}
-	if removed != 2 || cluster.restarts != 1 || !strings.Contains(printed,
-		"The agent runs without Guard's old registry") {
-		t.Fatalf("%d removal(s), %d restart(s):\n%s", removed, cluster.restarts, printed)
+		if !reflect.DeepEqual(removed, test.removed) || cluster.restarts != 1 || !strings.Contains(printed,
+			"The agent runs without Guard's old registry") {
+			t.Fatalf("%s: removed %v, %d restart(s):\n%s", name, removed, cluster.restarts, printed)
+		}
 	}
 }

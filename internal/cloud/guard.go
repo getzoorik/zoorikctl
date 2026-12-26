@@ -574,8 +574,8 @@ func stalePushRemoval(ctx context.Context, runner *Runner, agent agentIdentity, 
 			"--assignee-object-id", principal, "--all", "--fill-role-definition-name", "false",
 			"--fill-principal-name", "false", "-o", "json"), &listed); err != nil {
 			if index == 0 {
-				removal.note("Guard's push access to the registries of subscription " + subscription + " was not " +
-					"checked, so any Guard no longer uses there stays: " + text.OneLine(err.Error()))
+				removal.note("Guard's push access in subscription " + subscription + " could not be read, so " +
+					"connect leaves it as it is: " + text.OneLine(err.Error()))
 			}
 			continue
 		}
