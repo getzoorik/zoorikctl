@@ -68,7 +68,7 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		"the Azure managed identity's client id, or the IAM role ARN for IRSA, that the agent "+
 			"removes nodes with")
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
-		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
+		"move the pod webhook from port 9443 to port 10263 of the nodes' network")
 	set.BoolVar(&options.Guard, "guard", false,
 		"also let the agent's cloud identity push Guard's patched images to --guard-registry; needs Guard on in "+
 			"the connect token")
@@ -782,6 +782,13 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 }
 
 func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
+	if removed, err := kube.RemoveLiveMigrationCA(ctx, target, chart); err != nil {
+		out.Warn("The live-migration CA from an earlier install could not be removed")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This setup does not contain it; remove it with `" +
+			target.Kubectl("-n "+kube.AgentNamespace+" delete secret "+kube.LiveMigrationCASecret) + "`.")
+	} else if removed {
+		out.Extra(func() { out.Item("deleted Secret " + kube.AgentNamespace + "/" + kube.LiveMigrationCASecret) })
+	}
 	installed, err := kube.LeftBehind(ctx, target, kube.LiveMigrationNamespace, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")

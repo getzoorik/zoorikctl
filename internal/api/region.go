@@ -14,8 +14,8 @@ type region struct {
 }
 
 var regions = map[string]region{
-	"us":  {api: "https://dev.zoorik.com/coral", console: "https://dev.zoorik.com/coral"},
-	"lab": {api: "https://lab.zoorik.com/coral", console: "https://lab.zoorik.com/coral"},
+	"us":  {api: "https://app.zoorik.com", console: "https://app.zoorik.com"},
+	"lab": {api: "https://lab.zoorik.com", console: "https://lab.zoorik.com"},
 }
 
 func ConsoleURL(name, override string) string {

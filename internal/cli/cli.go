@@ -324,7 +324,7 @@ CONNECT
   changes and removes none of its rights or its pod identity association, and names each it lacks;
   on EKS a Karpenter role the module does not check with the module input karpenter_role_arns.
 
-  Live migration. A connect token opened with live migration adds the live-migration daemon:
+  Live migration. A connect token with Node optimization or Containment on adds its daemon:
   DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on
   each Linux node (not on Fargate, EKS Auto Mode or virtual nodes). It places a static CRIU Zoorik
   builds from pinned upstream source at /usr/local/bin/criu and Zoorik's runc wrapper at
@@ -431,10 +431,9 @@ CONNECT
                      made when it is missing; without it connect names one from the cluster.
 
   --webhook-host-network
-                     Run the pod webhook on the nodes' host network, listening on port 10263,
-                     for a control plane that cannot reach pod IPs (EKS with an overlay CNI, some
-                     hosted control planes). It sets the zoorik-agent namespace's Pod Security
-                     level to privileged, so it is never a default: connect suggests it when its
+                     Move the pod webhook from port 9443 to port 10263 of the nodes' network,
+                     for a control plane that reaches the nodes on 10263 but not on 9443. The
+                     webhook runs on the nodes' network either way. Connect suggests it when its
                      probe times out. Not supported on OpenShift.
 
   --dry-run          Read the cluster and the cloud, print the cloud plan with every command it

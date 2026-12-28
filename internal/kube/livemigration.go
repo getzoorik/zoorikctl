@@ -10,7 +10,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-const GrantLabel = ZoorikKeyPrefix + "grant"
+const (
+	GrantLabel = ZoorikKeyPrefix + "grant"
+
+	LiveMigrationCASecret = "zoorik-lm-ca"
+)
 
 func LeftBehind(ctx context.Context, target *Target, name string, chart bool) (bool, error) {
 	namespace, err := zoorikNamespaceNamed(ctx, target, name)
@@ -33,11 +37,30 @@ func zoorikNamespaceNamed(ctx context.Context, target *Target, name string) (*co
 
 func SetupHasLiveMigration(docs []setup.Document) bool {
 	for _, doc := range docs {
-		if doc.GetLabels()[GrantLabel] == LiveMigrationGrant ||
-			doc.GetNamespace() == LiveMigrationNamespace ||
+		if doc.GetNamespace() == LiveMigrationNamespace ||
 			(doc.GetKind() == kindNamespace && doc.GetName() == LiveMigrationNamespace) {
 			return true
 		}
 	}
 	return false
+}
+
+// RemoveLiveMigrationCA deletes the migration CA the agent keeps in its own namespace, unless the chart owns it, and
+// reports whether it did.
+func RemoveLiveMigrationCA(ctx context.Context, target *Target, chart bool) (bool, error) {
+	secrets := target.Clientset.CoreV1().Secrets(AgentNamespace)
+	secret, err := secrets.Get(ctx, LiveMigrationCASecret, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	case secret.Labels[PartOfLabelKey] != PartOfLabelValue || ChartOwns(secret, chart):
+		return false, nil
+	}
+	if err := secrets.Delete(ctx, LiveMigrationCASecret, metav1.DeleteOptions{}); err != nil &&
+		!apierrors.IsNotFound(err) {
+		return false, err
+	}
+	return true, nil
 }

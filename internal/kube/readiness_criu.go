@@ -27,8 +27,6 @@ const (
 
 	LiveMigrationWorkload = "zoorik-lm-daemon"
 
-	LiveMigrationGrant = "live-migration"
-
 	ReadinessReady = "READY"
 
 	ReadinessRuntimeUnsupported = "RUNTIME_UNSUPPORTED"

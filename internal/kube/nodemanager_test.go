@@ -203,7 +203,7 @@ func TestWithoutGrant(t *testing.T) {
 		}
 		return item
 	}
-	docs := []setup.Document{doc("agent", ""), doc("manager", NodeManagerGrant), doc("daemon", LiveMigrationGrant),
+	docs := []setup.Document{doc("agent", ""), doc("manager", NodeManagerGrant), doc("daemon", "live-migration"),
 		doc("patch", GuardGrant), doc("scan", GuardScanningGrant)}
 	for _, test := range []struct {
 		grants []string

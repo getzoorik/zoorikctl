@@ -36,6 +36,8 @@ const (
 
 	WebhookPortName = "https"
 
+	WebhookPort = 9443
+
 	WebhookHostNetworkPort = 10263
 
 	WebhookHostNetworkFlag = "--webhook-host-network"
@@ -117,8 +119,8 @@ func RenderWebhookHostNetwork(docs []setup.Document) ([]string, error) {
 	}
 	if !deployment || !service {
 		return nil, refusal.New(refusal.CodeUsage,
-			WebhookHostNetworkFlag+" moves the pod webhook onto the host network, but this control "+
-				"plane's agent setup carries no pod webhook to move.",
+			fmt.Sprintf("%s moves the pod webhook to port %d, but this control plane's agent setup "+
+				"carries no pod webhook to move.", WebhookHostNetworkFlag, WebhookHostNetworkPort),
 			"Run it again without "+WebhookHostNetworkFlag+". Nothing has been applied.")
 	}
 	return changes, nil
