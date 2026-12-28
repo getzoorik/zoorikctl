@@ -828,7 +828,7 @@ func describeEKSCluster(ctx context.Context, runner *Runner, plan *Plan, cluster
 	}
 	if err := runner.JSON(ctx, Cmd(awsCLI, append([]string{"sts", "get-caller-identity", "--output", "json"},
 		region...)...), &caller); err != nil {
-		plan.blockTooling("The AWS CLI has no usable credentials: "+err.Error(),
+		plan.block("The AWS CLI has no usable credentials: "+err.Error(),
 			"Sign in (`aws sso login`, or set AWS_PROFILE) to account "+cluster.Account+" as someone allowed to "+
 				p.allowed+", and "+again(p.removal)+". Nothing has been changed.")
 		return eksDescription{}, false

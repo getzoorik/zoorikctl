@@ -126,9 +126,8 @@ func heldBy(step Step, what, fix string) Held {
 }
 
 type Blocker struct {
-	What    string
-	Remedy  string
-	Tooling bool
+	What   string
+	Remedy string
 }
 
 type Plan struct {
@@ -180,18 +179,6 @@ func (d NodeDeletion) ProvisionerRole() string {
 		return ""
 	}
 	return d.roles[0]
-}
-
-type VMDisks struct {
-	Plan
-	TaggedFor string
-}
-
-func (p VMDisks) Later() string {
-	if p.Cloud == kube.CloudAWS {
-		return vmGrantLaterAWS
-	}
-	return vmGrantLaterAzure
 }
 
 type Input struct {
@@ -264,21 +251,8 @@ func (p *Plan) block(what, remedy string) {
 	p.Blockers = append(p.Blockers, Blocker{What: what, Remedy: remedy})
 }
 
-func (p *Plan) blockTooling(what, remedy string) {
-	p.Blockers = append(p.Blockers, Blocker{What: what, Remedy: remedy, Tooling: true})
-}
-
 func (p *Plan) note(text string) {
 	p.Notes = append(p.Notes, text)
-}
-
-func (p Plan) ToolingBlocked() bool {
-	for _, blocker := range p.Blockers {
-		if !blocker.Tooling {
-			return false
-		}
-	}
-	return len(p.Blockers) > 0
 }
 
 func (p Plan) Pending() []Step {
