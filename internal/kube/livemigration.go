@@ -33,8 +33,7 @@ func zoorikNamespaceNamed(ctx context.Context, target *Target, name string) (*co
 
 func SetupHasLiveMigration(docs []setup.Document) bool {
 	for _, doc := range docs {
-		if doc.GetLabels()[GrantLabel] == LiveMigrationGrant ||
-			doc.GetNamespace() == LiveMigrationNamespace ||
+		if doc.GetNamespace() == LiveMigrationNamespace ||
 			(doc.GetKind() == kindNamespace && doc.GetName() == LiveMigrationNamespace) {
 			return true
 		}
