@@ -36,6 +36,8 @@ const (
 
 	WebhookPortName = "https"
 
+	WebhookPort = 9443
+
 	WebhookHostNetworkPort = 10263
 
 	WebhookHostNetworkFlag = "--webhook-host-network"

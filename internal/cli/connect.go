@@ -68,7 +68,7 @@ func parseConnect(args []string, out, errOut io.Writer) (*connectOptions, error)
 		"the Azure managed identity's client id, or the IAM role ARN for IRSA, that the agent "+
 			"removes nodes with")
 	set.BoolVar(&options.WebhookHostNetwork, "webhook-host-network", false,
-		"run the pod webhook on the nodes' host network, for a control plane that cannot reach pod IPs")
+		"move the pod webhook from port 9443 to port 10263 of the nodes' network")
 	set.BoolVar(&options.Guard, "guard", false,
 		"also let the agent's cloud identity push Guard's patched images to --guard-registry; needs Guard on in "+
 			"the connect token")

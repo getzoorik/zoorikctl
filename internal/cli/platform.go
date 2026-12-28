@@ -159,12 +159,9 @@ func probeWebhook(ctx context.Context, out *ui.Printer, target *kube.Target,
 	out.Detail("Cause: " + result.Cause + ".")
 	switch {
 	case result.TimedOut && !options.WebhookHostNetwork:
-		out.Detail(fmt.Sprintf("Remedy: run this command again with %s. It moves the pod webhook onto "+
-			"the nodes' host network, port %d, which a control plane that cannot reach pod IPs (EKS "+
-			"with an overlay CNI, some hosted control planes) can reach. It also sets the %s "+
-			"namespace's Pod Security level to %s, so it is your choice rather than a default.",
-			kube.WebhookHostNetworkFlag, kube.WebhookHostNetworkPort, kube.AgentNamespace,
-			kube.PodSecurityPrivileged))
+		out.Detail(fmt.Sprintf("Remedy: allow the control plane to reach the nodes on TCP port %d, or run "+
+			"this command again with %s, which moves the pod webhook to port %d of the nodes' network.",
+			kube.WebhookPort, kube.WebhookHostNetworkFlag, kube.WebhookHostNetworkPort))
 	case result.TimedOut:
 		out.Detail(fmt.Sprintf("Remedy: allow the control plane to reach the nodes on TCP port %d.",
 			kube.WebhookHostNetworkPort))

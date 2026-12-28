@@ -431,10 +431,9 @@ CONNECT
                      made when it is missing; without it connect names one from the cluster.
 
   --webhook-host-network
-                     Run the pod webhook on the nodes' host network, listening on port 10263,
-                     for a control plane that cannot reach pod IPs (EKS with an overlay CNI, some
-                     hosted control planes). It sets the zoorik-agent namespace's Pod Security
-                     level to privileged, so it is never a default: connect suggests it when its
+                     Move the pod webhook from port 9443 to port 10263 of the nodes' network,
+                     for a control plane that reaches the nodes on 10263 but not on 9443. The
+                     webhook runs on the nodes' network either way. Connect suggests it when its
                      probe times out. Not supported on OpenShift.
 
   --dry-run          Read the cluster and the cloud, print the cloud plan with every command it
