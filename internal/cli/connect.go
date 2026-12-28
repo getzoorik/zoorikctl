@@ -782,6 +782,13 @@ func printLiveMigrationPlan(out *ui.Printer, carried bool) {
 }
 
 func removeStaleLiveMigration(ctx context.Context, out *ui.Printer, target *kube.Target, chart bool) {
+	if removed, err := kube.RemoveLiveMigrationCA(ctx, target, chart); err != nil {
+		out.Warn("The live-migration CA from an earlier install could not be removed")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ". This setup does not contain it; remove it with `" +
+			target.Kubectl("-n "+kube.AgentNamespace+" delete secret "+kube.LiveMigrationCASecret) + "`.")
+	} else if removed {
+		out.Extra(func() { out.Item("deleted Secret " + kube.AgentNamespace + "/" + kube.LiveMigrationCASecret) })
+	}
 	installed, err := kube.LeftBehind(ctx, target, kube.LiveMigrationNamespace, chart)
 	if err != nil {
 		out.Warn("Whether an earlier install's live-migration daemon is still here could not be checked")
