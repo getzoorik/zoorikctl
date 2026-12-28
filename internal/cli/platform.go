@@ -98,7 +98,8 @@ func printWebhookPlan(out *ui.Printer, summary setup.Summary, hostNetwork []stri
 	if len(hostNetwork) == 0 {
 		return
 	}
-	out.Warn(kube.WebhookHostNetworkFlag + ": the pod webhook runs on the nodes' host network")
+	out.Warn(fmt.Sprintf("%s: the pod webhook listens on port %d of the nodes' network",
+		kube.WebhookHostNetworkFlag, kube.WebhookHostNetworkPort))
 	for _, change := range hostNetwork {
 		out.Log("    " + change)
 	}
