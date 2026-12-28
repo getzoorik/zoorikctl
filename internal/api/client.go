@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,8 +17,6 @@ import (
 const InstallSetupPath = "/install/v1/setup"
 
 const ConnectTokenPath = "/install/v1/connect-token"
-
-const RegisterPath = "/install/v1/register"
 
 const AgentDisconnectPath = "/agent/v1/disconnect"
 
@@ -142,7 +139,7 @@ func (c *Client) DeleteNodePools(ctx context.Context) DisconnectAnswer {
 
 // tell counts a cluster Zoorik no longer knows as told: Zoorik holds nothing more for it.
 func (c *Client) tell(ctx context.Context, method, path string) DisconnectAnswer {
-	status, body, _, err := c.do(ctx, method, path, nil)
+	status, body, _, err := c.do(ctx, method, path)
 	if err != nil {
 		cause := err
 		var failed *url.Error
@@ -173,19 +170,11 @@ func (c *Client) tell(ctx context.Context, method, path string) DisconnectAnswer
 const maxResponseBytes = 8 << 20
 
 func (c *Client) get(ctx context.Context, path string) (int, []byte, http.Header, error) {
-	return c.do(ctx, http.MethodGet, path, nil)
+	return c.do(ctx, http.MethodGet, path)
 }
 
-func (c *Client) post(ctx context.Context, path string, payload []byte) (int, []byte, http.Header, error) {
-	return c.do(ctx, http.MethodPost, path, payload)
-}
-
-func (c *Client) do(ctx context.Context, method, path string, payload []byte) (int, []byte, http.Header, error) {
-	var sent io.Reader
-	if payload != nil {
-		sent = bytes.NewReader(payload)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, sent)
+func (c *Client) do(ctx context.Context, method, path string) (int, []byte, http.Header, error) {
+	request, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, nil)
 	if err != nil {
 		return 0, nil, nil, refusal.Wrap(refusal.CodeUsage, err,
 			fmt.Sprintf("%q is not a usable control plane address.", c.BaseURL),
@@ -194,9 +183,6 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (i
 	request.Header.Set("Authorization", "Bearer "+c.Token)
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", UserAgent())
-	if payload != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
 
 	response, err := c.HTTP.Do(request)
 	if err != nil {

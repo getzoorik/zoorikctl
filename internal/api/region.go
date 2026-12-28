@@ -8,19 +8,14 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/refusal"
 )
 
-const AmoebaAgentPath = "/api/agent"
-
 type region struct {
 	api     string
 	console string
-	amoeba  string
 }
 
 var regions = map[string]region{
-	"us": {api: "https://dev.zoorik.com/coral", console: "https://dev.zoorik.com/coral",
-		amoeba: "https://app.zoorik.com/amoeba"},
-	"lab": {api: "https://lab.zoorik.com/coral", console: "https://lab.zoorik.com/coral",
-		amoeba: "https://lab.zoorik.com/amoeba"},
+	"us":  {api: "https://dev.zoorik.com/coral", console: "https://dev.zoorik.com/coral"},
+	"lab": {api: "https://lab.zoorik.com/coral", console: "https://lab.zoorik.com/coral"},
 }
 
 func ConsoleURL(name, override string) string {
@@ -39,17 +34,6 @@ func ResolveBaseURL(name, override string) (string, error) {
 		return "", err
 	}
 	return served.api, nil
-}
-
-func ResolveAmoebaURL(name, override string) (string, error) {
-	if override = strings.TrimSpace(override); override != "" {
-		return strings.TrimRight(override, "/"), nil
-	}
-	served, err := lookup(name)
-	if err != nil {
-		return "", err
-	}
-	return served.amoeba, nil
 }
 
 func lookup(name string) (region, error) {

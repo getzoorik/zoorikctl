@@ -692,7 +692,7 @@ func ownIdentityRemoval(runner *Runner, cluster AzureCluster, name string, ident
 func signInAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (AzureCluster, aksCluster,
 	Command, bool) {
 	if !runner.Available(azureCLI) {
-		plan.blockTooling("The Azure CLI (az) is not installed on this machine, so "+p.aim+" from here.",
+		plan.block("The Azure CLI (az) is not installed on this machine, so "+p.aim+" from here.",
 			"Install it (https://aka.ms/installazurecli), sign in with `az login` as someone allowed to "+p.allowed+
 				", and "+again(p.removal)+". Nothing has been changed.")
 		return AzureCluster{}, aksCluster{}, Command{}, false
@@ -703,7 +703,7 @@ func signInAKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p p
 		} `json:"user"`
 	}
 	if err := runner.JSON(ctx, Cmd(azureCLI, "account", "show", "-o", "json"), &account); err != nil {
-		plan.blockTooling("The Azure CLI is not signed in: "+err.Error(),
+		plan.block("The Azure CLI is not signed in: "+err.Error(),
 			"Run `az login` as someone allowed to "+p.allowed+", and "+again(p.removal)+". Nothing has been changed.")
 		return AzureCluster{}, aksCluster{}, Command{}, false
 	}

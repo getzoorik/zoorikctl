@@ -4,11 +4,10 @@
 
 # zoorikctl
 
-`zoorikctl` connects a Kubernetes cluster to [Zoorik Coral](https://zoorik.com/coral), Zoorik's
-Kubernetes optimization. It reads the cluster, installs the Zoorik agent, lets Zoorik run the cluster's
-machines if you agree, and takes its install out again on disconnect. It also connects a Linux VM on
-Azure or AWS to Zoorik Amoeba, Zoorik's block storage optimization. It is open source, so you can read
-exactly what it does before you run it.
+`zoorikctl` connects a Kubernetes cluster to [Zoorik](https://zoorik.com/coral), Kubernetes
+infrastructure optimization. It reads the cluster, installs the Zoorik agent, lets Zoorik run the
+cluster's machines if you agree, and takes its install out again on disconnect. It is open source, so
+you can read exactly what it does before you run it.
 
 ## Install
 
@@ -47,20 +46,12 @@ The Connect dialog in the Zoorik console prints the command to run, with a one-t
 zoorikctl cluster connect --connect-token=<token> --api-region=us
 ```
 
-To connect a VM, run the two lines from the console's Connect a VM dialog on the VM itself:
-
-```sh
-curl -fsSL https://get.zoorik.com/linux | sudo sh
-zoorikctl vm connect --connect-token="<token>" --api-region="us"
-```
-
 | Command | What it does |
 |---|---|
 | `zoorikctl cluster prepare` | Reads the cluster, says what adds its nodes, and reports whether each node pool is ready for live migration. It changes nothing. |
 | `zoorikctl cluster connect` | Installs the Zoorik agent with the install the connect token was opened for, and lets Zoorik run the cluster's machines when the token has Node optimization on. |
 | `zoorikctl cluster grant-node-manager` | Grants the cloud permission to read the pools and the machine offers, and remove machines, for a cluster that is already connected. |
 | `zoorikctl cluster disconnect` | Puts your node pools back, has Zoorik remove its own, undoes what Zoorik changed and removes the install. |
-| `zoorikctl vm connect` | Connects the Linux VM it runs on to Zoorik Amoeba: installs the Amoeba agent and, if you agree, gives Zoorik access to the VM's data disks. |
 | `zoorikctl upgrade` | Upgrades zoorikctl to the latest release the way it was installed: with Homebrew or Krew, by printing the command for Scoop, or by downloading the release, checking it and replacing the binary in place. |
 | `zoorikctl version` | Prints the version. |
 
@@ -116,15 +107,6 @@ annotation out (on the EKS add-on, to clear the add-on's role).
 `zoorikctl` itself asks Zoorik only for the install, and sends nothing about your cluster. The agent
 it installs reports to Zoorik once it runs. On EKS, `connect` also pulls the Karpenter Helm chart from
 `public.ecr.aws` when it installs Karpenter.
-
-### On a VM
-
-`vm connect` registers the VM with the identity document its cloud signs for it, and with its name,
-size, region and OS. It writes the agent's key and settings to `/etc/amoeba-agent.env`, readable by
-root only, and runs the agent's install script from Zoorik as root. The script installs Java 17 if it
-is missing, the agent as the systemd service `amoeba-agent`, and the timer `amoeba-agent-watchdog`,
-which restarts the agent when it stops reporting. If a new version does not start, it rolls back to
-the previous one, and the agent upgrades itself the same way. `sudo` is used for nothing else.
 
 ### In your cloud account
 
@@ -195,16 +177,6 @@ Cloud changes run through your own `az` or `aws` sign-in. `zoorikctl` never stor
   none of its rights and names each one it lacks, with the module input that adds it where there is
   one: `app_registries` or `guard_registry` for Guard's registries, `karpenter_role_arns` for a
   Karpenter role the module does not check.
-- **A VM's data disks** (`vm connect`, if you agree). On Azure: Zoorik's app joins your Microsoft Entra
-  directory, the first time only, with the custom role `Zoorik Amoeba VM Disks v1 <subscription>` on
-  the VM's resource group (and on the disk encryption sets its data disks use in other groups) and the
-  read-only role `Zoorik Amoeba Catalog Reader v1 <subscription>` on the subscription. The tag
-  `zoorik-amoeba-org` on the resource group binds the group to your organisation. On AWS: the IAM role
-  `ZoorikAmoeba-<instance-id>`, which Zoorik may assume only with your organisation's ExternalId and
-  which may change only the volumes and snapshots tagged `zoorik-amoeba-vm=<instance-id>`, and that
-  tag on the instance's data volumes. If `az` or `aws` is missing or not signed in, or you say no, the
-  VM still connects, and `vm connect` prints the same changes as commands to run in Azure Cloud Shell
-  or AWS CloudShell.
 
 ### On disconnect
 
@@ -292,4 +264,4 @@ Apache-2.0, see [LICENSE](LICENSE). Copyright 2026 Zoorik Private Limited.
 ---
 
 <p align="center"><sub><a href="https://zoorik.com">zoorik.com</a> · <a href="https://zoorik.com/docs">Docs</a> · <a href="https://zoorik.com/security">Security</a> · <a href="https://github.com/getzoorik">Zoorik on GitHub</a></sub></p>
-<p align="center"><sub>The Zoorik, Coral and Amoeba names and logos belong to Zoorik Private Limited.</sub></p>
+<p align="center"><sub>The Zoorik name and logo belong to Zoorik Private Limited.</sub></p>

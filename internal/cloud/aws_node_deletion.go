@@ -748,7 +748,7 @@ func ownRoleRemoval(ctx context.Context, runner *Runner, cluster EKSCluster, own
 func signInEKS(ctx context.Context, runner *Runner, plan *Plan, input Input, p purpose) (EKSCluster,
 	eksDescription, bool) {
 	if !runner.Available(awsCLI) {
-		plan.blockTooling("`aws` is not installed on this machine, so "+p.aim+" from here.",
+		plan.block("`aws` is not installed on this machine, so "+p.aim+" from here.",
 			"Install the AWS CLI v2, sign in as someone allowed to "+p.allowed+", and "+again(p.removal)+
 				". Nothing has been changed.")
 		return EKSCluster{}, eksDescription{}, false

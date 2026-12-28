@@ -38,7 +38,7 @@ type runLog struct {
 }
 
 func openRunLog(args []string) *runLog {
-	connect := len(args) > 1 && (args[0] == "cluster" || args[0] == "vm") && args[1] == "connect"
+	connect := len(args) > 1 && args[0] == "cluster" && args[1] == "connect"
 	if !connect && (len(args) == 0 || args[0] != "upgrade") {
 		return nil
 	}
