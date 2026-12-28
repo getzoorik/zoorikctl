@@ -324,7 +324,7 @@ CONNECT
   changes and removes none of its rights or its pod identity association, and names each it lacks;
   on EKS a Karpenter role the module does not check with the module input karpenter_role_arns.
 
-  Live migration. A connect token opened with live migration adds the live-migration daemon:
+  Live migration. A connect token with Node optimization or Containment on adds its daemon:
   DaemonSet zoorik-lm-daemon in the namespace zoorik-lm, a privileged pod on
   each Linux node (not on Fargate, EKS Auto Mode or virtual nodes). It places a static CRIU Zoorik
   builds from pinned upstream source at /usr/local/bin/criu and Zoorik's runc wrapper at
