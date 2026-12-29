@@ -210,7 +210,7 @@ jobs:
             ```
 
   distribute:
-    name: installers, Homebrew tap and Scoop bucket
+    name: Homebrew tap and Scoop bucket
     needs: [version, release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -255,7 +255,6 @@ jobs:
           private-key: ${{ steps.key.outputs.pem }}
           owner: getzoorik
           repositories: |
-            zoorikctl
             homebrew-tap
             scoop-bucket
 
@@ -267,26 +266,6 @@ jobs:
           set -eu
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" \
             --pattern zoorikctl.rb --pattern zoorikctl.json --dir staging/packaging
-
-      - name: publish the installers behind get.zoorik.com
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -eu
-          git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages
-          cp install/install.sh pages/macos
-          cp install/install.sh pages/linux
-          cp install/install.ps1 pages/windows.ps1
-          cd pages
-          if git diff --quiet HEAD; then
-            echo "the installers behind get.zoorik.com already match ${VERSION}"
-            exit 0
-          fi
-          git -c user.name=zoorik-release -c user.email=release@zoorik.com \
-            commit -qam "Installers for zoorikctl ${VERSION}"
-          git push -q origin HEAD
-          echo "published the installers for ${VERSION}"
 
       - name: push the Homebrew formula to the tap
         env:
@@ -325,3 +304,12 @@ jobs:
           git -c user.name=zoorik-release -c user.email=release@zoorik.com \
             commit -qm "zoorikctl ${VERSION}"
           git push -q
+
+  pages:
+    name: installers behind get.zoorik.com
+    needs: [version, release]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yaml
