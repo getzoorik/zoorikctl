@@ -35,7 +35,7 @@ const (
 	offerReaderAssignWhy = "Azure offers these reads only on the subscription, so the assignment is on the " +
 		"subscription. It changes nothing."
 
-	offersLeft = "the rest is set up without it, and Coral plans new machines from its own catalogue of sizes"
+	offersLeft = "the rest is set up without it, and Zoorik plans new machines from its own catalogue of sizes"
 
 	clusterReaderRoleDescription = "Lets the zoorik-agent of one AKS cluster read that cluster. It changes nothing."
 )

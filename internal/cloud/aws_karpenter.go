@@ -512,7 +512,7 @@ func nodegroupMinimumStep(runner *Runner, cluster EKSCluster, group managedNodeg
 	}
 	return Step{
 		Title: "Set the minimum of node group " + group.Name + " to 0",
-		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Coral can empty it one machine at a time. Its maximum "+
+		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Zoorik can empty it one machine at a time. Its maximum "+
 			"and its machines stay, and the connect record keeps %d for zoorikctl disconnect.",
 			*group.ScalingConfig.MinSize, *group.ScalingConfig.MinSize),
 		Commands: []string{update(group).String()},
@@ -546,7 +546,7 @@ func autoScalingGroupMinimumStep(runner *Runner, cluster EKSCluster, group autoS
 		"--auto-scaling-group-names", group.Name)...)
 	return Step{
 		Title: "Set the minimum of Auto Scaling group " + group.Name + " to 0",
-		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Coral can empty it one machine at a time. Its maximum "+
+		Why: fmt.Sprintf("Its minimum goes from %d to 0, so Zoorik can empty it one machine at a time. Its maximum "+
 			"and its machines stay, and the connect record keeps %d for zoorikctl disconnect.", group.MinSize,
 			group.MinSize),
 		Commands: []string{update.String()},
