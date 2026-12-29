@@ -280,6 +280,9 @@ func runConnect(ctx context.Context, args []string, s *session) error {
 	if err != nil {
 		return err
 	}
+	if guardOn && !occupant.Chart() {
+		openRegistryPorts(ctx, out, target, docs)
+	}
 	threatsOn := kube.SetupHasThreats(docs)
 	containmentOn := kube.SetupHasContainment(docs)
 	if err := containmentStays(ctx, target, containmentOn); err != nil {

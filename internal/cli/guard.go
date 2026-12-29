@@ -10,6 +10,7 @@ import (
 	"github.com/getzoorik/zoorikctl/internal/cloud"
 	"github.com/getzoorik/zoorikctl/internal/kube"
 	"github.com/getzoorik/zoorikctl/internal/refusal"
+	"github.com/getzoorik/zoorikctl/internal/setup"
 	"github.com/getzoorik/zoorikctl/internal/text"
 	"github.com/getzoorik/zoorikctl/internal/ui"
 )
@@ -85,6 +86,21 @@ func checkGuardRegistry(ctx context.Context, out *ui.Printer, target *kube.Targe
 		}
 	})
 	return nil
+}
+
+// openRegistryPorts lets the agent and Guard's pods reach each registry the cluster's images come from on its own
+// port.
+func openRegistryPorts(ctx context.Context, out *ui.Printer, target *kube.Target, docs []setup.Document) {
+	registries, err := kube.ImageRegistries(ctx, target)
+	if err != nil {
+		out.Warn("The images your pods run could not be read, so Guard reaches image registries on ports 80 and " +
+			"443 only")
+		out.Detail("Reason: " + text.OneLine(err.Error()) + ".")
+		return
+	}
+	if opened := kube.OpenRegistryPorts(docs, registries); len(opened) > 0 {
+		out.Info("Network policies let the agent and Guard reach " + strings.Join(opened, ", "))
+	}
 }
 
 // patchingRemedy says what turns patching on: the blocker's own remedy, or, for a read the sign-in could not make, a
