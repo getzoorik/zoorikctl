@@ -241,9 +241,7 @@ done
 The repository is laid out like this:
 
 - `cmd/zoorikctl` and `internal/`: the CLI;
-- `install/`: the installers. Change them here;
-- `macos`, `linux` and `windows.ps1`: the copies get.zoorik.com serves, with `CNAME` and `.nojekyll`.
-  Each release copies `install/` over them, so please do not edit them by hand;
+- `install/`: the installers. Each release publishes them at get.zoorik.com through the `pages` workflow;
 - `packaging/`: the Homebrew formula and Scoop manifest each release renders into
   [getzoorik/homebrew-tap](https://github.com/getzoorik/homebrew-tap) and
   [getzoorik/scoop-bucket](https://github.com/getzoorik/scoop-bucket);
