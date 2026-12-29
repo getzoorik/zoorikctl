@@ -5,8 +5,11 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/getzoorik/zoorikctl/internal/setup"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -40,5 +43,44 @@ func TestImageRegistriesListsEveryContainerOnce(t *testing.T) {
 	}
 	if want := []string{"apps.azurecr.io", dockerHubRegistry, "ghcr.io"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registries = %v, want %v", got, want)
+	}
+}
+
+func TestOpenRegistryPortsWidensTheAgentAndGuardPolicies(t *testing.T) {
+	docs, err := setup.Split(`apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: zoorik-agent, namespace: zoorik-agent}
+spec:
+  egress:
+    - ports: [{port: 53, protocol: UDP}, {port: 443, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: zoorik-guard, namespace: zoorik-guard}
+spec:
+  egress:
+    - ports: [{port: 443, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: zoorik-lm-daemon, namespace: zoorik-lm}
+spec:
+  egress:
+    - ports: [{port: 443, protocol: TCP}]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := OpenRegistryPorts(docs, []string{dockerHubRegistry, "ghcr.io:443", "mirror.example:5000",
+		"registry.example:5000", "[fd00::1]:8443"})
+	want := []string{"mirror.example:5000", "registry.example:5000", "[fd00::1]:8443"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("opened = %v, want %v", got, want)
+	}
+	for index, want := range []int{4, 3, 1} {
+		egress, _, _ := unstructured.NestedSlice(docs[index].Object, "spec", "egress")
+		if ports := egress[0].(map[string]any)["ports"].([]any); len(ports) != want {
+			t.Fatalf("%s holds %d ports, want %d: %v", docs[index].GetName(), len(ports), want, ports)
+		}
 	}
 }
