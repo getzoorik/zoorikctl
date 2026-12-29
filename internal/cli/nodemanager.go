@@ -213,7 +213,7 @@ func (m *nodeManager) finish(ctx context.Context, out *ui.Printer, target *kube.
 	}
 	if err := kube.MarkProvisionerReady(ctx, target); err != nil {
 		out.Warn("The connect record could not be marked ready: " + text.OneLine(err.Error()))
-		out.Detail("Coral sets up zoorik once it is. " + connectAgain)
+		out.Detail("Zoorik sets up its node pools once the record is marked ready. " + connectAgain)
 		m.unfinished = true
 		return
 	}
